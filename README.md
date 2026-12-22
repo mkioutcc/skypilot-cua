@@ -8,15 +8,29 @@ SkyPilot 是獨立的桌面視覺代理。CLI 與 stdio MCP 使用同一個執�
 
 先安裝 Node.js 24 以上、Git 和 [Cua Driver](https://cua.ai/docs/cua-driver)。SkyPilot 不會代裝驅動。請使用支援 Live Computer 的版本，開發環境驗證的是 0.83.0。若驅動不在 PATH，可用 `SKYPILOT_DRIVER` 指定執行檔的絕對路徑。
 
-### 直接從 GitHub 安裝
+### 從 GitHub 全域安裝
+
+目前未發布至 npm registry。使用 npm 從 GitHub 下載原始碼並打包，再安裝產生的檔案。這樣能避免 Windows 上直接全域安裝 Git 相依套件時找不到 `tsc` 的問題。
 
 ```powershell
 cua-driver --version
-npm install -g github:mkioutcc/skypilot-cua
+npm pack github:mkioutcc/skypilot-cua
+npm install -g ./skypilot-cua-0.1.0.tgz
 skypilot --help
 ```
 
-這個指令由 npm 從 GitHub 下載原始碼並編譯，不是從 npm 官網下載同名套件。全域安裝後，下方範例的 `node dist/cli.js` 都可以改成 `skypilot`。
+版本更新時，請使用 `npm pack` 印出的實際檔名。全域安裝後，下方範例的 `node dist/cli.js` 可改成 `skypilot`。
+
+### 只在現有專案內安裝
+
+在含有 `package.json` 的專案目錄執行：
+
+```powershell
+npm install github:mkioutcc/skypilot-cua
+npx --no-install skypilot --help
+```
+
+這種安裝方式不會加入全域指令。下方範例的 `node dist/cli.js` 可改成 `npx --no-install skypilot`。
 
 ### 本機開發與測試
 
