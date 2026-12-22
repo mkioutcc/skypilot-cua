@@ -154,7 +154,12 @@ async function begin(background: boolean) {
       }
       case 'model': {
         const key = message.key === undefined ? preferences.model.key : message.key ? safeStorage.encryptString(message.key).toString('base64') : '';
-        if (message.baseUrl) responsesUrl(message.baseUrl);
+        if (message.baseUrl) {
+          const url = responsesUrl(message.baseUrl);
+          // A key from the environment belongs to its own service and is never sent to another address.
+          const inherited = key ? undefined : await loadModel({}).catch(() => undefined);
+          if (!key && inherited?.url !== url) return { ok: false, detail: text.keyNeeded };
+        }
         update({ model: { name: message.name.trim(), baseUrl: message.baseUrl.trim(), key } });
         return { ok: true, state: await state() };
       }

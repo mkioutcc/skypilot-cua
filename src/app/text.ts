@@ -7,7 +7,7 @@ const zh = {
   denied: 'Windows 不允許使用麥克風。請到「設定 › 隱私權與安全性 › 麥克風」開啟。', missing: '找不到麥克風。仍可打字。',
   download: '語音辨識下載失敗。請檢查網路後再按一次麥克風。', engine: '語音辨識無法啟動。仍可打字。',
   welcome: '我看得到螢幕，也能替你操作。試試看：「深色模式要在哪裡開？」\n隨時按 {shortcut} 叫我。',
-  noModel: '還沒有設定模型。請在設定中填入模型與金鑰。', shortcutTaken: '快捷鍵 {shortcut} 已被其他程式使用，請在設定中換一組。',
+  noModel: '還沒有設定模型。請在設定中填入模型與金鑰。', keyNeeded: '這個 API 網址需要自己的 API 金鑰。', shortcutTaken: '快捷鍵 {shortcut} 已被其他程式使用，請在設定中換一組。',
   busy: '還有一項工作正在進行。',
 };
 export type Text = typeof zh;
@@ -20,7 +20,7 @@ const en: Text = {
   denied: 'Windows blocks the microphone. Turn it on in Settings › Privacy & security › Microphone.', missing: 'No microphone found. You can still type.',
   download: 'Speech recognition could not be downloaded. Check the connection and select the microphone again.', engine: 'Speech recognition could not start. You can still type.',
   welcome: 'I can see your screen and work with it. Try: “Where do I turn on dark mode?”\nPress {shortcut} any time.',
-  noModel: 'No model is set up yet. Add one in Settings.', shortcutTaken: '{shortcut} is used by another app. Choose a different shortcut in Settings.',
+  noModel: 'No model is set up yet. Add one in Settings.', keyNeeded: 'This API address needs its own API key.', shortcutTaken: '{shortcut} is used by another app. Choose a different shortcut in Settings.',
   busy: 'Another task is still running.',
 };
 export const texts = (locale: string): Text => /^zh/i.test(locale) ? zh : en;

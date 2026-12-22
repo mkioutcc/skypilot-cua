@@ -3,7 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { mkdtemp, rm, symlink, mkdir, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, symlink, mkdir, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -67,13 +67,15 @@ async function withApp(reply, use, { switches = [], settings = {}, model = true 
 test('an agent question is answered with marks at the right place on the visible screen', options, async () => {
   await withApp((res, _n, data) => {
     const [, width, height] = /(\d+)×(\d+)/.exec(told(data)).map(Number);
-    stream(res, [{ circle: [width / 2 - 50, height / 2 - 20, width / 2 + 50, height / 2 + 20], label: '在這裡' }, { say: '按這個開關。' }, { done: '已標出位置。' }]);
+    stream(res, [{ circle: [width / 2 - 50, height / 2 - 20, width / 2 + 50, height / 2 + 20], label: '在這裡' }, { note: '第二個標記', at: [width / 2 - 300, height / 2 + 200] }, { say: '按這個開關。' }, { done: '已標出位置。' }]);
   }, async ({ env, requests, evaluate, bar }) => {
     await withMcp([], env, async (_client, call) => {
       const reply = await call('desktop_run', { goal: '深色模式在哪裡開？' });
       assert.equal(reply.structuredContent.kind, 'done', reply.content[0].text);
       assert.equal(reply.structuredContent.metrics.dispatched, 0);
       assert.match(requests[0].input.at(-1).content[1].image_url, /^data:image\/jpeg;base64,.{20000}/);
+      const labels = async () => (await evaluate('overlay', `[...document.querySelectorAll('.mark')].map(m => m.querySelector('.label')?.textContent ?? '')`)).flat();
+      await until(async () => (await labels()).length === 2, 'both marks');
       const marks = await until(async () => {
         const found = (await evaluate('overlay', `(() => { const r = document.querySelector('.mark')?.getBoundingClientRect(); return r && { x: r.x + r.width / 2 - innerWidth / 2, y: r.y + r.height / 2 - innerHeight / 2, label: document.querySelector('.label').textContent }; })()`)).filter(Boolean);
         return found.length && found;
@@ -83,6 +85,8 @@ test('an agent question is answered with marks at the right place on the visible
       assert.ok(Math.abs(marks[0].x) < 3 && Math.abs(marks[0].y) < 3, JSON.stringify(marks));
       const feed = await bar(`document.getElementById('lines').innerText`);
       assert.match(feed, /深色模式在哪裡開？[\s\S]*按這個開關。[\s\S]*已標出位置。/);
+      await evaluate('overlay', `document.querySelector('.mark .close')?.click()`);
+      await until(async () => (await labels()).join() === '第二個標記', 'only the first mark to go');
       await bar(`document.getElementById('clear').click()`);
       await until(async () => (await evaluate('overlay', `document.querySelectorAll('.mark').length`)).every(n => n === 0), 'cleared marks');
     });
@@ -132,6 +136,28 @@ test('typed requests, stop, and a missing model all answer in the bar', options,
   }, { model: false });
 });
 
+test('a first-time user sets up the model in the settings and the next request uses everything chosen there', options, async () => {
+  await withApp((res, _n) => stream(res, [{ done: '收到。' }]), async ({ env, requests, dir, bar, evaluate }) => {
+    const settings = async expression => (await evaluate('settings', expression))[0];
+    await invoke(['app'], env);
+    await bar(`document.getElementById('settings').click()`);
+    await until(async () => await settings(`document.querySelectorAll('input').length > 5`), 'the settings');
+    // An address without a key says so instead of quietly using another service.
+    await settings(`(() => { document.querySelectorAll('section:first-child .field input')[1].value = 'https://elsewhere.example/v1'; document.querySelector('.act.main').click(); })()`);
+    await until(async () => /API 金鑰/.test(await settings(`document.getElementById('toast').textContent`)), 'the hint about the key');
+    await settings(`(() => { const [name, url, key] = document.querySelectorAll('section:first-child .field input');
+      name.value = 'chosen-model'; url.value = ${JSON.stringify(env.SKYPILOT_BASE_URL)}; key.value = 'fixture-only'; document.querySelector('.act.main').click(); })()`);
+    await until(async () => JSON.parse(await readFile(join(dir, 'settings.json'), 'utf8')).model.name === 'chosen-model', 'the saved model');
+    await settings(`(() => { const t = document.querySelector('textarea'); t.value = '寄信一律用 Outlook。'; t.dispatchEvent(new Event('change')); document.querySelector('input[name=pace][value=fast]').click(); })()`);
+    const saved = await until(async () => { const raw = await readFile(join(dir, 'settings.json'), 'utf8'); return raw.includes('Outlook') && raw.includes('"fast"') && raw; }, 'the saved preferences');
+    assert.ok(!saved.includes('fixture-only'), 'The key must not be readable in the file.');
+    await bar(`(() => { const i = document.getElementById('input'); i.value = '你好'; i.dispatchEvent(new Event('input')); document.getElementById('form').requestSubmit(); })()`);
+    await until(async () => (await bar(`document.getElementById('lines').innerText`)).includes('收到。'), 'an answer');
+    assert.equal(requests[0].model, 'chosen-model');
+    assert.match(JSON.stringify(requests[0]), /寄信一律用 Outlook/);
+  }, { model: false });
+});
+
 const speech = join(homedir(), '.skypilot', 'speech', 'paraformer-zh-en');
 const wav = resolve('.audit/say0.wav');
 test('speech becomes a request while the user is still talking', { ...options, skip: options.skip || (!(existsSync(speech) && existsSync(wav)) && 'Needs the speech model and a recording.') }, async () => {
@@ -141,7 +167,8 @@ test('speech becomes a request while the user is still talking', { ...options, s
     await invoke(['app'], env);
     await bar(`document.getElementById('mic').click()`);
     await until(async () => requests.some(r => told(r).includes('complete request')), 'the spoken request', 40000);
-    await bar(`document.getElementById('mic').click()`);
+    await bar(`dispatchEvent(new KeyboardEvent('keydown', { key: 'd', ctrlKey: true, bubbles: true }))`);
+    await until(async () => await bar(`document.getElementById('mic').getAttribute('aria-pressed')`) === 'false', 'the microphone to close');
     const texts = requests.map(told);
     assert.match(texts[0], /still speaking/, 'Work must start before the sentence ends.');
     assert.ok(texts.some(t => /complete request:\]\n打開小畫家畫一隻貓/.test(t)), texts.join('\n---\n'));

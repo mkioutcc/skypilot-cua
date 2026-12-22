@@ -5,7 +5,7 @@ import { AgentError, type App, type Mark } from '../contract.js';
 import type { Delegated } from '../control.js';
 import { Driver } from '../cua.js';
 import { DesktopWorld, type Body, type Shell } from '../desktop.js';
-import { Hand } from '../hand.js';
+import { doubleEscape, Hand } from '../hand.js';
 import type { Message } from '../model.js';
 import type { Preferences } from '../preferences.js';
 import { Session, type Result } from '../session.js';
@@ -244,16 +244,8 @@ export class Conductor {
 
   /** Reads one key only: whether Escape is down. */
   private watchEscape() {
-    let down = false;
-    let last = -Infinity;
-    return setInterval(() => {
-      const now = device.escapeDown();
-      if (now && !down && !this.hand.escaping) {
-        if (performance.now() - last < 1000) this.stop();
-        last = performance.now();
-      }
-      down = now;
-    }, 20);
+    const notice = doubleEscape(() => this.stop());
+    return setInterval(() => notice(device.escapeDown(), this.hand.escaping), 20);
   }
 
   forget() {

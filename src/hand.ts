@@ -241,3 +241,17 @@ export class Hand {
     await this.rest(signal);
   }
 }
+
+/** Notices two separate presses of Esc within a second. Presses SkyPilot makes itself do not count. */
+export function doubleEscape(stop: () => void) {
+  let down = false;
+  let last = -Infinity;
+  return (now: boolean, own: boolean, at = performance.now()) => {
+    if (now && !down && !own) {
+      const second = at - last < 1000;
+      last = second ? -Infinity : at;
+      if (second) stop();
+    }
+    down = now;
+  };
+}

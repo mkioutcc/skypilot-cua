@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { setTimeout as delay } from 'node:timers/promises';
-import { Hand } from '../dist/hand.js';
+import { doubleEscape, Hand } from '../dist/hand.js';
 
 /** Records input. The user can grab the pointer or press keys at any time. */
 function machine() {
@@ -85,4 +85,18 @@ test('shortcuts press modifiers around the key', async () => {
   const m = machine();
   await new Hand(m.device).key({ hold: ['ctrl', 'shift'], key: 's' }, signal());
   assert.deepEqual(m.log, [['ctrl', true], ['shift', true], ['s', true], ['s', false], ['shift', false], ['ctrl', false]]);
+});
+
+test('Esc twice within a second stops once; a held, slow or own Esc does not', () => {
+  const presses = (...events) => {
+    let stops = 0;
+    const notice = doubleEscape(() => stops++);
+    for (const [at, down, own = false] of events) notice(down, own, at);
+    return stops;
+  };
+  assert.equal(presses([0, true], [60, false], [400, true]), 1);
+  assert.equal(presses([0, true], [20, true], [900, true], [950, false]), 0, 'held down');
+  assert.equal(presses([0, true], [60, false], [1300, true]), 0, 'too slow');
+  assert.equal(presses([0, true, true], [60, false], [300, true, true], [360, false]), 0, 'pressed by SkyPilot');
+  assert.equal(presses([0, true], [60, false], [300, true], [360, false], [600, true]), 1, 'a third press is not another stop');
 });
