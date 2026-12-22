@@ -5,7 +5,13 @@ export class AgentError extends Error {}
 export const goalSchema = z.string().trim().min(1).max(4000);
 export const aliasSchema = z.string().regex(/^[a-zA-Z][a-zA-Z0-9_-]{0,31}$/);
 export const pidSchema = z.int().positive().max(0xffffffff);
-export type Target = { alias: string; pid: number };
+export type Target = { alias: string; pid: number; window?: number };
+export type Targets = [Target, ...Target[]];
+export const appSchema = z.strictObject({
+  app: z.string().trim().min(1).max(120).describe('Name of an open app the user requested, e.g. Notepad or Excel.'),
+  title: z.string().trim().min(1).max(240).optional().describe('Optional title fragment from the user, for multiple windows.'),
+});
+export type App = z.infer<typeof appSchema>;
 export type Frame = {
   view: number;
   window: number;

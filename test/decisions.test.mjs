@@ -29,7 +29,7 @@ test('requires a single completed decision, and evidence for a success claim', (
 });
 
 test('CLI rejects broad or ambiguous desktop grants before opening a driver', async () => {
-  for (const args of [[], ['--pid', '0'], ['--target', 'a=1', '--target', 'a=2'], ['--pid', '1', '--target', 'b=2']]) {
+  for (const args of [['--pid', '0'], ['--target', 'a=1', '--target', 'a=2'], ['--pid', '1', '--target', 'b=2']]) {
     const result = await invoke(['run', ...args, 'look']);
     assert.notEqual(result.code, 0);
     assert.match(result.error, /PID/);

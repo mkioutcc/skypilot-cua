@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 export async function withPanel(use) {
   if (process.platform !== 'win32') throw new Error('The live panel needs Windows.');
   const dir = await mkdtemp(join(tmpdir(), 'skypilot-trial-'));
-  const exe = join(dir, 'Panel.exe');
+  const exe = join(dir, 'SkyPilotFixture.exe');
   let app;
   try {
     const csc = join(process.env.SystemRoot, 'Microsoft.NET', 'Framework64', 'v4.0.30319', 'csc.exe');

@@ -6,7 +6,8 @@ import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { ResourceUpdatedNotificationSchema } from '@modelcontextprotocol/sdk/types.js';
 import { imageSize } from 'image-size';
 import { z } from 'zod';
-import { AgentError, type Action, type Frame } from './contract.js';
+import { AgentError, pidSchema, type Action, type Frame } from './contract.js';
+import { version } from './version.js';
 
 const preview = { uri: 'cua://live/preview' };
 const live = z.object({
@@ -32,26 +33,49 @@ function driverPath() {
   return found;
 }
 
-function driverTransport(pid: number) {
+function driverTransport(pid?: number) {
   const env: Record<string, string> = {};
   for (const [key, value] of Object.entries(process.env)) {
     if (value && key.startsWith('CUA_DRIVER_')) env[key] = value;
   }
   return new StdioClientTransport({
-    command: driverPath(), args: ['mcp', '--direct', '--pid', String(pid)],
+    command: driverPath(), args: ['mcp', '--direct', ...(pid ? ['--pid', String(pid)] : ['--legacy-mcp'])],
     env, cwd: homedir(), stderr: 'ignore', maxBufferSize: 32 * 1024 * 1024,
   });
 }
 
+const listing = z.object({ windows: z.array(z.object({
+  pid: pidSchema, window_id: z.int(), app_name: z.string(), title: z.string(),
+  is_on_screen: z.boolean(), minimized: z.boolean(),
+})) });
+export type WindowInfo = z.infer<typeof listing>['windows'][number];
+
+export async function listWindows(signal: AbortSignal, app?: string): Promise<WindowInfo[]> {
+  signal.throwIfAborted();
+  const client = new Client({ name: 'skypilot-cua', version });
+  const options = { signal, timeout: 5000 };
+  try {
+    await client.connect(driverTransport(), options);
+    const result = await client.callTool({ name: 'list_windows', arguments: { on_screen_only: true, app } }, undefined, options);
+    if (result.isError) throw new AgentError('Window discovery was refused.');
+    return listing.parse(result.structuredContent).windows.filter(w => w.is_on_screen && !w.minimized && w.title.trim());
+  } catch (err) {
+    if (err instanceof AgentError) throw err;
+    throw new AgentError('Cannot list available windows. Check Cua Driver.');
+  } finally {
+    await client.close();
+  }
+}
+
 export class LiveWindow {
-  private readonly client = new Client({ name: 'skypilot-cua', version: '0.1.0' });
+  private readonly client = new Client({ name: 'skypilot-cua', version });
   private dirty = false;
   private current?: Frame;
   private active = false;
   updates = 0;
   calls = 0;
 
-  constructor(private readonly signal: AbortSignal) {
+  constructor(private readonly signal: AbortSignal, private readonly allowedWindow?: number) {
     this.client.setNotificationHandler(ResourceUpdatedNotificationSchema, event => {
       if (event.params.uri === preview.uri) {
         this.dirty = true;
@@ -80,6 +104,7 @@ export class LiveWindow {
   }
 
   observe(wait = false) {
+    if (!this.active && this.allowedWindow !== undefined) return this.capture({ window: this.allowedWindow });
     return this.capture(wait ? { wait_for: 'change', wait_ms: 900 } : {});
   }
 
@@ -99,7 +124,7 @@ export class LiveWindow {
     return this.capture({ view: frame.view, actions, wait_for: 'change', wait_ms: 350 });
   }
 
-  private async capture(args: { view?: number; actions?: Action[]; wait_for?: string; wait_ms?: number }): Promise<Frame> {
+  private async capture(args: { window?: number; view?: number; actions?: Action[]; wait_for?: string; wait_ms?: number }): Promise<Frame> {
     this.signal.throwIfAborted();
     this.active = true;
     this.current = undefined;
@@ -113,6 +138,9 @@ export class LiveWindow {
       const meta = live.safeParse(result._meta?.['ai.cua/live']);
       if (result.isError || !meta.success) throw new AgentError(failure);
       const { requested, attempted, completed, window, view } = meta.data;
+      if (this.allowedWindow !== undefined && window !== this.allowedWindow) {
+        throw new AgentError('The approved window changed. Inspect any prior input before continuing.');
+      }
       if (requested !== sent || attempted !== sent || completed !== sent || view === args.view) throw new AgentError(failure);
       const images = z.array(z.unknown()).parse(result.content).map(b => imageBlock.safeParse(b).data).filter(Boolean);
       const image = images[0];
@@ -121,7 +149,8 @@ export class LiveWindow {
       if (!width || !height) throw new AgentError(failure);
       this.current = { window, view, width, height, data: image.data, mimeType: image.mimeType };
       return this.current;
-    } catch {
+    } catch (err) {
+      if (err instanceof AgentError) throw err;
       throw new AgentError(failure);
     }
   }

@@ -10,7 +10,44 @@ const blocked = { kind: 'blocked', reason: 'No action required.' };
 const click = mint => ({ kind: 'act', actions: [{ click: { point: [mint + 130, 250] } }] });
 const json = (res, decision) => res.end(JSON.stringify(complete(decision)));
 
-test('CLI default plans a batch but delivers no input', windows, async () => {
+test('one MCP connection resolves the reopened app each time without a PID, prompt or extra model turn', windows, async () => {
+  let center;
+  await withRouter((res, n) => json(res, n % 2 === 1 ? click(center) : { kind: 'done', answer: 'clicked', evidence: 'Verified' }), async (env, requests) => {
+    await withMcp([], env, async (_client, call) => {
+      assert.equal((await call('desktop_status')).structuredContent.phase, 'idle');
+      for (const params of [
+        { goal: 'Click MINT', apps: [{ app: 'SkyPilotFixture', title: 'disposable test' }] },
+        { goal: 'Click MINT in SkyPilotFixture' },
+      ]) {
+        await withPanel(async ({ mint, events }) => {
+          center = mint;
+          const reply = await call('desktop_run', params);
+          assert.equal(reply.structuredContent?.kind, 'done', reply.content[0].text);
+          assert.equal(reply.structuredContent.metrics.dispatched, 1);
+          assert.equal(events.length, 2);
+          assert.match(events[1], /^click MINT /);
+        });
+      }
+      const absent = await call('desktop_run', { goal: 'inspect', apps: [{ app: 'SkyPilotFixture' }] });
+      assert.equal(absent.isError, true);
+      assert.equal(requests.length, 4);
+      for (const req of requests) assert.doesNotMatch(req.input[0].content[0].text, /disposable test panel/i);
+    });
+  });
+});
+
+test('pinning a process forbids redirecting it from an MCP request', windows, async () => {
+  await withRouter(res => json(res, blocked), async (env, requests) => {
+    await withMcp(['--pid', String(process.pid)], env, async (_client, call) => {
+      const redirected = await call('desktop_run', { goal: 'read', apps: [{ app: 'SkyPilotFixture' }] });
+      assert.equal(redirected.isError, true);
+      assert.match(redirected.content[0].text, /fixed targets/);
+      assert.equal(requests.length, 0);
+    });
+  });
+});
+
+test('CLI pinned to a PID defaults to a plan and delivers no input', windows, async () => {
   await withPanel(async ({ pid, mint, events }) => {
     await withRouter(res => json(res, click(mint)), async (env, requests) => {
       const proc = await invoke(['run', '--pid', String(pid), 'test'], env);
@@ -18,6 +55,22 @@ test('CLI default plans a batch but delivers no input', windows, async () => {
       const plan = JSON.parse(proc.output);
       assert.equal(plan.kind, 'planned');
       assert.deepEqual(plan.actions, click(mint).actions);
+      assert.equal(requests.length, 1);
+      assert.equal(events.length, 1);
+    });
+  });
+});
+
+test('a CLI app name and title route to the exact window, --plan sends no input', windows, async () => {
+  await withPanel(async ({ mint, events }) => {
+    await withRouter(res => json(res, click(mint)), async (env, requests) => {
+      const args = ['run', '--app', 'SkyPilotFixture', '--plan', '--title'];
+      const missing = await invoke([...args, 'other document', 'click'], env);
+      assert.equal(JSON.parse(missing.output).kind, 'failed');
+      assert.equal(requests.length, 0);
+      const proc = await invoke([...args, 'disposable test', 'click'], env);
+      assert.equal(proc.code, 0, proc.error || proc.output);
+      assert.equal(JSON.parse(proc.output).kind, 'planned');
       assert.equal(requests.length, 1);
       assert.equal(events.length, 1);
     });

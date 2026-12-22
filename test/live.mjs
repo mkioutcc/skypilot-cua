@@ -17,18 +17,18 @@ const env = {
 };
 const goal = 'Click the MINT button once. Read the six-digit Verified number that then appears. Return only the digits in answer. If the number is already visible never click again.';
 
-await withPanel(async ({ pid, events }) => {
-  const args = ['--pid', String(pid), '--execute', '--max-turns', '4', '--timeout', '45'];
+await withPanel(async ({ events }) => {
+  const args = ['--max-turns', '4', '--timeout', '45'];
   let result;
   if (values.via === 'cli') {
-    const proc = await invoke(['run', ...args, goal], env);
+    const proc = await invoke(['run', ...args, '--app', 'SkyPilotFixture', goal], env);
     assert.equal(proc.code, 0, proc.error || proc.output);
     result = JSON.parse(proc.output);
   } else {
     await withMcp(args, env, async (client, call) => {
       const { tools } = await client.listTools();
       assert.deepEqual(tools.map(t => t.name).sort(), ['desktop_run', 'desktop_status', 'desktop_steer', 'desktop_stop']);
-      const res = await call('desktop_run', { goal });
+      const res = await call('desktop_run', { goal, apps: [{ app: 'SkyPilotFixture' }] });
       assert.equal(res.isError, false, res.content[0].text);
       result = res.structuredContent;
       assert.equal((await call('desktop_status')).structuredContent.phase, 'idle');

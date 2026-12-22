@@ -1,11 +1,12 @@
 import { LiveWindow } from './cua.js';
-import { AgentError, type Action, type Decision, type Frame, type Target } from './contract.js';
+import { AgentError, type Action, type App, type Decision, type Frame, type Targets } from './contract.js';
+import { resolveTargets } from './targets.js';
 import type { ModelConfig } from './config.js';
 import { decide } from './responses.js';
 
 export type Settings = {
   model: ModelConfig;
-  targets: [Target, ...Target[]];
+  targets?: Targets;
   execute: boolean;
   maxTurns: number;
   timeoutMs: number;
@@ -27,11 +28,9 @@ export class Run {
   private turns = 0;
   private dispatched = 0;
   private modelMs = 0;
-  private active: string;
+  private active = '';
 
-  constructor(private readonly settings: Settings) {
-    this.active = settings.targets[0].alias;
-  }
+  constructor(private readonly settings: Settings) {}
 
   status() {
     let updates = 0;
@@ -57,13 +56,15 @@ export class Run {
     this.revision = new AbortController();
   }
 
-  async execute(goal: string, caller: AbortSignal) {
+  async execute(goal: string, caller: AbortSignal, apps?: App[]) {
     const timeout = AbortSignal.timeout(this.settings.timeoutMs);
     const signal = AbortSignal.any([caller, timeout, this.stopRequest.signal]);
     let outcome: Outcome;
     try {
-      for (const target of this.settings.targets) {
-        const win = new LiveWindow(signal);
+      const targets = this.settings.targets ?? await resolveTargets(goal, apps, signal);
+      this.active = targets[0].alias;
+      for (const target of targets) {
+        const win = new LiveWindow(signal, target.window);
         this.windows.set(target.alias, win);
         await win.connect(target.pid);
       }

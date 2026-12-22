@@ -1,146 +1,93 @@
 # SkyPilot CUA
 
-[MIT 授權](LICENSE) · Copyright © 2026 mkioutcc
+用一句話讓 AI 看著畫面操作已開啟的程式。例如：「用 SkyPilot 讀取 Excel 的合計，再把數字填進記事本，不要儲存。」
 
-SkyPilot 是獨立的桌面視覺代理。CLI 與 stdio MCP 使用同一個執行核心，不需要 Pi、瀏覽器擴充或特定模型供應商。服務只把目前視窗的圖片、任務、修正與有限的操作摘要送到你指定的 OpenAI Responses 相容端點。模型看不到 DOM、CDP、可存取性樹、其他視窗清單或 Cua 控制代碼。
+SkyPilot 會自動找到視窗。你不用查 PID、挑視窗或在每次重開程式後更新設定。它使用你指定的視覺模型，與聊天工具本身的模型分開。**預設會實際點擊和輸入**，視窗圖片及任務內容會傳送到你的模型服務。
 
-這版以 Windows 和背景操作為主。它持續接收 Cua 的畫面更新通知，模型則逐回合看圖。這不是雙向影音模型，也沒有麥克風、全域熱鍵或全桌面接管。
+## 1. 安裝
 
-## 安裝
+以下以 Windows 的 PowerShell 為例。先安裝 [Node.js 24 以上](https://nodejs.org/)、[Git](https://git-scm.com/downloads) 和 [Cua Driver](https://cua.ai/docs/cua-driver)。SkyPilot 不會代裝 Cua Driver。已驗證的驅動版本為 0.83.0。
 
-先安裝 Node.js 24 以上、Git 和 [Cua Driver](https://cua.ai/docs/cua-driver)。SkyPilot 不會代裝驅動。請使用支援 Live Computer 的版本，開發環境驗證的是 0.83.0。若驅動不在 PATH，可用 `SKYPILOT_DRIVER` 指定執行檔的絕對路徑。
-
-### 從 GitHub 全域安裝
-
-目前未發布至 npm registry。使用 npm 從 GitHub 下載原始碼並打包，再安裝產生的檔案。這樣能避免 Windows 上直接全域安裝 Git 相依套件時找不到 `tsc` 的問題。
+在 PowerShell 開啟任意可寫入的資料夾，執行：
 
 ```powershell
 cua-driver --version
-npm pack github:mkioutcc/skypilot-cua
-npm install -g ./skypilot-cua-0.1.0.tgz
-skypilot --help
+$package = npm pack github:mkioutcc/skypilot-cua --silent
+npm install -g ".\$package"
+skypilot --version
 ```
 
-版本更新時，請使用 `npm pack` 印出的實際檔名。全域安裝後，下方範例的 `node dist/cli.js` 可改成 `skypilot`。
+套件來源是 GitHub，尚未發布到 npm 官網。已經安裝 0.2.0 以上且能執行 `skypilot --version`，可以直接進行下一步。
 
-### 只在現有專案內安裝
+## 2. 設定模型
 
-在含有 `package.json` 的專案目錄執行：
+已設定環境變數的使用者可以直接執行 `skypilot doctor`。第一次使用時，請在 Windows 搜尋「編輯您帳戶的環境變數」，在「使用者變數」中新增：
+
+| 變數 | 要填入的內容 |
+| --- | --- |
+| `SKYPILOT_BASE_URL` | 你的 OpenAI Responses 相容服務網址，例如 `https://api.openai.com/v1`。使用自訂路由時，請填該路由的網址。 |
+| `SKYPILOT_MODEL` | 該服務提供、支援圖片輸入的實際模型 ID。 |
+| `SKYPILOT_API_KEY` | 該服務的 API 金鑰。不要貼到聊天視窗或 MCP 設定檔。 |
+
+完全關閉再開啟 PowerShell，執行：
 
 ```powershell
-npm install github:mkioutcc/skypilot-cua
-npx --no-install skypilot --help
+skypilot doctor
 ```
 
-這種安裝方式不會加入全域指令。下方範例的 `node dist/cli.js` 可改成 `npx --no-install skypilot`。
+看到 `"preview":"subscribed"`、`"credentials":"present"` 和你指定的模型，就可以繼續。`"inference":"not called"` 是正常的：這一步不截圖、不呼叫模型，也不會驗證 API 額度。
 
-### 本機開發與測試
+## 3. 一次接入 MCP 和 Skill
 
 ```powershell
-git clone https://github.com/mkioutcc/skypilot-cua.git
-cd skypilot-cua
-npm ci
-node dist/cli.js --help
+skypilot setup
 ```
 
-`npm ci` 會透過 `prepare` 編譯。後續修改原始碼時，以 `npm run build` 重新編譯。
+這個指令會自動偵測已安裝的工具，加入 `skypilot` MCP 伺服器，並安裝 [SkyPilot Skill](skills/skypilot/SKILL.md)。MCP 負責執行任務，Skill 讓聊天工具知道何時委派、如何中止和回報。它不會把金鑰寫進設定檔。
 
-## 設定視覺模型
+**完全關閉再開啟你的聊天工具或 IDE**，讓它載入 MCP、Skill 和新的環境變數。若 Pi 已經讀到環境變數，用 `/reload` 重新載入即可，再用 `/mcp` 確認 `skypilot` 已連線並有 4 個工具。
 
-在啟動程式的環境中設定 `SKYPILOT_API_KEY`，不要把密鑰寫進 Git 或 CLI 參數。另設定下列變數：
+要限制安裝範圍才需要這些選項：
+
+| 需求 | 指令 |
+| --- | --- |
+| 先看會修改哪些檔案 | `skypilot setup --dry-run` |
+| 只設定 Pi | `skypilot setup --harness pi` |
+| 只設定 Claude Code 和 Codex | `skypilot setup --harness claude,codex` |
+| 只安裝 MCP 或 Skill | `skypilot setup --mcp-only` 或 `skypilot setup --skill-only` |
+
+支援的名稱：Pi `pi`、Claude Code `claude`、Codex `codex`、Factory Droid `droid`、Cursor `cursor`、OpenCode `opencode`、Antigravity `antigravity`。其他支援 stdio MCP 的客戶端，可手動將命令設為 `skypilot`，參數設為 `mcp`。
+
+## 4. 試一次實際操作
+
+開啟一個空白記事本，保持視窗未最小化。在聊天工具中輸入：
+
+> 用 SkyPilot 在記事本輸入「你好，SkyPilot」，再讀回你看到的文字。不要儲存。
+
+記事本應出現這段文字。你也可以直接在 PowerShell 執行同樣的任務，不必開啟聊天工具：
 
 ```powershell
-$env:SKYPILOT_BASE_URL = 'https://api.openai.com/v1'
-$env:SKYPILOT_MODEL = '<可接收圖片的模型 ID>'
-node dist/cli.js doctor
+skypilot run --app Notepad '輸入「你好，SkyPilot」，再讀回文字，不要儲存。'
 ```
 
-`doctor` 只檢查驅動、預覽訂閱與本機設定，不會截圖或呼叫模型。要確認端點、讀圖及點擊真的有效，可在 Windows 執行：
+操作會使用模型額度。想先看預計動作而不點擊或輸入，可加上 `--plan`。這仍會將畫面送給模型。
 
-```powershell
-npm run test:live -- --via cli
-npm run test:live -- --via mcp
-```
+## 操作中與停止
 
-這兩個測試都會產生 API 費用。程式會開啟一次性視窗，隨機調換按鈕位置，讓模型點選 MINT。測試檢查視窗是否被啟用，並比對視窗實際收到的點擊次數、按鈕名稱，以及模型從新畫面讀出的六位數代碼。測試結束會關閉該視窗。`npm test` 不需金鑰，只用本機測試端點，Windows 上也會啟動測試視窗。
+- 在另一個 PowerShell 視窗輸入 `skypilot status` 查看進度，或 `skypilot stop` 中止。已經送出的動作無法撤銷。
+- 從命令列執行任務時，可直接輸入新的指示按 Enter，或按 Ctrl+C 停止。
+- 同一台電腦的同一帳號一次執行一個 SkyPilot 任務。一個任務最多可操作四個已開啟的視窗。使用背景輸入，不會自行切換到前景模式。
 
-## 指定視窗與任務
+## 常見問題
 
-從工作管理員「詳細資料」選取已獲授權的測試程式 PID，以下用 1234 示範。使用沒有敏感內容的專用視窗。**即使不加 `--execute`，程式仍會把畫面送到模型。**
+**PowerShell 找不到 skypilot。** 關閉並重新開啟終端機。使用 NVM for Windows 時，確認使用的是安裝 SkyPilot 時的 Node.js 版本。可在 PowerShell 執行 `& "$(npm prefix -g)\skypilot.cmd" --help` 檢查全域安裝。
 
-```powershell
-node dist/cli.js run --pid 1234 '讀出畫面左上角的標題'
-node dist/cli.js run --pid 1234 '點選藍色按鈕'
-node dist/cli.js run --pid 1234 --execute '點選藍色按鈕並讀出結果'
-```
+**有多個同名視窗。** 在任務中附上文件名稱，例如「用 SkyPilot 讀取 Excel 的月報.xlsx」。命令列也可以使用 `skypilot run --app Excel --title 月報.xlsx '讀取合計'`。
 
-預設只讀取畫面，若需要輸入就回傳 `planned` 和第一批建議動作。加上 `--execute` 才會在目標程式中執行。`done` 包含模型從畫面讀出的 `answer` 和 `evidence`，不是應用程式已保存或伺服器已提交的保證。
+**MCP 未連線。** 先在新的 PowerShell 執行 `skypilot doctor`。若正常，確認用戶端也能讀到那三個環境變數，並重新啟動用戶端。`skypilot setup` 可重複執行，不會重複註冊或覆蓋不同的同名設定。
 
-要切換程式，請在啟動時明列最多四個授權目標。第一個是起始程式，切換後會重新觀察，不會把舊座標帶到新視窗。
+**看到 planned 而不是 done。** `planned` 只回傳操作計畫。一般任務請使用 `skypilot setup` 建立的動態連線，或在命令列移除 `--plan`。舊版綁定 PID 的設定仍沿用原本的權限。
 
-```powershell
-node dist/cli.js run --target source=1234 --target notes=5678 --execute '把 source 顯示的合計數字輸入 notes 的空白欄位，不送出'
-```
+## 授權
 
-在互動式 CLI 輸入修正並按 Enter。按 Ctrl+C 或輸入 `/stop` 可停止。也可從另一個終端機執行以下指令，不需載入模型：
-
-```powershell
-node dist/cli.js status
-node dist/cli.js stop
-```
-
-## 接入 MCP
-
-在支援 stdio 的客戶端加入下列項目，將路徑與 PID 換成本機值。讓客戶端透過環境變數提供模型設定，或使用下方的設定檔。若允許輸入，請在 `args` 末尾加上 `"--execute"`。程式重開後請重新確認 PID 並重啟 MCP 連線。
-
-```json
-{
-  "mcpServers": {
-    "skypilot": {
-      "command": "node",
-      "args": ["C:/path/to/skypilot/dist/cli.js", "mcp", "--pid", "1234"]
-    }
-  }
-}
-```
-
-| 工具 | 參數 | 行為 |
-| --- | --- | --- |
-| `desktop_run` | `{"goal":"讀取摘要"}` | 一次委派整個任務，回傳結果與統計 |
-| `desktop_status` | `{}` | 查詢這條連線上的進度 |
-| `desktop_steer` | `{"correction":"只看第二列"}` | 捨棄尚未派送的推論，已送出的批次可能繼續完成 |
-| `desktop_stop` | `{}` | 取消目前任務，已派送的輸入無法撤銷 |
-
-模型端點、目標清單及執行權限不能透過工具參數修改。有些客戶端不能在等待工具時發出另一個請求，此時可使用本機 `stop`。將工具逾時設定得比任務期限長。
-
-## 使用既有的供應商設定
-
-`--config FILE` 支援下列格式。`apiKeyEnv` 是存放金鑰的環境變數名稱，不是金鑰本身。只載入你信任的設定檔，該檔案決定要把哪一個憑證與視窗圖片交給哪個端點。
-
-```json
-{
-  "baseUrl": "https://your-router.example/v1",
-  "apiKeyEnv": "MY_VISION_KEY",
-  "model": "your-vision-model"
-}
-```
-
-除了預設的 `SKYPILOT_API_KEY`，其餘金鑰變數都要由啟動端以 `--key-env` 或 `SKYPILOT_KEY_ENV` 明確授權。這個選項接受變數名稱，不是密鑰。請先核對設定檔中的目的主機。
-
-```powershell
-node dist/cli.js doctor --config ./provider.local.json --key-env MY_VISION_KEY
-```
-
-若檔案是 `{"providers":[{"id":"example","baseUrl":"...","apiKeyEnv":"..."}]}`，請加上 `--provider example`。`--model` 可以覆寫預設模型。也支援 `SKYPILOT_CONFIG` 和 `SKYPILOT_PROVIDER`。模型必須支援 Responses 圖片輸入及文字輸出。僅當端點支援時才設定 `--effort low`。
-
-## 安全邊界與限制
-
-- 只在可撤回的測試工作中開啟 `--execute`。這是對整次任務的背景輸入授權，不是逐次點擊審批。模型收到禁止敏感操作的指示，但無法僅靠像素硬性識別所有敏感按鈕或提示注入。不要選擇含憑證、金流、私人通訊或管理權限的程式。
-- Cua 以 PID 限制輸入，並可能選擇同一程式的其他視窗或對話框。PID 不是沙箱。背景操作不可用時不自動接管前景。Cua 內部可能使用平台輔助功能投遞輸入，模型只看圖片。
-- 每批最多 6 個動作，每次使用新的單次 view。預覽只用於偵測過期畫面。代理在按鍵、插入文字及確認完成前重新取圖，座標操作另由 Cua 在派送前比對。畫面持續變動的程式可能耗盡回合。動作結果不明時請先查看實際畫面，不要直接重跑。
-- 預設最多 12 回合、120 秒，可調整 `--max-turns 2..60` 和 `--timeout 5..600`。最後一回合保留給驗證。每個本機帳號同時只允許一個 SkyPilot 任務，其他自動化工具不受此限制。
-- 每一回合均使用 `store: false`，不把圖片寫入正式執行紀錄。模型服務商仍可能有自己的記錄政策。回覆、工作指示和 CLI 歷史可能含有敏感資訊。
-
-## 本機封裝
-
-執行 `npm pack` 產生安裝用的 tgz，交給其他開發者後可執行 `npm install -g ./skypilot-cua-0.1.0.tgz`。安裝後以 `skypilot` 取代 `node dist/cli.js`。Cua Driver 與模型金鑰由各使用者自行提供。
+[MIT](LICENSE) · Copyright © 2026 mkioutcc
