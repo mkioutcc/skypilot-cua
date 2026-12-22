@@ -14,11 +14,7 @@ Use the connected `skypilot` server. Tool names may have a client prefix such as
 1. Make one `desktop_run` call with the complete goal in the user's words: what to do, what to leave alone, and what should be visible at the end. Include the findings and evidence you need back. Do not split the task into clicks or open the app yourself first. SkyPilot opens apps, moves between windows and draws.
 2. Pass `apps` when the user names apps, up to four in task order, by their usual names. Omit `apps` to inspect or annotate the current screen. On Windows the default starts in the background. SkyPilot may briefly activate the target window and use the pointer or keyboard, then resume background work.
 3. Omit `foreground` for automatic switching. Set it to `false` when the user requires background-only work or no focus changes, and `true` when they explicitly request the visible desktop. Never restart an uncertain task to change modes.
-4. Pass a `title` when the user identifies a particular document, terminal session or remote browser window. For read-only production diagnostics, name a single already connected app. For web RDP name its **browser**, not Windows Terminal on the local machine. Include the SSH or web RDP context in the goal. Never supply credentials, reissue an uncertain command or press Enter on a leftover draft.
-
-```json
-{"goal":"在已連線的網頁 RDP 終端唯讀排查 api 的啟動問題，回報錯誤時間、證據與未知事項。不要重啟。","apps":[{"app":"Chrome","title":"RDP - production"}]}
-```
+4. Describe the outcome in the user's words. SkyPilot can find or open the terminal and choose commands. Pass a `title` only when needed to distinguish windows. For web RDP target the browser rather than a local shell. Do not repeat uncertain input.
 
 ```json
 {"goal":"在前景打開一個新的小畫家，畫一隻坐著的貓，要有耳朵、鬍鬚和尾巴。不要存檔。","apps":[{"app":"Paint"}],"foreground":true}

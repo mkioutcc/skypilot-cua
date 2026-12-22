@@ -172,6 +172,7 @@ export class LiveWindow implements Surface {
   readonly assist?: Surface['assist'];
   readonly terminal?: Surface['terminal'];
   private terminalTitle?: string;
+  private terminalPrompt?: string;
 
   constructor(private readonly options: { pid: number; window?: number; title?: string; foreground?: boolean; driver?: Driver; auto?: boolean | Assistance }) {
     const { pid, window, auto } = options;
@@ -197,6 +198,7 @@ export class LiveWindow implements Surface {
           return frame;
         };
         return queryTerminal({ pid, window, seen, app, bound, controls: auto === true ? undefined : auto,
+          prompt: this.terminalPrompt, bindPrompt: prompt => { this.terminalPrompt = prompt; },
           change: ms => this.waitForChange(ms, signal), capture, focus }, query, signal, submitted);
       };
       this.assist = async (signal, step) => {

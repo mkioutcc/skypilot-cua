@@ -47,10 +47,20 @@ test('web RDP diagnostics never pick the local terminal or guess between two pro
   const sessions = [open(5, 'WindowsTerminal.exe', 'PowerShell'), open(8, 'chrome.exe', 'RDP — Production')];
   const goal = '在網頁 RDP 終端確認正式站狀態';
   assert.deepEqual(namedApps(goal, sessions), [{app:'chrome',title:'RDP — Production'}]);
+  sessions.push(open(7, 'chrome.exe', 'Documentation'));
+  assert.equal(pick('Chrome',goal,sessions),8);
   sessions.push(open(9, 'chrome.exe', 'RDP — Staging'));
   assert.deepEqual(namedApps(goal, sessions), []);
   assert.throws(()=>pick('Chrome',goal,sessions),/Several terminal/);
   assert.equal(pick({app:'Chrome',title:'Production'},goal,sessions),8);
+});
+
+test('a project question can choose a shell without a special instruction or title', {skip:process.platform!=='win32'},()=>{
+  assert.deepEqual(namedApps('幫我看看專案上傳資料夾最近有哪些檔案',[]),[{app:'powershell'}]);
+  assert.deepEqual(namedApps('用 PowerShell 找專案程式碼',[]),[{app:'powershell'}]);
+  const sessions=[open(4,'WindowsTerminal.exe','ops@api-prod:~'),open(6,'WindowsTerminal.exe','ops@dev:~')];
+  assert.deepEqual(namedApps('在 SSH 的 api-prod 查程式碼',sessions),[{app:'windowsterminal',title:'ops@api-prod:~'}]);
+  assert.deepEqual(namedApps('在正式站查上傳資料夾',[]),[]);
 });
 
 test('only an explicit wish opens another window', () => {

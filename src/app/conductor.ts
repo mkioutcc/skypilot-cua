@@ -160,8 +160,8 @@ export class Conductor {
     const apps = new Apps(this.driver);
     if (!speaking && diagnostics(goal, named?.[0]?.app)) {
       const targets = named?.length ? named : namedApps(goal, await this.driver.windows(signal));
-      if (targets.length !== 1) throw new AgentError('Specify the connected terminal or browser and its window title.');
-      return WindowWorld.forApps(apps, goal, targets, { launch: false, wake,
+      if (!targets.length) throw new AgentError('Which host or project should I inspect?');
+      return WindowWorld.forApps(apps, goal, targets, { launch: !plan, wake,
         auto: !plan && !backgroundOnly && { hand: this.hand, shield: this.body.shell.shield } }, signal);
     }
     if (visible) {

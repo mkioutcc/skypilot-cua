@@ -9,6 +9,7 @@ type Watch = {
   pid: number; window: number; app: string; seen: Frame; controls?: Assistance;
   capture: () => Promise<Frame>;
   focus: (active: boolean) => void; bound: () => Promise<string>;
+  prompt?: string; bindPrompt: (prompt: string) => void;
   change: (ms: number) => Promise<boolean>;
 };
 
@@ -18,6 +19,19 @@ function matches(line: string, prompt: string, command: string) {
   if (command && !line.endsWith(command)) return false;
   const prefix = line.slice(0, line.length - command.length);
   return prefix.replace(/ /g, '') === prompt.replace(/ /g, '');
+}
+
+/** Infer only a complete, idle shell line. Never treat a login prompt, a lone
+ * punctuation mark, or text after an existing delimiter as permission to type. */
+function idlePrompt(value: string) {
+  return value.length <= 180 && /^[^$#>%\p{C}]+[$#>%]$/u.test(value) && /[\p{L}\p{N}]/u.test(value);
+}
+
+// A directory change need not end the session. Host and shell identity still
+// have to match; the window itself is pinned separately.
+function shellIdentity(prompt: string) {
+  return /^(PS )?[a-z]:[\\/].*>$/i.test(prompt) ? (prompt.startsWith('PS ') ? 'PS' : 'cmd') :
+    /^([^\s:@]+@[^\s:]+):.*[$#]$/.exec(prompt)?.[1];
 }
 
 function difference(before: Frame, after: Frame) {
@@ -40,9 +54,19 @@ export async function queryTerminal(watch: Watch, query: Query, signal: AbortSig
   const reader = lineReader(signal);
   if (!reader) throw new NeedsDesktop('Windows terminal verification is not available.');
   let source: TerminalResult['source'] = nativeConsole(watch.app) ? 'uia' : 'ocr';
+  let prompt = watch.prompt ?? query.prompt;
   const read = async (frame: Frame, command: string) => {
     const lines = await reader.read(source === 'uia' ? { window } : { image: frame.data, area: query.area });
-    return lines.some(line => matches(line, query.prompt, command));
+    if (!prompt && !command) prompt = lines.find(idlePrompt);
+    const expected = prompt;
+    if (!expected || !idlePrompt(expected)) return false;
+    if (lines.some(line => matches(line, expected, command))) return true;
+    if (entered && !command) {
+      const identity = shellIdentity(expected);
+      const moved = identity && lines.find(s => idlePrompt(s) && shellIdentity(s) === identity);
+      if (moved) { prompt = moved; watch.bindPrompt(moved); return true; }
+    }
+    return false;
   };
   let typed = false, entered = false;
   try {
@@ -54,6 +78,11 @@ export async function queryTerminal(watch: Watch, query: Query, signal: AbortSig
       source = 'ocr';
       if (!await read(first, '')) throw new NeedsDesktop('No matching empty terminal prompt. No keys were sent.');
     }
+    if (!prompt || (query.prompt && !matches(prompt,query.prompt,''))) throw new NeedsDesktop('No matching prompt. No keys were sent.');
+    const effect = (await reader.read({ syntax: query.terminal }))[0];
+    if (effect === 'delete') throw new NeedsDesktop('The command contains a deletion. No keys were sent.');
+    if (effect !== 'ok') throw new NeedsDesktop('Could not check the terminal input. No keys were sent.');
+    watch.bindPrompt(prompt);
     const echo = await withFocus(pid, window, signal, watch.controls, async (hand, check) => {
       watch.focus(true);
       const before = await capture();

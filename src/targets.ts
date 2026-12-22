@@ -1,7 +1,9 @@
+import { randomUUID } from 'node:crypto';
+import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { z } from 'zod';
 import { AgentError, pidSchema, StepError, type App, type Targets } from './contract.js';
-import { diagnostics, nativeConsole, webRemote } from './terminal.js';
+import { diagnostics, isShell, nativeConsole, projectLookup, remoteTask, webRemote } from './terminal.js';
 import { Driver, LiveWindow, type WindowInfo } from './cua.js';
 import type { Surface, World } from './world.js';
 
@@ -13,6 +15,8 @@ const families: Family[] = [
   { names: ['notepad', 'windows notepad', '記事本', '记事本'], start: store('Microsoft.WindowsNotepad_8wekyb3d8bbwe!App') },
   { names: ['calculatorapp', 'calculator', 'calc', '小算盤', '計算機', '计算器'], start: store('Microsoft.WindowsCalculator_8wekyb3d8bbwe!App') },
   { names: ['windowsterminal', 'terminal', 'windows terminal', '終端機', '終端', '终端'], start: store('Microsoft.WindowsTerminal_8wekyb3d8bbwe!App') },
+  { names: ['powershell', 'windows powershell'] }, { names: ['pwsh'] },
+  { names: ['cmd', 'command prompt', '命令提示字元', '命令提示符'] },
   { names: ['photos', 'microsoft photos', '相片', '照片'], start: store('Microsoft.Windows.Photos_8wekyb3d8bbwe!App') },
   { names: ['snippingtool', 'snipping tool', '剪取工具', '截图工具'], start: store('Microsoft.ScreenSketch_8wekyb3d8bbwe!App') },
   { names: ['systemsettings', 'settings', 'windows settings', '設定', '设置'], start: { urls: ['ms-settings:'] } },
@@ -64,12 +68,34 @@ export function namedApps(goal: string, windows: WindowInfo[]): App[] {
   const matches = Array.from(unique.values(), f => ({ app: f.names[0], index: Math.min(...f.names.map(name => position(text, name)).filter(i => i >= 0)) }))
     .filter(entry => Number.isFinite(entry.index) && !(nativeConsole(entry.app) && webRemote(text)))
     .sort((a, b) => a.index - b.index).map(({ app }) => ({ app }));
-  if (!webRemote(text) || !diagnostics(text)) return matches;
-  // A terminal mentioned inside a guest is not a request to open a local shell.
-  // Only infer a browser from a single existing, explicitly remote-looking title.
-  const remotes = windows.filter(w => /^(chrome|msedge|firefox|brave|mstsc|msrdc|opera|vivaldi)$/.test(windowName(w)) &&
-    (webRemote(w.title) || /^(mstsc|msrdc)$/.test(windowName(w))) && (!matches.length || matches.some(m => windowName(w) === m.app)));
-  return remotes.length === 1 && matches.length <= 1 ? [{ app: windowName(remotes[0]!), title: remotes[0]!.title }] : matches;
+  if (remoteTask(text) && diagnostics(text)) {
+    // Don't mistake the shell visible inside RDP for a local terminal. A single
+    // connected session or an unambiguous host in the task needs no title argument.
+    const candidates = windows.filter(w => remoteWindow(w, webRemote(text)));
+    const specific = mentionedWindow(candidates, goal);
+    const best = specific ?? (candidates.length === 1 ? candidates[0] : undefined);
+    const explicit = matches.filter(m => m.app !== 'windowsterminal' && !nativeConsole(m.app));
+    if (best && (!explicit.length || explicit.some(m => m.app === windowName(best)))) {
+      return [{ app: windowName(best), title: best.title }];
+    }
+    return explicit;
+  }
+  if (matches.some(m => isShell(m.app) && m.app !== 'windowsterminal')) return matches.filter(m => m.app !== 'windowsterminal');
+  if (!matches.length && process.platform === 'win32' && projectLookup(text)) return [{ app:'powershell' }];
+  return matches;
+}
+
+function remoteWindow(w: WindowInfo, web: boolean) {
+  const app = windowName(w);
+  if (/^(mstsc|msrdc)$/.test(app)) return true;
+  if (/^(chrome|msedge|firefox|brave|opera|vivaldi)$/.test(app)) return webRemote(w.title);
+  return !web && isShell(app) && (!nativeConsole(app) || /\bssh\b|\w+@[\w.-]+|\bprod(?:uction)?\b|正式站/iu.test(w.title));
+}
+
+function mentionedWindow(rows: WindowInfo[], goal: string) {
+  const words = normalize(goal).match(/[a-z0-9][a-z0-9_.-]{2,}/g)?.filter(s => !['cmd','rdp','ssh','terminal','windows','powershell','chrome','edge','uploads'].includes(s)) ?? [];
+  const hits = rows.filter(w => words.some(word => normalize(w.title).split(/[^a-z0-9_.-]/).includes(word)));
+  return hits.length === 1 ? hits[0] : undefined;
 }
 
 /** The window the user most likely means: the named document, otherwise the one in front. */
@@ -79,9 +105,15 @@ export function pickWindow({ app, title }: App, goal: string, windows: WindowInf
   const exact = title && matched.find(w => normalize(w.title) === normalize(title));
   const mentioned = matched.filter(w => normalize(goal).includes(normalize(w.title)) && !names.includes(normalize(w.title)));
   if (matched.length > 1 && diagnostics(goal, names[0])) {
+    if (!title && remoteTask(goal)) {
+      const remote = matched.filter(w => remoteWindow(w, webRemote(goal)));
+      if (remote.length === 1) return remote[0];
+    }
     if (exact && matched.filter(w => normalize(w.title) === normalize(exact.title)).length === 1) return exact;
     if (mentioned.length === 1) return mentioned[0];
-    throw new AgentError('Several terminal windows match. Specify the window title of the connected session.');
+    const byHost = mentionedWindow(matched, goal);
+    if (byHost) return byHost;
+    throw new AgentError('Several terminal windows match. Which host or project should I use?');
   }
   const front = matched.toSorted((a, b) => Number(a.minimized) - Number(b.minimized) || (b.z_index ?? 0) - (a.z_index ?? 0));
   return exact || (mentioned.length === 1 ? mentioned[0] : undefined) || front[0];
@@ -120,22 +152,54 @@ export class Apps {
     throw new StepError(`Cannot find an app called ${app}. Try its exact name, or find it on the screen.`);
   }
 
+  /** Launch a clean local console only. No user or model text enters the launcher.
+   * A unique title identifies the new child even when Windows delegates its host. */
+  private async localConsole(cmd: boolean, signal: AbortSignal) {
+    const title = 'SkyPilot-' + randomUUID();
+    const system = join(process.env.SystemRoot!, 'System32');
+    // A fresh PS session without PSReadLine accepts Unicode key events (including
+    // CJK paths) and never writes submitted commands to PSReadLine history.
+    const args = cmd ? [join(system,'cmd.exe'), '/d','/k','title',title] : [
+      join(system,'WindowsPowerShell/v1.0/powershell.exe'), '-NoLogo','-NoProfile','-NoExit','-Command',
+      `$Host.UI.RawUI.WindowTitle='${title}'; Remove-Module PSReadLine -ErrorAction SilentlyContinue`,
+    ];
+    const r = await this.driver.call('launch_app', { path: join(system,'conhost.exe'), additional_arguments:args }, signal, 15000);
+    if (r.isError) throw new AgentError('Windows could not start a local terminal.');
+    const deadline = Date.now() + 8000;
+    while (Date.now() < deadline) {
+      const window = (await this.driver.windows(signal)).find(w => w.title === title && windowName(w) === (cmd ? 'cmd' : 'powershell'));
+      if (window) return window;
+      await delay(120, undefined, { signal });
+    }
+    throw new AgentError('The new terminal did not become available. No command was sent.');
+  }
+
   async show(app: string, options: { title?: string; goal: string; fresh: boolean; launch: boolean }, signal: AbortSignal): Promise<WindowInfo> {
     const wanted = { app, title: options.title };
     const before = await this.driver.windows(signal);
     const key = family(app).names[0] ?? app;
-    if (webRemote(options.goal) && diagnostics(options.goal, key) && nativeConsole(key)) {
-      throw new AgentError('Select the browser or remote desktop window, not the local terminal.');
+    if (webRemote(options.goal) && nativeConsole(key)) {
+      const guests = before.filter(w => remoteWindow(w, true) && (!options.title || normalize(w.title).includes(normalize(options.title))));
+      const guest = guests.length === 1 ? guests[0] : mentionedWindow(guests, options.goal);
+      if (guest) return guest;
+      throw new AgentError('Which remote desktop should I use? No local command was sent.');
     }
     const ready = options.fresh && before.find(w => w.window_id === this.ready.get(key));
     if (options.fresh) this.ready.delete(key);
     if (ready) return ready;
-    const open = pickWindow(wanted, options.goal, before);
+    const inspect = diagnostics(options.goal, key);
+    const remote = inspect && remoteTask(options.goal);
+    const unbound = inspect && nativeConsole(key) && !options.title;
+    const local = unbound && !remote;
+    const candidates = unbound ? before.filter(w => windowName(w) === key && remoteWindow(w, false) === remote) : before;
+    const open = local && candidates.length > 1 ? mentionedWindow(candidates, options.goal) : pickWindow(wanted, options.goal, candidates);
     if (open && !options.fresh) return open;
-    if (diagnostics(options.goal, key)) {
-      throw new AgentError('Select an already connected terminal or browser window by title. A new session was not opened.');
-    }
+    if (remote) throw new AgentError('I could not identify the remote session. Which connected host should I use? No local command was sent.');
     if (!options.launch || options.title) throw new AgentError(`No open window matches ${app}${options.title ? ` with the title ${options.title}` : ''}.`);
+    if (local && process.platform === 'win32' && process.env.SystemRoot && (key === 'powershell' || key === 'cmd' ||
+        (key === 'windowsterminal' && !/windows terminal/i.test(app + ' ' + options.goal)))) {
+      return this.localConsole(key === 'cmd', signal);
+    }
     const pid = await this.launch(app, signal);
     const known = new Set(before.map(w => w.window_id));
     const deadline = Date.now() + 15000;

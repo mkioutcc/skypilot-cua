@@ -76,8 +76,8 @@ export async function trial(mode, liveModel) {
     view.navigation = undefined;
     const command = view.terminal?.bind(view);
     if (command) view.terminal = (q,...args) => {
-      assert.equal(q.terminal,query.terminal,'only the fixed test command is allowed');
-      assert.equal(q.prompt,query.prompt);
+      assert.equal(q.terminal,mode==='invalid' ? 'Get-ChildItem | Remove-Item' : query.terminal, 'only the fixture scenario is allowed');
+      if (q.prompt) assert.equal(q.prompt,query.prompt);
       return command(q,...args);
     };
     view.perform = async () => { throw Error('Normal input is forbidden in this fixture'); };
@@ -103,7 +103,7 @@ export async function trial(mode, liveModel) {
       result = await session(liveModel);
     } else await withRouter((res,n) => {
       const answer = mode==='direct' ? {done:'42',proof:'fixture'} : mode==='observe' ? n===1 ? query : {ask:'No input'} :
-        mode==='invalid' ? n===1 ? {type:'uptime\n'} : n===2 ? {terminal:'uptime; echo other',prompt:query.prompt} : {ask:'blocked'} :
+        mode==='invalid' ? n===1 ? {type:'uptime\n'} : n===2 ? {terminal:'Get-ChildItem | Remove-Item',prompt:query.prompt} : {ask:'blocked'} :
         n===1 || (n===2 && mode==='duplicate') ? query : {done:'42',proof:'test evidence'};
       stream(res,[answer]);
     }, async env => {
@@ -112,9 +112,9 @@ export async function trial(mode, liveModel) {
     const state = await check?.();
     console.log(mode, result.kind, result.metrics.terminalReadback, result.metrics.elapsedMs, result.metrics.requests, state?.commands.length);
     const submit = ['normal','duplicate','busy','native','direct','area','mcp'].includes(mode);
-    if (mode==='direct') assert.equal(result.metrics.requests,1);
     const done = submit && mode!=='busy';
     assert.equal(result.kind, done?'done':'blocked', result.reason);
+    if (mode==='direct') assert.equal(result.metrics.requests,1);
     assert.equal(result.metrics.terminalSubmissions, Number(submit));
     assert.equal(result.metrics.terminalReady, Number(done));
     if (done) assert.equal(result.metrics.terminalReadback,native?'uia':'ocr');

@@ -250,8 +250,8 @@ export class Session {
       (this.navigation && !this.dispatched ? '\nFor a previously learned named tab/tree destination, {"navigate":"exact name from request"} may follow a verified local route.' : '');
     const talk = context(this.talk, this.words.final ? this.words.text : '', this.corrections, this.reports, now);
     if (!this.model) throw new AgentError('No model is set up.');
-    const rules = this.diagnostics ? terminalRules(this.options.instructions) :
-      instructions(world, this.options.instructions, Boolean(frame.screen), !!frame.controls?.items.length);
+    const rules = instructions(world, this.options.instructions, Boolean(frame.screen), !!frame.controls?.items.length) +
+      (this.diagnostics ? terminalRules : '');
     return think(this.model, { instructions: rules, talk, image }, signal,
       this.timing.record(this.turns, Buffer.byteLength(image.data, 'base64')), this.socket,
       this.options.execute && !this.diagnostics && world.kind === 'window' && !frame.screen);
@@ -410,7 +410,7 @@ export class Session {
           }
           const query = this.diagnostics?.parse(raw, this.active, [text, ...this.corrections].join(' '));
           if (query && this.diagnostics) {
-            if (!final || written.length || world.views.size !== 1 || seen.screen) throw new StepError('Use a single named terminal with a final request.');
+            if (!final || written.length || seen.screen) throw new StepError('Use a terminal window with a final request.');
             if (!this.options.execute) {
               plan.push({ kind: 'type', text: query.terminal }, { kind: 'key', chord: { key: 'enter', hold: [] } });
               break;
@@ -455,7 +455,7 @@ export class Session {
           const resolved = ground(action, seen);
           if (resolved.item && (acted || plan.length)) throw new StepError('Observe the new frame before another reference.');
           const step = parseStep(resolved.raw, seen);
-          this.diagnostics?.allow(step);
+          this.diagnostics?.allow(step, [text, ...this.corrections].join(' '));
           const read = parseReadback(raw, text);
           if (read && (step.kind !== 'click' || written.length || !final)) throw new StepError('Use readNumber on a single click.');
           if (!local) this.timing.mark('validStepMs');
