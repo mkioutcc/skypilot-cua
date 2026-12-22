@@ -8,12 +8,12 @@ import { homedir, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { installedApp } from '../dist/host.js';
-import { minimize, ownWindow, pointerOn } from './screen.mjs';
 import { nextStep, withPanel } from './fixture.mjs';
 import { invoke, withMcp } from './client.mjs';
 import { stream, told, withRouter } from './router.mjs';
 
 const electron = process.platform === 'win32' ? installedApp() : undefined;
+const { hideBar, minimize, ownWindow, pointerOn } = electron ? await import('./screen.mjs') : {};
 const options = { skip: !electron && 'Needs Windows and the downloaded app runtime.', timeout: 120000 };
 
 async function until(check, what, ms = 20000) {
@@ -28,18 +28,26 @@ async function until(check, what, ms = 20000) {
 
 /** Looks into the app's own windows through the debugging protocol. */
 async function inspector(port) {
-  const evaluate = async (name, expression) => {
+  const command = async (name, method, params) => {
     const pages = await (await fetch(`http://127.0.0.1:${port}/json`)).json();
     const page = pages.filter(p => p.url.endsWith(`${name}.html`));
     const results = await Promise.all(page.map(p => new Promise((ok, no) => {
       const socket = new WebSocket(p.webSocketDebuggerUrl);
       socket.onerror = no;
-      socket.onopen = () => socket.send(JSON.stringify({ id: 1, method: 'Runtime.evaluate', params: { expression, awaitPromise: true, returnByValue: true, userGesture: true } }));
-      socket.onmessage = m => { const data = JSON.parse(m.data); if (data.id === 1) { socket.close(); ok(data.result.result.value); } };
+      socket.onopen = () => socket.send(JSON.stringify({ id: 1, method, params }));
+      socket.onmessage = m => {
+        const data = JSON.parse(m.data);
+        if (data.id !== 1) return;
+        socket.close();
+        if (data.error || data.result.exceptionDetails) no(new Error(JSON.stringify(data.error ?? data.result.exceptionDetails)));
+        else ok(data.result);
+      };
     })));
     return results;
   };
-  return { evaluate, bar: async expression => (await evaluate('bar', expression))[0] };
+  const evaluate = async (name, expression) => (await command(name, 'Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true, userGesture: true })).map(r => r.result.value);
+  const mouse = (type, x, y) => command('bar', 'Input.dispatchMouseEvent', { type, x, y, button: 'left', buttons: type === 'mouseReleased' ? 0 : 1, clickCount: 1 });
+  return { evaluate, mouse, bar: async expression => (await evaluate('bar', expression))[0] };
 }
 
 async function withApp(reply, use, { switches = [], settings = {}, model = true } = {}) {
@@ -74,6 +82,7 @@ test('an agent question is answered with marks at the right place on the visible
     await withMcp([], env, async (_client, call) => {
       const reply = await call('desktop_run', { goal: '深色模式在哪裡開？' });
       assert.equal(reply.structuredContent.kind, 'done', reply.content[0].text);
+      assert.equal(reply.structuredContent.answer, '已標出位置。');
       assert.equal(reply.structuredContent.metrics.dispatched, 0);
       assert.match(requests[0].input.at(-1).content[1].image_url, /^data:image\/jpeg;base64,.{20000}/);
       const labels = async () => (await evaluate('overlay', `[...document.querySelectorAll('.mark')].map(m => m.querySelector('.label')?.textContent ?? '')`)).flat();
@@ -155,6 +164,47 @@ test('typed requests, stop, and a missing model all answer in the bar', options,
     await bar(type('你好'));
     await until(async () => (await bar(feed)).includes('還沒有設定模型'), 'the setup hint');
   }, { model: false });
+});
+
+test('drag the empty row or its padding, but still click to type and drag to select text', options, async () => {
+  await withApp(() => assert.fail('Dragging should not submit a request.'), async ({ env, bar, mouse, dir }) => {
+    hideBar(env.pid);
+    const row = () => bar('document.getElementById("form").getBoundingClientRect().toJSON()');
+    const corner = () => bar('document.getElementById("card").dataset.corner');
+    const start = await until(async () => {
+      const rect = await row();
+      return rect.width === 288 && rect;
+    }, 'compact row to finish shrinking');
+    const x = Math.round(start.x + start.width / 2), y = Math.round(start.y + start.height / 2);
+    const distance = await bar('Math.round(screen.availWidth * 0.4)');
+    await mouse('mousePressed', x, y);
+    await mouse('mouseMoved', x - distance, y + 30);
+    await mouse('mouseReleased', x, y);
+    await until(async () => await corner() === 'left', 'the empty middle of the compact row to drag the bar left', 2500);
+    assert.equal((await row()).width, start.width, 'dragging must not expand the input');
+    await bar('document.getElementById("unfold").click()');
+    await until(async () => (await row()).width === 440, 'expanded bar');
+    hideBar(env.pid);
+    const wide = await row();
+    const edge = Math.round(wide.x + 150), top = Math.round(wide.y + 3);
+    await mouse('mousePressed', edge, top);
+    await mouse('mouseMoved', edge + 2 * distance, top);
+    await mouse('mouseReleased', edge, top);
+    await until(async () => await corner() === 'right', 'the top edge to drag the expanded bar right', 2500);
+    assert.equal(JSON.parse(await readFile(join(dir, 'settings.json'), 'utf8')).corner, 'right');
+    await bar('document.activeElement.blur()');
+    await mouse('mousePressed', x, y);
+    await mouse('mouseReleased', x, y);
+    assert.equal(await bar('document.activeElement.id'), 'input');
+    await bar('document.getElementById("input").value = "select this text instead"');
+    await mouse('mousePressed', 76, y);
+    await mouse('mouseMoved', 176, y);
+    await mouse('mouseReleased', 176, y);
+    assert.equal(await bar('document.getElementById("input").selectionEnd > document.getElementById("input").selectionStart'), true);
+    assert.equal(await corner(), 'right');
+    await bar('document.getElementById("orb").focus(); document.activeElement.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowLeft", bubbles: true }))');
+    await until(async () => await corner() === 'center', 'keyboard docking');
+  }, { settings: { welcomed: true } });
 });
 
 test('collapsed, the bar stays above everything and still takes requests; a named app is used without the mouse', options, async () => {

@@ -27,7 +27,8 @@ export type FromBar =
   | { type: 'mic'; on: boolean }
   | { type: 'mic-failed'; reason: 'denied' | 'missing' }
   | { type: 'through'; through: boolean }
-  | { type: 'drag'; phase: 'start' | 'move' | 'end' };
+  | { type: 'drag'; x: number; y: number }
+  | { type: 'dock'; corner?: Preferences['corner'] };
 
 /** Overlay geometry is in CSS pixels of the window that shows it. */
 export type Drawn =

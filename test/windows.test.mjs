@@ -113,7 +113,11 @@ test('a task longer than the client waits keeps running and hands over its resul
         assert.equal(early.structuredContent.kind, 'running');
         let state = early;
         for (let i = 0; i < 15 && state.structuredContent.kind === 'running'; i++) state = await call('desktop_status', { wait: true });
-        assert.equal(state.structuredContent.kind ?? state.structuredContent.last?.kind, 'done', state.content[0].text);
+        const result = state.structuredContent.last ?? state.structuredContent;
+        assert.equal(result.kind, 'done', state.content[0].text);
+        assert.equal(result.answer, 'clicked');
+        assert.equal(result.evidence, 'Verified');
+        assert.deepEqual((await call('desktop_status')).structuredContent.last, result);
         assert.equal(clicks(events).length, 1);
       });
     });

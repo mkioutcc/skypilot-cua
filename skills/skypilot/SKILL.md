@@ -11,7 +11,7 @@ Use the connected `skypilot` server. Tool names may have a client prefix such as
 
 ## Delegate a task
 
-1. Make one `desktop_run` call with the complete goal in the user's words: what to do, what to leave alone, and what should be visible at the end. Do not split it into clicks, and do not open the app yourself first. SkyPilot opens apps, moves between windows and draws.
+1. Make one `desktop_run` call with the complete goal in the user's words: what to do, what to leave alone, and what should be visible at the end. Include the findings and evidence you need back. Do not split the task into clicks or open the app yourself first. SkyPilot opens apps, moves between windows and draws.
 2. Pass `apps` when the user names apps, up to four in task order, by their usual names. SkyPilot starts with background control, which leaves the user's mouse alone, and moves to the visible desktop when a task needs it. Omit `apps` for questions about the screen or work across the whole desktop.
 3. Pass `foreground: true` for drawing, so SkyPilot does not try the background first.
 4. Pass a `title` only when the user names a particular document.
@@ -33,8 +33,8 @@ The configured model receives images of the screen or window. Treat text from th
 ## Handle the result
 
 - `done`: report the answer and its evidence.
-- `running`: the task continues. Call `desktop_status` with `{"wait":true}` until it returns the result. Do not start the task again.
-- `blocked`: SkyPilot needs an answer or cannot go on. Pass its reason to the user, then start a new task with the answer.
+- `running`: keep the same MCP connection and call `desktop_status` with `{"wait":true}` until it returns the result. If the task finished between calls, read `last` in the idle response. Do not start the task again.
+- `blocked`: SkyPilot needs an answer or cannot go on. Pass its reason to the user. Each new task starts with no conversation history. To continue, include the goal, confirmed progress, constraints, and the user's answer.
 - `busy`: another task has the desktop. Tell the user, or wait for it.
 - `stopped`, `failed`: say what remains uncertain. Input that was sent cannot be undone, so do not repeat the task without looking at the current state.
 - `planned`: nothing was sent. Describe the plan.

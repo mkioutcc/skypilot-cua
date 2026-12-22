@@ -1,6 +1,7 @@
 const zh = {
   placeholder: '想做什麼？打字或直接說', placeholderBusy: '補充或修正…', send: '送出', stop: '停止', mic: '開始聆聽', mute: '關閉麥克風',
   settings: '設定', hide: '收起', unfold: '展開對話', remove: '從畫面移除', clear: '清除標記', quit: '結束 SkyPilot', open: '開啟 SkyPilot',
+  move: '拖曳移動輸入列，或用左右方向鍵調整位置',
   idle: '想做什麼？', listening: '聆聽中', thinking: '正在看畫面', acting: '操作中', paused: '換你操作，停手後我再繼續', reviewing: '即將執行',
   stopHint: '連按兩下 Esc 停止', goNow: '立即執行', cancel: '取消', from: '來自 {name}',
   stopped: '已停止。', finished: '完成。', downloading: '首次使用，正在下載語音辨識 {share}%', starting: '正在啟動麥克風',
@@ -14,6 +15,7 @@ export type Text = typeof zh;
 const en: Text = {
   placeholder: 'What should we do? Type or just speak', placeholderBusy: 'Add or correct…', send: 'Send', stop: 'Stop', mic: 'Start listening', mute: 'Mute microphone',
   settings: 'Settings', hide: 'Collapse', unfold: 'Show conversation', remove: 'Remove from screen', clear: 'Clear marks', quit: 'Quit SkyPilot', open: 'Open SkyPilot',
+  move: 'Drag or use the left and right arrow keys to move the bar',
   idle: 'What should we do?', listening: 'Listening', thinking: 'Looking at the screen', acting: 'Working', paused: 'Your turn. I continue when you pause', reviewing: 'About to',
   stopHint: 'Press Esc twice to stop', goNow: 'Do it now', cancel: 'Cancel', from: 'from {name}',
   stopped: 'Stopped.', finished: 'Done.', downloading: 'First use: downloading speech recognition {share}%', starting: 'Starting microphone',

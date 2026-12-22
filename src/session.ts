@@ -25,6 +25,7 @@ export class Session {
   private words: { text: string; final: boolean };
   private moreWords = Promise.withResolvers<void>();
   private readonly corrections: string[] = [];
+  private readonly reports: string[] = [];
   private readonly stage: Stage;
   readonly talk: Message[];
   private phase: Phase = 'starting';
@@ -125,9 +126,14 @@ export class Session {
     const others = Array.from(world.views.keys()).filter(name => name !== this.active);
     const now = `[View: ${this.active}, ${frame.width}×${frame.height}.${others.length ? ` Other views: ${others.join(', ')}.` : ''}]`;
     const last = this.talk.at(-1);
-    const goal = this.talk.length > 12 ? `[The request was: ${this.words.text}]\n` : '';
+    const goal = this.talk.length > 12 && this.words.final
+      ? [`[Original request: ${this.words.text}]`, ...this.corrections.map(text => `[Later instruction, takes precedence: ${text}]`), ''].join('\n')
+      : '';
     const talk = last?.role === 'user' ? [...this.talk.slice(0, -1), { role: last.role, text: `${last.text}\n${goal}${now}` }]
       : [...this.talk, { role: 'user' as const, text: goal + now }];
+    // Only restore observations that have rolled out of this task's history. Never replay actions as reminders.
+    const earlier = this.reports.filter(report => !talk.some(m => m.role === 'assistant' && m.text.includes(report)));
+    if (earlier.length) talk.unshift({ role: 'assistant', text: earlier.join('\n') });
     if (!this.model) throw new AgentError('No model is set up.');
     return think(this.model, { instructions: instructions(world, this.options.instructions), talk, image: frame }, signal);
   }
@@ -153,6 +159,7 @@ export class Session {
     this.active = world.views.keys().next().value ?? '';
     let told = '';
     let toldAll = false;
+    let delivered = 0;
     const said: string[] = [];
     let still = 0;
     let confused = 0;
@@ -195,7 +202,8 @@ export class Session {
         continue;
       } else this.tell('user', `[The user is still speaking, the sentence may change and some words may be misheard. Only open the app or page they clearly named, otherwise write {"wait":0}.]\n${text}`);
       told = text;
-      for (const correction of this.corrections.splice(0)) this.tell('user', correction);
+      for (const correction of this.corrections.slice(delivered)) this.tell('user', correction);
+      delivered = this.corrections.length;
 
       if (this.turns >= this.options.maxTurns) return { kind: 'blocked', reason: 'Turn budget exhausted. The task may be incomplete.' };
       this.turns++;
@@ -226,8 +234,12 @@ export class Session {
           if (isGuidance(step)) {
             if (world.kind === 'window' && world.toDesktop && !['say', 'style', 'clear'].includes(step.kind)) throw new NeedsDesktop('Marks need the visible screen.');
             guided = true;
-            if (step.kind === 'say') said.push(step.text);
-            else if ('label' in step && step.label) said.push(step.label);
+            if (step.kind === 'say') {
+              said.push(step.text);
+              const report = brief({ say: step.text });
+              if (!this.reports.includes(report)) this.reports.push(report);
+              if (this.reports.length > 20) this.reports.shift();
+            } else if ('label' in step && step.label) said.push(step.label);
             this.stage.show(step, seen);
           } else if (isInput(step)) {
             if (!final) continue;

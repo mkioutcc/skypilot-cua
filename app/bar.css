@@ -29,6 +29,9 @@ main {
   textarea { max-block-size: 80px; }
 }
 form { display: flex; align-items: end; gap: 6px; padding: 8px; }
+form, #tools, #status, .orb, textarea:placeholder-shown { cursor: grab; }
+form:has(textarea:placeholder-shown), #tools, #status, .orb { touch-action: none; }
+main.dragging, main.dragging * { cursor: grabbing; }
 button { font: inherit; color: inherit; border: 0; background: none; border-radius: 10px; cursor: pointer; }
 button:focus-visible, textarea:focus-visible { outline: 2px solid var(--sky); outline-offset: 1px; }
 textarea {
@@ -52,7 +55,7 @@ svg { inline-size: 20px; block-size: 20px; fill: none; stroke: currentColor; str
 .primary.armed { background: var(--ink); color: #111; &:hover { background: #fff; color: #111; } }
 main[data-busy=true] .primary:not(.armed) { background: var(--ink); color: #111; .send { display: none; } .halt { display: block; } }
 
-.orb { flex: none; inline-size: 36px; block-size: 36px; display: grid; place-items: center; cursor: grab; border-radius: 50%; &:active { cursor: grabbing; } }
+.orb { flex: none; inline-size: 36px; block-size: 36px; display: grid; place-items: center; border-radius: 50%; }
 .orb span {
   inline-size: 22px; block-size: 22px; border-radius: 50%; position: relative; scale: calc(1 + var(--level) * .45); transition: scale 90ms linear, background 240ms;
   background: radial-gradient(circle at 50% 118%, #eaf6ff 0 34%, #8fd0ff 52%, #3a86f0 100%);

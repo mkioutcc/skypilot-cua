@@ -84,6 +84,27 @@ test('a correction while the model writes replaces the rest of the plan', async 
   assert.match(told(requests[1]), /write right instead/);
 });
 
+test('long investigations keep the goal, later corrections and early findings after the history rolls over', async () => {
+  const goal = '查遠端服務為什麼失敗，回報原因和證據。';
+  const correction = '改查測試機，不要重啟。';
+  const finding = '測試機 09:12 回傳 503。';
+  const { result, requests } = await play([
+    (_res, session) => { session.steer(correction); },
+    [{ say: finding }, { key: 'pagedown' }],
+    ...Array.from({ length: 70 }, () => [{ key: 'pagedown' }]),
+    [{ done: '上游服務未啟動。', proof: finding }],
+  ], new Fake(), { goal, options: { maxTurns: 80 } });
+  assert.equal(result.kind, 'done');
+  assert.equal(result.metrics.dispatched, 71);
+  for (const request of requests.slice(2)) {
+    const context = request.input.map(m => m.content[0].text).join('\n');
+    assert.ok(context.includes(goal), 'original goal missing');
+    assert.ok(context.lastIndexOf(correction) > context.lastIndexOf(goal), 'latest correction missing or overridden by the original goal');
+    assert.ok(context.includes(finding), 'early evidence missing');
+  }
+  assert.equal(result.evidence, finding);
+});
+
 test('stop ends a running step at once and nothing follows', async () => {
   const world = new Fake('desktop', async (_step, signal) => { await delay(10000, undefined, { signal }); });
   const started = performance.now();

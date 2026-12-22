@@ -4,7 +4,7 @@ import type { Mark, Point, Rect } from '../contract.js';
 import type { Frame } from '../view.js';
 import type { Preferences } from '../preferences.js';
 import { page, physicalArea } from './eye.js';
-import type { Drawn, FromBar, Look, ToBar, ToOverlay } from './messages.js';
+import type { Drawn, Look, ToBar, ToOverlay } from './messages.js';
 
 const webPreferences = { preload: fileURLToPath(new URL('preload.cjs', import.meta.url)), backgroundThrottling: false, sandbox: true };
 const quiet = { frame: false, transparent: true, resizable: false, maximizable: false, minimizable: false, fullscreenable: false, skipTaskbar: true, hasShadow: false, show: false, thickFrame: false } as const;
@@ -23,7 +23,6 @@ export class Bar {
   static readonly size = { width: 480, height: 460 };
   private shielded = 0;
   private through = true;
-  private grip?: { x: number; y: number };
   private ready = false;
   private readonly queue: ToBar[] = [];
   corner: Preferences['corner'];
@@ -102,17 +101,15 @@ export class Bar {
     }
   }
 
-  drag(phase: Extract<FromBar, { type: 'drag' }>['phase']) {
-    const cursor = screen.getCursorScreenPoint();
-    const [x = 0, y = 0] = this.window.getPosition();
-    if (phase === 'start') this.grip = { x: cursor.x - x, y: cursor.y - y };
-    if (!this.grip) return;
-    if (phase === 'move') return this.window.setBounds({ x: cursor.x - this.grip.x, y: cursor.y - this.grip.y, ...Bar.size });
-    if (phase !== 'end') return;
-    this.grip = undefined;
-    const display = screen.getDisplayNearestPoint(cursor);
-    const share = (x + Bar.size.width / 2 - display.workArea.x) / display.workArea.width;
-    this.corner = share < 0.34 ? 'left' : share > 0.66 ? 'right' : 'center';
+  drag(x: number, y: number) {
+    this.window.setBounds({ x, y, ...Bar.size });
+  }
+
+  dock(corner?: Preferences['corner']) {
+    const bounds = this.window.getBounds();
+    const display = screen.getDisplayMatching(bounds);
+    const share = (bounds.x + bounds.width / 2 - display.workArea.x) / display.workArea.width;
+    this.corner = corner ?? (share < 0.34 ? 'left' : share > 0.66 ? 'right' : 'center');
     this.moved(this.corner);
     this.window.setBounds({ ...this.home(this.corner, display), ...Bar.size });
     this.tell(false);

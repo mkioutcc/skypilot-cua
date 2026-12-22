@@ -11,26 +11,31 @@ const ShowWindow = user.func('bool ShowWindow(intptr_t, int)');
 const GetWindowRect = user.func('bool GetWindowRect(intptr_t, _Out_ int32_t *)');
 const IsIconic = user.func('bool IsIconic(intptr_t)');
 
-function find(pid, matches) {
-  for (let window = 0; (window = FindWindowExW(0, window, null, null));) {
+function find(pid, title = null) {
+  for (let window = 0; (window = FindWindowExW(0, window, null, title));) {
     const owner = [0];
     GetWindowThreadProcessId(window, owner);
-    if (owner[0] === pid && IsWindowVisible(window) && matches(window)) return window;
+    if (owner[0] === pid && IsWindowVisible(window)) return window;
   }
   throw new Error('No such window.');
 }
 /** Whether the real pointer is on a button of the test window. People may move it anywhere else during a test. */
 export function pointerOn(pid, { x, y, width, height }) {
   const r = [0, 0, 0, 0];
-  GetWindowRect(find(pid, () => true), r);
+  GetWindowRect(find(pid), r);
   const [px, py] = device.cursor();
   return px >= r[0] + x && px <= r[0] + x + width && py >= r[1] + y && py <= r[1] + y + height + 40;
 }
 /** Minimizes the window of a process the way the user would, without activating another one. */
 export function minimize(pid) {
-  const window = find(pid, () => true);
+  const window = find(pid);
   ShowWindow(window, 7);
   return () => IsIconic(window);
+}
+
+/** Keep real mouse moves from cancelling synthetic gestures between press and release. */
+export function hideBar(pid) {
+  ShowWindow(find(pid, 'SkyPilot'), 0);
 }
 
 /** How Windows itself sees the bar of the app with this process id. */

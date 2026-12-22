@@ -98,6 +98,8 @@ function hello(message: Extract<ToBar, { type: 'hello' }>) {
   microphone = message.microphone;
   paint(message.look);
   find('input-label', HTMLElement).textContent = text.placeholder;
+  orb.title = text.move;
+  orb.setAttribute('aria-label', text.move);
   find('settings', HTMLElement).textContent = text.settings;
   find('hide', HTMLElement).textContent = text.hide;
   unfold.title = text.unfold;
@@ -250,17 +252,56 @@ find('review-cancel', HTMLElement).addEventListener('click', () => sky.send({ ty
 find('review-go', HTMLElement).addEventListener('click', () => sky.send({ type: 'review', go: true }));
 review.addEventListener('keydown', event => { if (event.key === 'Escape') sky.send({ type: 'review', go: false }); });
 
-orb.addEventListener('pointerdown', event => {
-  orb.setPointerCapture(event.pointerId);
-  sky.send({ type: 'drag', phase: 'start' });
+orb.addEventListener('keydown', event => {
+  if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
+  event.preventDefault();
+  const side = event.key === 'ArrowLeft' ? 'left' : 'right';
+  sky.send({ type: 'dock', corner: card.dataset.corner === 'center' || card.dataset.corner === side ? side : 'center' });
 });
-orb.addEventListener('pointermove', event => { if (orb.hasPointerCapture(event.pointerId)) sky.send({ type: 'drag', phase: 'move' }); });
-orb.addEventListener('lostpointercapture', () => sky.send({ type: 'drag', phase: 'end' }));
+
+// An empty field can be a handle. Don't focus it (and widen the bar) until a click is distinct from a drag.
+let grip: { start: PointerEvent; moving: boolean } | undefined;
+card.addEventListener('pointerdown', event => {
+  const target = event.target;
+  if (grip || !event.isPrimary || event.button !== 0 || !(target instanceof Element)) return;
+  if (!target.closest('#form, #status, #tools') || target.closest('button:not(#orb)')) return;
+  if (target === input && input.value) return;
+  event.preventDefault();
+  card.setPointerCapture(event.pointerId);
+  grip = { start: event, moving: false };
+});
+addEventListener('pointermove', event => {
+  if (!grip || grip.start.pointerId !== event.pointerId) return;
+  if (!(event.buttons & 1)) return release(event);
+  const { start } = grip;
+  if (!grip.moving) {
+    if (Math.hypot(event.screenX - start.screenX, event.screenY - start.screenY) < 4) return;
+    grip.moving = true;
+    card.classList.add('dragging');
+  }
+  sky.send({ type: 'drag', x: Math.round(event.screenX - start.clientX), y: Math.round(event.screenY - start.clientY) });
+});
+// Capture may be cancelled before it takes effect, in which case there's no lostpointercapture.
+function release(event: PointerEvent) {
+  if (grip?.start.pointerId !== event.pointerId) return;
+  const { start, moving } = grip;
+  grip = undefined;
+  if (moving) {
+    card.classList.remove('dragging');
+    sky.send({ type: 'dock' });
+  } else if (event.type === 'pointerup' && start.target === input && (event.target === card || event.target === input)) {
+    input.focus();
+  }
+  pass(!card.matches(':hover'));
+}
+addEventListener('pointerup', release);
+addEventListener('pointercancel', release);
+card.addEventListener('lostpointercapture', release);
 
 /** Everything around the card belongs to the apps below it. */
 let through = true;
 const pass = (next: boolean) => {
-  if (next === through || orb.matches(':active')) return;
+  if (next === through || grip) return;
   through = next;
   sky.send({ type: 'through', through });
 };

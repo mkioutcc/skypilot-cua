@@ -39,7 +39,8 @@ const fromBar = z.discriminatedUnion('type', [
   z.object({ type: z.literal('mic'), on: z.boolean() }),
   z.object({ type: z.literal('mic-failed'), reason: z.enum(['denied', 'missing']) }),
   z.object({ type: z.literal('through'), through: z.boolean() }),
-  z.object({ type: z.literal('drag'), phase: z.enum(['start', 'move', 'end']) }),
+  z.object({ type: z.literal('drag'), x: z.int(), y: z.int() }),
+  z.object({ type: z.literal('dock'), corner: z.enum(['left', 'center', 'right']).optional() }),
 ]);
 const fromOverlay = z.discriminatedUnion('type', [
   z.object({ type: z.literal('ready') }), z.object({ type: z.literal('erase'), id: z.number() }), z.object({ type: z.literal('touch'), on: z.boolean() }),
@@ -198,7 +199,8 @@ async function begin(background: boolean) {
         case 'mic': if (message.on) void voice.start().catch(log); else voice.stop(); break;
         case 'mic-failed': voice.fail(message.reason); break;
         case 'through': bar.letThrough(message.through); break;
-        case 'drag': bar.drag(message.phase); break;
+        case 'drag': bar.drag(message.x, message.y); break;
+        case 'dock': bar.dock(message.corner); break;
       }
       return;
     }
@@ -239,6 +241,9 @@ async function begin(background: boolean) {
     if (quitting) return;
     event.preventDefault();
     quitting = true;
+    // Pointer and microphone events can still be queued when Electron destroys the bar.
+    ipcMain.removeAllListeners('sky');
+    ipcMain.removeAllListeners('audio');
     globalShortcut.unregisterAll();
     voice.close();
     release();
