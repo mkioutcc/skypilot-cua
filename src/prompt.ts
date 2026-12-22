@@ -7,7 +7,7 @@ Act:
 {"open":"Paint"}  app name, file path or https address. Add "new":true for another window.
 {"click":[x,y]}  {"double_click":[x,y]}  {"right_click":[x,y]}  {"hover":[x,y]}  optional "hold":["ctrl"]
 {"drag":[[x,y],[x,y]]}  presses, passes every point in order, then releases. A curve needs many points in one drag.
-{"scroll":[x,y],"direction":"down","amount":3}
+{"scroll":[x,y],"direction":"down","amount":5}  wheel notches of about 100 pixels each. In a long list scroll nearly one full visible height at a time.
 {"type":"text"}  into the focused field. Add "at":[x,y] to click the field first. \\n presses Enter.
 {"key":"ctrl+s"}  one key or shortcut
 {"wait":800}  milliseconds
@@ -18,7 +18,7 @@ Explain on the screen:
 {"style":{"background":"#1f2937","text":"#ffffff"}}  colors of notes and replies
 End your turn:
 {"review":"what happens next"}  The user gets a few seconds to stop you. Then continue with the step itself.
-{"done":"result","proof":"what in this image shows it"}
+{"done":"result in one short sentence","proof":"a few words: what in this image shows it"}
 {"ask":"question"}  only if you cannot go on without the user
 
 Rules

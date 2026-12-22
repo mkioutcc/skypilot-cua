@@ -227,3 +227,13 @@ test('after acting, the model is told that its steps were sent', async () => {
   const { requests } = await play([[{ click: [5, 5] }, { type: 'hi' }], [{ done: 'ok', proof: 'p' }]], world);
   assert.match(told(requests[1]), /Sent: 2 steps, and the view changed.*do not send them again/);
 });
+
+test('a question written together with steps waits until the model has seen their effect', async () => {
+  const world = new Fake();
+  const { result, requests } = await play([[{ click: [5, 5] }, { ask: 'Did it work?' }], [{ done: 'It worked', proof: 'p' }]], world);
+  assert.equal(result.kind, 'done');
+  assert.equal(requests.length, 2);
+  const { result: stuck } = await play([[{ ask: 'Which one?' }]], new Fake());
+  assert.equal(stuck.kind, 'blocked');
+  assert.equal(stuck.reason, 'Which one?');
+});

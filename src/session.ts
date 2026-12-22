@@ -282,7 +282,8 @@ export class Session {
         if (await toDesktop(escalate)) continue;
         fact = `${escalate} Not available here. Find another way or ask the user.`;
       }
-      if (finish?.kind === 'ask' && final) return { kind: 'blocked', reason: finish.text };
+      // A question written together with steps is often answered by what those steps show.
+      if (finish?.kind === 'ask' && final && !acted) return { kind: 'blocked', reason: finish.text };
       const settle = acted > 0 || waited;
       frame = await this.look(world, signal, settle);
       if (fact) this.tell('user', `[${fact}]`);
