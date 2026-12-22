@@ -143,14 +143,19 @@ async function* texts(response: Response) {
 }
 
 /** Yields each JSON object as soon as the model has finished writing it. */
-export async function* think(config: ModelConfig, request: Request, signal: AbortSignal): AsyncGenerator<unknown> {
+export async function* think(config: ModelConfig, request: Request, signal: AbortSignal,
+  report?: (event: 'request' | 'text' | 'cancelled') => void): AsyncGenerator<unknown> {
   for (let attempt = 1; ; attempt++) {
     const scanner = new ObjectScanner();
     const deadline = AbortSignal.timeout(90000);
     let count = 0;
     try {
+      signal.throwIfAborted();
+      report?.('request');
       const response = await open(config, request, AbortSignal.any([signal, deadline]));
+      let started = false;
       for await (const text of texts(response)) {
+        if (!started && text) { started = true; report?.('text'); }
         for (const value of scanner.push(text)) for (const step of unwrap(value)) {
           count++;
           yield step;
@@ -160,6 +165,7 @@ export async function* think(config: ModelConfig, request: Request, signal: Abor
       if (!count) throw new StepError('Reply with JSON lines only.');
       return;
     } catch (error) {
+      if (signal.aborted || deadline.aborted) report?.('cancelled');
       signal.throwIfAborted();
       if (error instanceof AgentError || error instanceof StepError) throw error;
       const reason = error instanceof Transient ? error.message : deadline.aborted ? 'The model took too long to answer.' : 'The model connection was interrupted.';

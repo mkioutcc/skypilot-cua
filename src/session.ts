@@ -2,9 +2,10 @@ import { setTimeout as delay } from 'node:timers/promises';
 import type { ModelConfig } from './config.js';
 import { AgentError, brief, isGuidance, isInput, parseStep, StepError, type Input, type Step } from './contract.js';
 import { think, type Message } from './model.js';
+import { Navigation } from './navigation.js';
 import { instructions } from './prompt.js';
 import { identical, mostlySame, type Frame } from './view.js';
-import { Changed, NeedsDesktop, type Phase, type Stage, type Surface, type World } from './world.js';
+import { Changed, NeedsDesktop, Unsent, type Phase, type Stage, type Surface, type World } from './world.js';
 
 export type Limits = { maxTurns: number; timeoutMs: number };
 export type Options = Limits & { model: () => Promise<ModelConfig>; execute: boolean; instructions: string };
@@ -35,6 +36,13 @@ export class Session {
   private turns = 0;
   private dispatched = 0;
   private modelMs = 0;
+  private navigation?: Navigation;
+  private borrowing = false;
+  private readonly stats = {
+    foregroundLoans: 0, requests: 0, cancelledRequests: 0, imageBytes: 0, firstTokenMs: null as number | null,
+    firstActionMs: null as number | null, observeMs: 0, inputMs: 0, uiaMs: 0,
+    learnedRoutes: 0, reusedSteps: 0, verifiedSelections: 0, unexpectedSelections: 0,
+  };
 
   constructor(
     private readonly options: Options, goal: string,
@@ -47,7 +55,7 @@ export class Session {
 
   status() {
     return { phase: this.phase, target: this.active, turns: this.turns, dispatched: this.dispatched,
-      modelMs: Math.round(this.modelMs), elapsedMs: Math.round(performance.now() - this.start) };
+      ...this.stats, borrowingFocus: this.borrowing, modelMs: Math.round(this.modelMs), elapsedMs: Math.round(performance.now() - this.start) };
   }
 
   stop() {
@@ -57,6 +65,7 @@ export class Session {
   /** New wishes replace whatever the model is still writing. */
   steer(correction: string) {
     if (this.stopping.signal.aborted || this.phase === 'closing') throw new AgentError('This task has already ended.');
+    this.navigation?.cancel();
     this.corrections.push(correction);
     this.revise();
   }
@@ -103,10 +112,11 @@ export class Session {
       signal.throwIfAborted();
     } catch (error) {
       if (signal.aborted) outcome = { kind: 'stopped', reason: timeout.aborted ? 'Time budget exhausted. Check any input already sent.' : 'Stopped. Check any input already sent.' };
-      else if (error instanceof NeedsDesktop) outcome = { kind: 'blocked', reason: `${error.message} Background task stopped. Check any input already sent. Use foreground mode only if requested.` };
+      else if (error instanceof NeedsDesktop) outcome = { kind: 'blocked', reason: `${error.message} Check any input already sent. No unconfirmed input was repeated in the foreground.` };
       else outcome = { kind: 'failed', reason: error instanceof AgentError ? error.message : `Unexpected problem: ${error instanceof Error ? error.message : 'unknown'}` };
     }
     this.enter('closing');
+    if (this.navigation?.finish(outcome.kind === 'done' && !!outcome.evidence && !this.corrections.length)) this.stats.learnedRoutes++;
     await world?.close().catch(() => {});
     if (outcome.kind !== 'done') this.tell('user', `[That task ended: ${outcome.kind === 'planned' ? 'plan only' : outcome.reason}]`);
     return { ...outcome, metrics: this.status() };
@@ -118,9 +128,51 @@ export class Session {
     return found;
   }
 
+  private async assist(surface: Surface, signal: AbortSignal, step?: Input) {
+    signal.throwIfAborted();
+    this.navigation?.cancel();
+    this.borrowing = true;
+    this.stats.foregroundLoans++;
+    this.stage.foreground?.(true);
+    try { return await surface.assist!(signal, step); }
+    finally {
+      this.borrowing = false;
+      this.stage.foreground?.(false);
+    }
+  }
+
+  /** Never transfer uncertain input. After a no-op the model must see the new frame and
+   * choose a different approach before it can borrow focus. */
+  private async act(surface: Surface, step: Input, signal: AbortSignal, learned: boolean, previous: Input[]) {
+    this.enter('acting');
+    const started = performance.now();
+    this.stats.firstActionMs ??= Math.round(started - this.start);
+    try {
+      const alternative = surface.assist && !learned && previous.length && previous.every(input => input.kind !== step.kind);
+      if (!alternative) {
+        try {
+          await surface.perform(step, signal, learned);
+          return false;
+        } catch (error) {
+          if (!(error instanceof Unsent) || !surface.assist || learned) throw error;
+        }
+      }
+      await this.assist(surface, signal, step);
+      return true;
+    } finally { this.stats.inputMs += Math.round(performance.now() - started); }
+  }
+
   private async look(world: World, signal: AbortSignal, settle = false) {
     this.enter('looking');
-    return await this.surface(world).observe(signal, settle);
+    const start = performance.now();
+    const surface = this.surface(world);
+    try { return await surface.observe(signal, settle); }
+    catch (error) {
+      if (!(error instanceof NeedsDesktop) || !surface.assist) throw error;
+      const frame = await this.assist(surface, signal);
+      if (!frame) throw error;
+      return frame;
+    } finally { this.stats.observeMs += Math.round(performance.now() - start); }
   }
 
   private reply(world: World, frame: Frame, signal: AbortSignal) {
@@ -136,7 +188,15 @@ export class Session {
     const earlier = this.reports.filter(report => !talk.some(m => m.role === 'assistant' && m.text.includes(report)));
     if (earlier.length) talk.unshift({ role: 'assistant', text: earlier.join('\n') });
     if (!this.model) throw new AgentError('No model is set up.');
-    return think(this.model, { instructions: instructions(world, this.options.instructions, Boolean(frame.screen)), talk, image: frame }, signal);
+    let sent = 0;
+    return think(this.model, { instructions: instructions(world, this.options.instructions, Boolean(frame.screen)), talk, image: frame }, signal, event => {
+      if (event === 'request') {
+        sent = performance.now();
+        this.stats.requests++;
+        this.stats.imageBytes += Buffer.byteLength(frame.data, 'base64');
+      } else if (event === 'text') this.stats.firstTokenMs ??= Math.round(performance.now() - sent);
+      else this.stats.cancelledRequests++;
+    });
   }
 
   /** Pages keep loading while the model thinks. Resolves to true once the image it got is out of date and the view is calm again. */
@@ -162,6 +222,7 @@ export class Session {
     let delivered = 0;
     const said: string[] = [];
     let still = 0;
+    let unconfirmed: Input[] = [];
     let confused = 0;
     let unsettled = 0;
     let chatty = 0;
@@ -169,7 +230,16 @@ export class Session {
     const plan: Input[] = [];
     const see = (settle = false) => this.look(world, signal, settle);
     let frame = await see();
+    // No replay on plans, speech, follow-ups, cross-window tasks or a desktop overview.
+    if (world.kind === 'window' && world.views.size === 1 && !frame.screen && this.options.execute &&
+        this.words.final && !this.talk.length && !this.corrections.length) {
+      const start = performance.now();
+      this.navigation = await Navigation.start(this.surface(world), frame, this.words.text, this.options.instructions, signal);
+      this.stats.uiaMs += Math.round(performance.now() - start);
+    }
     while (true) {
+      signal.throwIfAborted();
+      if (this.corrections.length) this.navigation?.cancel();
       const { text, final } = this.words;
       if (final) {
         if (!toldAll) this.tell('user', told ? `[The user finished speaking. Words may be misheard, so go by what makes sense. The complete request:]\n${text}` : text);
@@ -194,21 +264,25 @@ export class Session {
       const turn = AbortSignal.any([signal, revision, stale.signal]);
       const seen = frame;
       const written: string[] = [];
+      const steps: Step[] = [];
+      const reuse = this.turns < this.options.maxTurns ? this.navigation?.next() : undefined;
       let acted = 0;
+      let assisted = false;
       let guided = false;
       let waited = false;
       let finish: Extract<Step, { kind: 'done' | 'ask' }> | undefined;
       let fact = '';
-      this.enter('thinking');
-      const watching = final && renewed < 2 ? this.outdated(world, seen, AbortSignal.any([turn, begun.signal])).then(late => { if (late) stale.abort(); }) : undefined;
+      this.enter(reuse ? 'acting' : 'thinking');
+      const watching = !reuse && final && renewed < 2 ? this.outdated(world, seen, AbortSignal.any([turn, begun.signal])).then(late => { if (late) stale.abort(); }) : undefined;
       try {
-        for await (const raw of this.reply(world, seen, turn)) {
+        for await (const raw of reuse ? [reuse] : this.reply(world, seen, turn)) {
           if (!written.length) {
             begun.abort();
             await watching;
             turn.throwIfAborted();
           }
           const step = parseStep(raw, seen);
+          steps.push(step);
           written.push(brief(raw));
           turn.throwIfAborted();
           if (isGuidance(step)) {
@@ -227,13 +301,15 @@ export class Session {
               plan.push(step);
               continue;
             }
-            this.enter('acting');
-            await this.surface(world).perform(step, turn);
+            assisted = await this.act(this.surface(world), step, turn, !!reuse, acted ? [] : unconfirmed);
+            if (reuse) this.stats.reusedSteps++;
             this.dispatched++;
             acted++;
+            if (assisted) break; // The window may have changed: discard streamed steps and observe.
           } else if (step.kind === 'open') {
             if (!this.options.execute) return { kind: 'blocked', reason: `Planning only. The first step is to open ${step.app}.` };
             this.enter('acting');
+            this.stats.firstActionMs ??= Math.round(performance.now() - this.start);
             this.active = await world.open(step.app, step.fresh, turn);
             this.dispatched++;
             acted++;
@@ -255,10 +331,11 @@ export class Session {
             finish = step;
             break;
           }
-          this.enter('thinking');
+          if (!reuse) this.enter('thinking');
         }
         confused = 0;
       } catch (error) {
+        this.navigation?.cancel();
         signal.throwIfAborted();
         if (stale.signal.aborted) this.turns--;
         else if (revision.aborted) fact = acted ? 'New words from the user. Your remaining steps were not sent.' : '';
@@ -280,18 +357,39 @@ export class Session {
       renewed = 0;
       if (plan.length) return { kind: 'planned', actions: plan };
       // A question written together with steps is often answered by what those steps show.
-      if (finish?.kind === 'ask' && final && !acted) return { kind: 'blocked', reason: finish.text };
+      if (finish?.kind === 'ask' && final && !acted && !revision.aborted) {
+        this.navigation?.cancel();
+        return { kind: 'blocked', reason: finish.text };
+      }
       const settle = acted > 0 || waited;
       frame = await see(settle);
+      if (this.navigation && !revision.aborted) {
+        const start = performance.now();
+        const selection = await this.navigation.verify(steps, this.surface(world), seen, frame, signal);
+        this.stats.uiaMs += Math.round(performance.now() - start);
+        if (selection === 'verified') {
+          this.stats.verifiedSelections++;
+          fact = 'The navigation target is now selected. Verify the requested content in the new image before reporting success.';
+        } else if (selection === 'unexpected') {
+          this.stats.unexpectedSelections++;
+          fact = 'Selection unconfirmed. Check the new image for an error or an unexpected view. Do not repeat the click.';
+        }
+      }
       if (fact) this.tell('user', `[${fact}]`);
       if (revision.aborted || !final) continue;
       if (finish?.kind === 'done') {
         // A claim holds for the image the model saw, not for the effect of steps in the same reply.
-        if (!acted && (mostlySame(seen.grid, frame.grid) || ++unsettled > 2)) return { kind: 'done', answer: finish.answer, evidence: finish.proof };
+        if (!acted && mostlySame(seen.grid, frame.grid)) return { kind: 'done', answer: finish.answer, evidence: finish.proof };
+        if (!acted && ++unsettled > 2) {
+          if (!this.dispatched) return { kind: 'done', answer: finish.answer, evidence: finish.proof };
+          return { kind: 'blocked', reason: 'The view kept changing. Check the result before continuing.' };
+        }
         this.tell('user', '[Check the new image. If it shows the result, write done again with that proof.]');
         continue;
       }
+      unconfirmed = [];
       if (acted && identical(seen.grid, frame.grid)) {
+        if (!assisted && !reuse) unconfirmed = steps.filter(isInput);
         still++;
         if (world.kind === 'window' && still >= 2) throw new NeedsDesktop('Background input had no visible effect.');
         if (still >= 4) return { kind: 'blocked', reason: 'Input had no visible effect. The app may be busy, protected or run as administrator.' };
@@ -299,7 +397,7 @@ export class Session {
       } else if (acted) {
         still = 0;
         // Without this, a dialog that closed after Save looks to the model as if nothing had happened yet.
-        if (!fact) this.tell('user', `[Sent: ${acted} ${acted === 1 ? 'step' : 'steps'}, and the view changed. They took effect, do not send them again. Go on from the new image, or write done.]`);
+        if (!fact) this.tell('user', `[Sent: ${acted} ${acted === 1 ? 'step' : 'steps'}, and the view changed. The result is not verified yet; do not send them again. Check the new image for errors and the requested result.]`);
       }
       if (guided && !acted && !waited && !fact) {
         if (++chatty > 1) return { kind: 'done', answer: said.join('\n'), evidence: '' };

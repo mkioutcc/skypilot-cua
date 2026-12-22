@@ -17,6 +17,7 @@ const help = `SkyPilot ${version} • talk to your computer, watch it work
   skypilot doctor                      Check driver, model and app without capturing a screen
   skypilot run "Read the result in Excel"
   skypilot run --app Notepad "Type Hello"
+  skypilot memory on | off | list | forget ID | clear   Manage local navigation learning (off by default)
   skypilot status | stop               Inspect or interrupt the current task
   skypilot mcp                         Start the MCP server over stdio
 
@@ -31,8 +32,8 @@ Model:   SKYPILOT_MODEL, SKYPILOT_BASE_URL and SKYPILOT_API_KEY
          or --model ID [--config FILE [--provider ID] [--key-env NAME]] [--effort low]
 Limits:  --max-turns 60 (2-200), --timeout 900 (seconds, 5-3600)
 
---plan shows the next steps without input. Tasks stay in the background unless you specify
---foreground, which uses the real pointer and keyboard.
+--plan shows the next steps without input. Windows starts in the background and borrows
+focus when needed. Use --background to forbid that, or --foreground to start on screen.
 Stop a task with Ctrl+C, skypilot stop, or Esc twice while the desktop app runs.
 While a task runs, type a correction and press Enter to steer.`;
 
@@ -91,6 +92,10 @@ async function main() {
   const { values, positionals: [command, ...args] } = argumentsFromHost();
   if (values.version) return console.log(version);
   if (values.help || !command || command === 'help') return console.log(help);
+  if (command === 'memory') {
+    const { manageMemory } = await import('./memory.js');
+    return console.log(JSON.stringify(manageMemory(args), null, 2));
+  }
   if (command === 'setup' || command === 'uninstall') {
     if (args.length) throw new AgentError(`Use skypilot ${command} --harness pi to select Pi.`);
     const { setup } = await import('./setup.js');
@@ -125,7 +130,9 @@ async function main() {
   }
   const wanted = values.app !== undefined ? appSchema.safeParse({ app: values.app, title: values.title }) : undefined;
   if (wanted && !wanted.success) throw new AgentError('Expected an application name and nonempty title filter.');
+  if (values.background && values.foreground) throw new AgentError('Use either --background or --foreground.');
   const settings: Settings = {
+    backgroundOnly: values.background,
     targets, model: () => loadModel(values), foreground: values.foreground ?? false, execute: !values.plan && (!targets || Boolean(values.execute)),
     ownModel: Boolean(values.model ?? values.config ?? values.provider ?? values.effort),
     maxTurns: limit(values['max-turns'], 2, 200), timeoutMs: 1000 * limit(values.timeout, 5, 3600),

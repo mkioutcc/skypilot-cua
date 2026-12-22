@@ -24,5 +24,11 @@ fieldset { border: 0; padding: 0; min-inline-size: 0; }
 .sample { padding: 7px 12px; border-radius: 12px; box-shadow: 0 0 0 1px var(--line); margin-inline-start: auto; }
 .actions { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
 button.act { font: inherit; padding: 8px 16px; border: 0; border-radius: 9px; background: #30343d; color: inherit; cursor: pointer; transition: background 160ms; &:hover { background: #3d424d; } &.main { background: var(--sky); color: #08233a; font-weight: 600; &:hover { background: #9bd2ff; } } &:disabled { opacity: .5; cursor: default; } }
+summary { color: var(--sky); cursor: pointer; padding-block: 4px; }
+.routes { max-block-size: 220px; overflow: auto; }
+.route { display: flex; align-items: center; justify-content: space-between; gap: 12px; border-block-start: 1px solid var(--line); padding: 9px 2px; overflow-wrap: anywhere;
+  small { display: block; }
+  button { flex-shrink: 0; }
+}
 .result { &.good { color: #7ddc9a; } &.bad { color: #ff938a; } }
 #toast { position: fixed; inset-block-end: 18px; inset-inline: 0; margin: auto; inline-size: max-content; max-inline-size: 90%; padding: 8px 16px; border-radius: 10px; background: #2a2d34; box-shadow: 0 6px 20px rgb(0 0 0 / .4); opacity: 0; translate: 0 8px; transition: opacity 180ms, translate 220ms; &.on { opacity: 1; translate: 0; } &.bad { background: #5a2421; } @media (prefers-reduced-motion: reduce) { translate: none; } }

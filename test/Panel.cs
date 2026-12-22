@@ -48,6 +48,13 @@ sealed class Trial : Form {
     }
 
     Trial() {
+        KeyPreview = true;
+        KeyDown += delegate(object sender, KeyEventArgs e) {
+            if (e.KeyCode != Keys.F8 || !e.Control || !e.Shift) return;
+            e.Handled = true;
+            result.Text = "Shortcut received";
+            Console.WriteLine("shortcut");
+        };
         Text = "SkyPilot | disposable test panel";
         ClientSize = new Size(640, 340);
         FormBorderStyle = FormBorderStyle.FixedSingle;
@@ -63,7 +70,29 @@ sealed class Trial : Form {
         int left = int.Parse(code) % 2 == 0 ? 40 : 340;
         AddChoice(mint, "MINT", left, Color.FromArgb(0, 117, 96));
         AddChoice(plum, "PLUM", 380 - left, Color.FromArgb(119, 62, 135));
+        var args = Environment.GetCommandLineArgs();
+        if (args.Length == 2) {
+            string mode = args[1];
+            Controls.Clear();
+            var tabs = new TabControl { Dock = DockStyle.Fill, SizeMode = TabSizeMode.Fixed, ItemSize = new Size(130, 44) };
+            tabs.TabPages.Add("Start");
+            tabs.TabPages.Add(mode == "moved" ? "Details" : "Overview");
+            tabs.TabPages.Add(mode == "moved" ? "Overview" : "Details");
+            if (mode == "duplicate") tabs.TabPages.Add("Overview");
+            tabs.TabPages[mode == "moved" ? 1 : 2].Controls.Add(result);
+            result.Text = "Verified  " + code;
+            tabs.Selecting += delegate(object sender, TabControlCancelEventArgs e) {
+                if (mode == "refuse" && e.TabPageIndex != 0) { Console.WriteLine("refused"); e.Cancel = true; }
+            };
+            tabs.SelectedIndexChanged += delegate { Console.WriteLine("tab " + tabs.SelectedTab.Text); };
+            Controls.Add(tabs);
+        }
         Shown += delegate {
+            // A previous pointer test may have ended on a color. Do not start under the user's cursor.
+            if (args.Length == 1 && RectangleToScreen(new Rectangle(0, 140, 640, 170)).Contains(Cursor.Position)) {
+                var work = Screen.FromControl(this).WorkingArea;
+                Top = Top - 190 >= work.Top ? Top - 190 : Math.Min(Top + 190, work.Bottom - Height);
+            }
             BeginInvoke(new Action(delegate { Console.WriteLine("ready " + left); }));
             IntPtr self = Handle;
             var follow = new System.Threading.Thread(new System.Threading.ThreadStart(delegate { Follow(self); }));

@@ -48,6 +48,23 @@ export class Hand {
   private sentAt = 0;
   private escapeAt = 0;
   pace: Pace = 'balanced';
+  /** A temporary foreground loan must not type or press in a different app. */
+  private target?: number;
+
+  async scoped<T>(window: number, work: () => Promise<T>) {
+    this.target = window;
+    try { return await work(); }
+    finally { this.release(); this.target = undefined; }
+  }
+
+  /** Restore a borrowed pointer only if nobody moved it after our last injected move. */
+  returnPointer(origin: Point) {
+    if (this.left && !this.touched && distance(this.device.cursor(), this.left) === 0 && distance(this.left, origin)) this.place(origin);
+  }
+
+  private checkFocus() {
+    if (this.target && this.device.focus() !== this.target) throw new Changed('The target lost focus. Check any input already sent.');
+  }
 
   constructor(private readonly device: Device, private readonly paused: (paused: boolean) => void = () => {}) {}
 
@@ -148,6 +165,7 @@ export class Hand {
   }
 
   private press(button: Button) {
+    this.checkFocus();
     this.heldButtons.add(button);
     this.device.button(button, true);
     this.sent();
@@ -160,6 +178,7 @@ export class Hand {
   }
 
   private down(key: string) {
+    this.checkFocus();
     if (key === 'escape') this.escapeAt = performance.now();
     this.heldKeys.add(key);
     this.device.key(key, true);
@@ -242,6 +261,7 @@ export class Hand {
     const sign = direction === 'up' || direction === 'right' ? 1 : -1;
     for (let i = 0; i < amount; i++) {
       await this.guard(signal);
+      this.checkFocus();
       this.device.wheel(sign * 120, direction === 'left' || direction === 'right');
       this.sent();
       await delay(14, undefined, { signal });
@@ -261,6 +281,7 @@ export class Hand {
           signal.throwIfAborted();
           // A moving mouse does no harm to typing. Another window in front does.
           if (this.device.focus() !== focus) throw new Changed('Another window took the keyboard while text was typed. Part of the text may have arrived.');
+          this.checkFocus();
           this.device.text(letters.slice(i, i + chunk).join(''));
           this.sent();
           await delay(gap, undefined, { signal });

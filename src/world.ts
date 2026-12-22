@@ -1,20 +1,28 @@
 import type { Guidance, Input } from './contract.js';
+import type { NavigationMap } from './navigation.js';
 import type { Frame, Grid } from './view.js';
 
 /** The view no longer matches what the model saw, so the step was not sent. */
 export class Changed extends Error {}
 
-/** Background work must stop rather than commandeer the user's desktop. */
+/** Missing view or uncertain delivery: never retry the last input on this signal. */
 export class NeedsDesktop extends Error {}
+
+/** A capability rejection with positive evidence that NO input was attempted. */
+export class Unsent extends NeedsDesktop {}
 
 /** One view the model can see and control: a single window, or a whole screen. */
 export interface Surface {
   /** What it returns is what the model plans on until the next call. */
   observe(signal: AbortSignal, settle?: boolean): Promise<Frame>;
+  /** A bounded, local-only UIA read, when bound to one named background window. */
+  navigation?(frame: Frame, signal: AbortSignal): Promise<NavigationMap | undefined>;
   /** How the view looks right now, without a new image for the model. */
   peek(signal: AbortSignal): Promise<Grid>;
   /** Throws Changed if the target no longer looks like it did in that frame. */
-  perform(step: Input, signal: AbortSignal): Promise<void>;
+  perform(step: Input, signal: AbortSignal, learned?: boolean): Promise<void>;
+  /** Optional, scoped to the already selected window. No step means re-observe only. */
+  assist?: (signal: AbortSignal, step?: Input) => Promise<Frame | undefined>;
 }
 
 export interface World {
@@ -30,6 +38,7 @@ export type Phase = 'starting' | 'looking' | 'thinking' | 'acting' | 'listening'
 /** Where the user follows along. */
 export interface Stage {
   phase(phase: Phase): void;
+  foreground?(active: boolean): void;
   show(step: Guidance, frame: Frame): void;
   /** Resolves when the user had time to object. */
   review(text: string, signal: AbortSignal): Promise<void>;

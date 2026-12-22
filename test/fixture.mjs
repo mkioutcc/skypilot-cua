@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url';
  */
 export const nextStep = ({ mint, events }, done) => events.some(e => e.startsWith('click ')) ? done : { click: [mint + 130, 250] };
 
-export async function withPanel(use) {
+export async function withPanel(use, mode = '') {
   if (process.platform !== 'win32') throw new Error('The live panel needs Windows.');
   const dir = await mkdtemp(join(tmpdir(), 'skypilot-trial-'));
   const exe = join(dir, 'SkyPilotFixture.exe');
@@ -19,7 +19,7 @@ export async function withPanel(use) {
   try {
     const csc = join(process.env.SystemRoot, 'Microsoft.NET', 'Framework64', 'v4.0.30319', 'csc.exe');
     execFileSync(csc, ['/nologo', '/target:winexe', '/out:' + exe, fileURLToPath(new URL('Panel.cs', import.meta.url))], { windowsHide: true });
-    app = spawn(exe, [], { windowsHide: true, stdio: ['pipe', 'pipe', 'inherit'] });
+    app = spawn(exe, mode ? [mode] : [], { windowsHide: true, stdio: ['pipe', 'pipe', 'inherit'] });
     const lines = createInterface({ input: app.stdout });
     const events = [];
     lines.on('line', line => events.push(line));

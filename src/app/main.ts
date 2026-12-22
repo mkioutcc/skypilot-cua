@@ -6,6 +6,7 @@ import { z } from 'zod';
 import { loadModel, responsesUrl, type ModelConfig } from '../config.js';
 import { hold } from '../control.js';
 import { AgentError } from '../contract.js';
+import { manageMemory } from '../memory.js';
 import { think } from '../model.js';
 import { home, loadPreferences, savePreferences, type Preferences } from '../preferences.js';
 import { version } from '../version.js';
@@ -149,6 +150,11 @@ async function begin(background: boolean) {
 
   const answer = async (message: ToMain): Promise<Reply> => {
     switch (message.type) {
+      case 'memory': {
+        const action = z.enum(['list', 'on', 'off', 'forget']).parse(message.action);
+        const args = action === 'forget' ? [action, String(z.int().positive().parse(message.id))] : [action];
+        return { ok: true, memory: manageMemory(args) };
+      }
       case 'load': return { ok: true, state: await state() };
       case 'save': {
         const before = preferences;

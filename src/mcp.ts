@@ -38,17 +38,18 @@ export async function serve(settings: Settings, shutdown: AbortSignal, patience:
     inputSchema: z.strictObject({
       goal: goalSchema,
       apps: z.array(appSchema).min(1).max(4).optional(),
-      foreground: z.boolean().optional().describe('Only set true when the user requests foreground control with the real mouse and keyboard. Otherwise the task stays in the background and reports unsupported input without switching modes.'),
+      foreground: z.boolean().optional().describe('Omit for automatic switching on Windows. Use true to start in the foreground, false to require background-only input.'),
     }),
     annotations: { readOnlyHint: !settings.execute, destructiveHint: settings.execute, openWorldHint: true },
   }, async ({ goal, apps, foreground }, extra) => {
+    if (settings.backgroundOnly && foreground) return reply({ kind: 'failed', reason: 'This server requires background input.' }, true);
     if (settings.targets && (apps || foreground)) return reply({ kind: 'failed', reason: 'This session has fixed targets. Omit apps and foreground.' }, true);
     if (job) return reply({ kind: 'busy', next: 'Use desktop_status, desktop_steer or desktop_stop.' }, true);
     const stop = new AbortController();
     const from = server.server.getClientVersion()?.name ?? 'MCP';
     finished = undefined;
     const current: Job = { stop, result: Promise.resolve({}) };
-    current.result = perform(settings, { goal, apps, foreground: foreground ?? false, from }, AbortSignal.any([stop.signal, shutdown]), running => { current.running = running; })
+    current.result = perform(settings, { goal, apps, foreground: foreground ?? false, backgroundOnly: foreground === false, from }, AbortSignal.any([stop.signal, shutdown]), running => { current.running = running; })
       .catch(error => stop.signal.aborted ? { kind: 'stopped', reason: 'Stopped. Check any input already sent.' } : failed(error))
       .then(result => {
         if (job === current) job = undefined;

@@ -5,7 +5,7 @@
 - **教你**：「深色模式要在哪裡開？」SkyPilot 會在螢幕上圈出位置並說明，不會替你按。
 - **替你做**：「幫我打開。」它會接著操作，也記得剛才說的是哪個開關。
 - **隨時改口**：做到一半說「圖例改放右邊」，它會立刻調整。
-- **背景操作**：一般任務不接管滑鼠和鍵盤，也不會因你移動滑鼠而暫停。需要用真實滑鼠時，可以指定前景操作。
+- **自動切換**：優先在背景操作。需要滑鼠或鍵盤時，暫時切到目標視窗，完成該步再回到背景。
 - **隨叫隨到**：AI 派工時懸浮列會出現，閒置 10 秒後自動隱藏。也可以釘選，讓它一直留在最上層。
 
 SkyPilot 是開源的桌面代理，架在 [Cua Driver](https://github.com/trycua/cua) 上，使用你自己選的視覺模型。Pi、Claude Code、Codex 等工具也能透過 MCP 把任務交給它。
@@ -14,7 +14,7 @@ SkyPilot 是開源的桌面代理，架在 [Cua Driver](https://github.com/trycu
 
 ## 安裝
 
-需要 Windows 10 或 11、[Node.js 24 以上](https://nodejs.org/)、[Git](https://git-scm.com/downloads) 和 [Cua Driver](https://cua.ai/docs/cua-driver)（已驗證 0.83.0）。在 PowerShell 執行：
+需要 Windows 10 或 11、[Node.js 24 以上](https://nodejs.org/)、[Git](https://git-scm.com/downloads) 和 [Cua Driver](https://cua.ai/docs/cua-driver)（本機導覽記憶已驗證 0.84.0）。在 PowerShell 執行：
 
 ```powershell
 $package = npm pack github:mkioutcc/skypilot-cua --allow-git=all --loglevel=error
@@ -62,10 +62,10 @@ npm 12 預設不允許從 Git 下載套件。`--allow-git=all` 只對這次打�
 
 ### 背景與前景操作
 
-- **背景**（青綠色）：指定程式，例如「在記事本輸入今天的日期」，SkyPilot 就會透過 Cua Driver 操作該視窗。看畫面、圈出位置不必接管滑鼠。開啟新程式時，程式本身仍可能顯示視窗。
-- **前景**（琥珀色）：點懸浮列的「背景」切換，下一項手動任務就能使用真實滑鼠和鍵盤。你移動滑鼠時，它會讓出控制。結束後回到「設定」的預設模式。
+- **自動**（預設）：指定程式，例如「在記事本輸入今天的日期」，SkyPilot 會優先透過 Cua Driver 操作該視窗。懸浮列顯示當下的「背景」或「前景」。只看螢幕、圈出位置不必接管滑鼠。
+- **前景**（琥珀色）：點懸浮列的「自動」切換，下一項手動任務就能使用真實滑鼠和鍵盤。你移動滑鼠時，它會讓出控制。結束後回到「設定」的預設模式。
 
-部分終端、遠端桌面、畫布和快捷鍵不接受背景輸入。SkyPilot 會說明原因，不會自行改用前景。請先檢查已完成的步驟，再決定是否用前景繼續。前景模式仍受 Windows 權限限制。
+在 Windows 上，背景不支援某個快捷鍵、組合點擊，或驅動明確回報未嘗試輸入時，SkyPilot 會暫時啟用同一個視窗，不用確認切換。操作後會重新觀察畫面；如果你沒有接手、原視窗仍可用，就嘗試恢復焦點。切換本身不會重送結果不明的操作。不會繞過鎖定畫面、系統管理員權限或交易審核。
 
 ### 確認與偏好
 
@@ -100,7 +100,7 @@ npm 12 預設不允許從 Git 下載套件。`--allow-git=all` 只對這次打�
 
 > 用 SkyPilot 在前景操作小畫家，畫一隻坐著的貓，不要存檔。
 
-AI 委派的任務預設在背景執行，不受手動任務的模式影響。只有明確指定前景，AI 才會用 `foreground: true` 派工。命令列對應的選項是 `--foreground`。
+AI 委派和命令列任務預設自動切換，不受手動任務設定影響。MCP 省略 `foreground` 代表自動，`false` 限制只用背景，`true` 直接用前景。命令列可加 `--background` 或 `--foreground`。固定 PID、規劃模式及非 Windows 平台不自動借用前景。
 
 用 AI 工具委派排查任務時，請說明要回報的內容。例如：
 
@@ -130,6 +130,28 @@ skypilot status
 skypilot stop
 ```
 
+## 本機導覽記憶（選用）
+
+在「設定 → 操作」勾選「記住已驗證的導覽步驟」，或執行 `skypilot memory on`。預設關閉。使用 Node.js 內建 SQLite，不必安裝本機模型。仍需設定支援圖片的模型服務。
+
+- 適用於 Windows 的單一具名背景視窗。第一次依照模型指示操作，只有可唯一辨識、只提供選取動作的 UIA 分頁或樹狀項目，才會在選取狀態、畫面變化與最終結果都確認後記住。每條路徑最多 6 步。
+- 再次提出相同要求時，比對程式、視窗標題、自訂指示與起始狀態。每一步都重新定位、檢查畫面、驗證選取結果，最後仍由模型看新畫面回答。失敗的路徑停用，之後可重新學習。一般按鈕、輸入、快捷鍵、送出、付款和刪除不會錄成巨集。
+- 沒有完整 UIA 資訊、複合操作、跨視窗、前景、語音、接續對話、修正指令或資料庫不可用時，回到一般視覺流程。舊版 Cua Driver 讀不到結構化資料時可更新至 0.84.0 或更新版。
+- 在設定展開「本機導覽記憶」可查看與忘記個別路徑。命令列：`skypilot memory list`、`skypilot memory forget 3`、`skypilot memory off`、`skypilot memory clear`。停用不刪除資料，清空不改變開關。
+- `%USERPROFILE%\.skypilot\navigation.sqlite` 記錄程式名稱、加鹽指紋、步驟關聯、使用及失敗次數與時間，最多 256 條。沒有畫面、座標、視窗標題原文、操作文字或模型回答。指紋不是加密；請保護你的使用者資料夾。
+
+### 在 Windows 比較導覽效能
+
+從原始碼目錄依序執行以下指令。每組測試開啟 6 次獨立視窗，交替交換分頁位置，從事件確認選取順序。測試使用獨立資料夾、真實 Cua Driver，以及每次固定延遲 350 ms 的本機模擬模型端點，不會上傳畫面或使用 API 金鑰。
+
+```powershell
+npm run build
+node test/navigation.mjs baseline
+node test/navigation.mjs adaptive
+```
+
+比較 `e2e-report/baseline.json` 和 `e2e-report/adaptive.json` 的 `requests`、`imageBytes`、`modelMs` 及 `elapsedMs`。後者第 1 次學習、第 2–6 次重用。測試視窗的截圖同樣存在 `e2e-report/`，不會加入 Git。
+
 ## 隱私
 
 - 執行任務時，SkyPilot 會把螢幕畫面和你的文字傳到你設定的模型服務。閒置時不擷取畫面。
@@ -138,7 +160,7 @@ skypilot stop
 
 ## 限制
 
-- 反應速度取決於你的模型服務。Skydive 使用專屬的即時影音串流模型，SkyPilot 則是每一步傳送一張最新畫面，因此反應較慢。
+- 反應速度取決於你的模型服務。Skydive 使用專屬的即時影音串流模型，SkyPilot 則在每次需要模型判斷時傳送一張最新畫面，一次回覆可執行多步。已驗證的本機導覽步驟能減少模型請求。
 - 桌面程式目前只支援 Windows。macOS 與 Linux 可以使用命令列與 MCP，操作 Cua Driver 支援的視窗。
 - Windows 不允許一般程式操作以系統管理員身分執行的視窗，也不允許操作鎖定畫面。這種視窗在最前面時，請先把它最小化，再請 SkyPilot 繼續。
 

@@ -52,7 +52,7 @@ function showMode() {
   card.dataset.mode = foreground ? 'foreground' : 'background';
   mode.setAttribute('aria-pressed', String(foreground));
   mode.disabled = busy;
-  find('mode-name', HTMLElement).textContent = foreground ? text.front : text.back;
+  find('mode-name', HTMLElement).textContent = foreground ? text.front : busy ? text.back : text.auto;
   label(mode, busy ? (foreground ? text.usingMouse : text.keepMouse) : foreground ? text.toBack : text.toFront);
 }
 

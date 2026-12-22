@@ -18,7 +18,7 @@ import type { Text } from './text.js';
 import type { Bar, Overlay } from './windows.js';
 
 type Setup = { bar: Bar; overlay: Overlay; text: Text; preferences: () => Preferences; model: () => Promise<ModelConfig>; restyle: (look: { background?: string; text?: string }) => void };
-type Request = { goal: string; apps?: App[]; foreground: boolean; plan?: boolean; speaking?: boolean; from?: string };
+type Request = { backgroundOnly?: boolean; goal: string; apps?: App[]; foreground: boolean; plan?: boolean; speaking?: boolean; from?: string };
 
 const stopWords = /^(停|停止|停下來?|先停|不要動|取消|stop|cancel|abort)[。.!！]?$/iu;
 const noise = /^(嗯+|啊+|呃+|喔+|哦+|欸+|誒+|um+|uh+|hm+|ah+|oh+)[。.!！]?$/iu;
@@ -121,6 +121,10 @@ export class Conductor {
   private stage(): Stage {
     const { bar, overlay } = this.setup;
     return {
+      foreground: active => {
+        if (this.task) this.task.foreground = active;
+        this.feel(this.mood);
+      },
       phase: phase => {
         if (phase === 'closing') return;
         if (phase === 'acting') this.clearOldMarks();
@@ -151,7 +155,7 @@ export class Conductor {
     };
   }
 
-  private async arrive({ goal, apps: named, foreground: visible, plan, speaking }: Request, signal: AbortSignal): Promise<World> {
+  private async arrive({ goal, apps: named, foreground: visible, backgroundOnly, plan, speaking }: Request, signal: AbortSignal): Promise<World> {
     const apps = new Apps(this.driver);
     if (visible) {
       for (const wanted of named?.toReversed() ?? []) {
@@ -163,7 +167,8 @@ export class Conductor {
     }
 
     const requested = named ?? (speaking || needsScreen(goal) ? [] : namedApps(goal, await this.driver.windows(signal)).slice(0, 4));
-    const world = await WindowWorld.forApps(apps, goal, requested, { launch: !plan, wake }, signal);
+    const auto = !plan && !backgroundOnly && { hand: this.hand, shield: this.body.shell.shield };
+    const world = await WindowWorld.forApps(apps, goal, requested, { launch: !plan, wake, auto }, signal);
     // An overview can answer questions and locate apps, but has no access to Hand.
     if (!requested.length) {
       for (const screen of this.eye.screens()) world.views.set(screen.name, {
@@ -194,7 +199,7 @@ export class Conductor {
       return await session.run(gone, signal => this.arrive(request, signal));
     } finally {
       clearInterval(watch);
-      if (request.foreground) this.hand.release();
+      this.hand.release();
       await this.eye.release();
       this.session = undefined;
       this.spoken = undefined;
@@ -229,11 +234,11 @@ export class Conductor {
   }
 
   /** A task from a coding agent. It has its own conversation, on the same desktop. */
-  async delegate({ goal, apps, foreground: visible, plan, from }: Delegated, gone: AbortSignal): Promise<Result | { kind: 'busy'; reason: string }> {
+  async delegate({ goal, apps, foreground: visible, backgroundOnly, plan, from }: Delegated, gone: AbortSignal): Promise<Result | { kind: 'busy'; reason: string }> {
     if (this.session) return { kind: 'busy', reason: 'SkyPilot is working on another task. Try again when it has finished.' };
     const { bar } = this.setup;
     if (!bar.visible) bar.show(false, true);
-    const result = await this.run({ goal, apps, foreground: visible, plan, from }, [], gone);
+    const result = await this.run({ goal, apps, foreground: visible, backgroundOnly, plan, from }, [], gone);
     this.report(result);
     return result;
   }

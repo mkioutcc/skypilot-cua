@@ -47,7 +47,12 @@ async function inspector(port) {
   };
   const evaluate = async (name, expression) => (await command(name, 'Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true, userGesture: true })).map(r => r.result.value);
   const mouse = (type, x, y) => command('bar', 'Input.dispatchMouseEvent', { type, x, y, button: 'left', buttons: type === 'mouseReleased' ? 0 : 1, clickCount: 1 });
-  return { evaluate, mouse, bar: async expression => (await evaluate('bar', expression))[0] };
+  const capture = async (name, file) => {
+    const [shot] = await command(name, 'Page.captureScreenshot', { format: 'png' });
+    await mkdir('e2e-report', { recursive: true });
+    await writeFile(join('e2e-report', file), Buffer.from(shot.data, 'base64'));
+  };
+  return { capture, evaluate, mouse, bar: async expression => (await evaluate('bar', expression))[0] };
 }
 
 async function withApp(reply, use, { switches = [], settings = {}, model = true } = {}) {
@@ -113,11 +118,11 @@ test('standby wakes without focus for a delegated task, stays while busy, then h
   });
 });
 
-test('a foreground-only shortcut blocks a delegated task instead of taking focus, even with a manual foreground default', options, async () => {
+test('an explicit background-only task never takes focus, even with a manual foreground default', options, async () => {
   await withPanel(async ({ events }) => {
     await withApp((res, _n, data) => stream(res, /View: skypilotfixture/.test(told(data)) ? [{ key: 'ctrl+shift+f8' }] : [{ done: 'wrong view' }]), async ({ env, requests }) => {
       await withMcp([], env, async (_client, call) => {
-        const result = (await call('desktop_run', { goal: 'Use the shortcut', apps: [{ app: 'SkyPilotFixture' }] })).structuredContent;
+        const result = (await call('desktop_run', { goal: 'Use the shortcut', foreground: false, apps: [{ app: 'SkyPilotFixture' }] })).structuredContent;
         assert.equal(result.kind, 'blocked');
         assert.match(result.reason, /foreground/i);
         assert.equal(result.metrics.dispatched, 0);
@@ -125,6 +130,64 @@ test('a foreground-only shortcut blocks a delegated task instead of taking focus
         assert.ok(!events.includes('activated'));
       });
     }, { settings: { background: false } });
+  });
+});
+
+test('an unsupported shortcut borrows the exact window once and the next step is background again', options, async () => {
+  await withPanel(async panel => {
+    const { events, mint } = panel;
+    await withApp(res => stream(res, !events.includes('shortcut') ? [{ key: 'ctrl+shift+f8' }, { click: [10, 10] }]
+      : [nextStep({ mint, events }, { done: 'Verified', proof: 'MINT' })]), async ({ env, requests, bar }) => {
+      await bar(`window.modes=[]; new MutationObserver(() => window.modes.push(document.querySelector('#mode').innerText.trim()))
+        .observe(document.querySelector('#mode'),{childList:true,subtree:true})`);
+      await withMcp([], env, async (_client, call) => {
+        const result = (await call('desktop_run', { goal: 'Use the shortcut then click MINT', apps: [{ app: 'SkyPilotFixture' }] })).structuredContent;
+        assert.equal(result.kind, 'done', JSON.stringify(result));
+        assert.equal(result.metrics.foregroundLoans, 1);
+        assert.equal(result.metrics.dispatched, 2, JSON.stringify({ result, events, observations: requests.map(told) }));
+        assert.equal(requests.length, result.metrics.requests);
+        assert.ok(requests.length >= 3);
+        assert.equal(events.filter(e => e === 'shortcut').length, 1, JSON.stringify(events));
+        assert.equal(events.filter(e => e.startsWith('click MINT')).length, 1);
+        const modes = await bar('window.modes');
+        assert.ok(modes.includes('前景') && modes.lastIndexOf('背景') > modes.indexOf('前景'), JSON.stringify(modes));
+      });
+    });
+  });
+});
+
+test('the desktop host learns a verified route and rebinds it to moved tabs on the next delegation', options, async () => {
+  let panel;
+  await withApp(res => stream(res, panel.events.length === 1 ? [{ click: [196, 49] }] : [{ done: 'Overview', proof: 'Selected' }]), async ({ env, requests, evaluate, bar, capture }) => {
+    const settings = async expression => (await evaluate('settings', expression))[0];
+    await invoke(['app'], env);
+    await bar("document.getElementById('settings').click()");
+    await until(async () => await settings("document.querySelector('#learn-routes:enabled')?.checked === false"), 'opt-in navigation');
+    await settings("document.querySelector('#learn-routes').click()");
+    await until(async () => JSON.parse((await invoke(['memory','list'], env)).output).enabled, 'navigation learning');
+    await settings('window.close()').catch(() => {});
+    await withMcp([], env, async (_client, call) => {
+      for (const layout of ['normal', 'moved']) await withPanel(async shown => {
+        panel = shown;
+        const result = (await call('desktop_run', { goal: 'Select Overview', apps: [{ app: 'SkyPilotFixture' }] })).structuredContent;
+        assert.equal(result.kind, 'done', JSON.stringify(result));
+        assert.deepEqual(shown.events.slice(1), ['tab Overview']);
+        assert.equal(result.metrics.reusedSteps, layout === 'normal' ? 0 : 1, JSON.stringify(result));
+      }, layout);
+      assert.equal(requests.length, 3);
+    });
+    await invoke(['app'], env);
+    await bar("document.getElementById('settings').click()");
+    await until(async () => await settings("document.querySelector('#learn-routes:checked') && !!document.querySelector('.route')"), 'saved route');
+    await settings("document.querySelector('summary').click(); document.querySelector('#learn-routes').scrollIntoView({block:'center'})");
+    await delay(260);
+    await capture('settings', 'local-routes.png');
+    await settings("document.querySelector('.route button').click()");
+    await until(async () => await settings("!document.querySelector('.route')"), 'forget route');
+    await settings("document.querySelector('#learn-routes').click()");
+    await until(async () => !(JSON.parse((await invoke(['memory','list'], env)).output).enabled), 'disable learning');
+    await delay(270);
+    await capture('settings', 'learning-off.png');
   });
 });
 

@@ -6,7 +6,10 @@ const zh = {
   model: '模型', modelName: '模型名稱', baseUrl: 'API 網址', key: 'API 金鑰', keySaved: '已加密儲存。留空表示不變更。', keyInherit: '留空則使用 Windows 環境變數。金鑰只會加密存在這台電腦。',
   inherited: '目前使用環境變數：{name}（{host}）', none: '尚未設定模型。', save: '儲存', forget: '移除金鑰', test: '測試連線', testing: '測試中…', works: '連線正常，回應 {detail}',
   modelSpeed: '模型速度', default: '預設', fastest: '最快', fastestNote: '「最快」會要求優先處理並減少思考，費用通常較高。',
-  work: '操作', actionSpeed: '動作速度', deliberate: '從容', balanced: '平衡', fast: '快速', quiet: '手動任務預設在背景執行', quietNote: '背景任務不會自動接管滑鼠或鍵盤。在懸浮列點「背景」可改用前景執行下一項任務。AI 委派的任務另行指定模式。', instructions: '自訂指示', instructionsHint: '例如：寄信一律用 Outlook。',
+  work: '操作', actionSpeed: '動作速度', deliberate: '從容', balanced: '平衡', fast: '快速', quiet: '手動任務優先在背景執行', quietNote: '必要時暫用滑鼠或鍵盤，再回到背景。關閉後，手動任務直接在前景執行。', instructions: '自訂指示', instructionsHint: '例如：寄信一律用 Outlook。',
+  learning: '記住已驗證的導覽步驟', routes: '本機導覽記憶（{count}）', removeRoute: '忘記',
+  learnHint: '重複任務時自動切換分頁或選取樹狀項目。記憶只存在本機，不保存畫面或指令原文。關閉後停止學習和重用。',
+  routeStats: '{steps} 步 · 已重用 {uses} 次', retired: '已停用，等待重新學習', forgotten: '已忘記這組步驟',
   open: '開啟與停止', shortcut: '快捷鍵', press: '請按下新的組合鍵…', startWithWindows: '登入 Windows 時在背景啟動',
   voice: '語音', microphone: '麥克風', systemMic: '系統預設', voiceNote: '語音在這台電腦上辨識，聲音不會上傳。首次使用需下載約 237 MB。',
   notes: '螢幕註記', background: '背景', text: '文字', sample: '看這裡', saved: '已儲存', version: '版本 {version}',
@@ -15,7 +18,10 @@ const en: typeof zh = {
   model: 'Model', modelName: 'Model name', baseUrl: 'API address', key: 'API key', keySaved: 'Stored encrypted. Leave empty to keep it.', keyInherit: 'Leave empty to use the Windows environment variables. The key is only stored encrypted on this computer.',
   inherited: 'From environment variables: {name} ({host})', none: 'No model is set up yet.', save: 'Save', forget: 'Remove key', test: 'Test connection', testing: 'Testing…', works: 'Connected, answered in {detail}',
   modelSpeed: 'Model speed', default: 'Default', fastest: 'Fastest', fastestNote: 'Fastest asks for priority processing and less thinking. It usually costs more.',
-  work: 'Actions', actionSpeed: 'Action speed', deliberate: 'Deliberate', balanced: 'Balanced', fast: 'Fast', quiet: 'Run manual tasks in the background by default', quietNote: 'Background tasks never take the pointer or keyboard. Click the mode on the bar to change it for the next task. Delegating agents choose their own mode.', instructions: 'Custom instructions', instructionsHint: 'For example: Always use Outlook for email.',
+  work: 'Actions', actionSpeed: 'Action speed', deliberate: 'Deliberate', balanced: 'Balanced', fast: 'Fast', quiet: 'Start manual tasks in the background', quietNote: 'SkyPilot briefly uses the mouse or keyboard when needed, then returns to the background. Turn this off to start in the foreground.', instructions: 'Custom instructions', instructionsHint: 'For example: Always use Outlook for email.',
+  learning: 'Remember verified navigation steps', routes: 'Local routes ({count})', removeRoute: 'Forget',
+  learnHint: 'Reuse tab and tree selections for the same task in the same app. Routes stay on this computer without screenshots or request text. Turn this off to stop learning and reuse.',
+  routeStats: 'Steps: {steps} · Reuses: {uses}', retired: 'Paused until learned again', forgotten: 'Route removed',
   open: 'Open and stop', shortcut: 'Keyboard shortcut', press: 'Press the new shortcut…', startWithWindows: 'Start in the background when you sign in',
   voice: 'Voice', microphone: 'Microphone', systemMic: 'System default', voiceNote: 'Speech is recognized on this computer and never uploaded. The first use downloads about 237 MB.',
   notes: 'Notes on the screen', background: 'Background', text: 'Text', sample: 'Look here', saved: 'Saved', version: 'Version {version}',
@@ -147,6 +153,44 @@ function noteSection() {
   return section(t.notes, el('div', { class: 'colors' }, color(t.background, 'background'), color(t.text, 'text'), sample));
 }
 
+function memoryField() {
+  const enabled = el('input', { id: 'learn-routes', type: 'checkbox', disabled: true });
+  const summary = el('summary');
+  const rows = el('div', { class: 'routes' });
+  const details = el('details', { hidden: true }, summary, rows);
+  let revision = 0;
+  const update = async (action: 'list' | 'on' | 'off' | 'forget', id?: number) => {
+    const call = ++revision;
+    const reply = await ask({ type: 'memory', action, id });
+    if (call !== revision) return;
+    if (!reply.ok || !reply.memory) {
+      if (action === 'on' || action === 'off') enabled.checked = !enabled.checked;
+      return;
+    }
+    const memory = reply.memory;
+    enabled.disabled = false;
+    enabled.checked = memory.enabled;
+    details.hidden = !memory.routes.length;
+    summary.textContent = fill(t.routes, { count: String(memory.routes.length) });
+    rows.replaceChildren(...memory.routes.map(route => {
+      const name = route.app + ' · #' + route.id;
+      const stats = fill(t.routeStats, { steps: String(route.steps), uses: String(route.uses) });
+      const forget = el('button', { type: 'button', class: 'act', 'aria-label': t.removeRoute + ' ' + name,
+        click: () => void update('forget', route.id) }, t.removeRoute);
+      return el('div', { class: 'route' }, el('div', {}, name, el('small', {}, route.failures ? t.retired : stats)), forget);
+    }));
+    if (action === 'forget') {
+      (details.hidden ? enabled : summary).focus();
+      toast(t.forgotten);
+    } else if (action !== 'list') toast(t.saved);
+  };
+  enabled.addEventListener('change', () => void update(enabled.checked ? 'on' : 'off'));
+  const field = el('div', { class: 'field' }, el('label', { class: 'switch' }, t.learning, enabled), el('small', {}, t.learnHint), details);
+  void update('list');
+  window.onfocus = () => { if (field.isConnected) void update('list'); };
+  return field;
+}
+
 function render() {
   const instructions = el('textarea', { placeholder: t.instructionsHint });
   instructions.value = state.instructions;
@@ -161,7 +205,7 @@ function render() {
   find('form', HTMLElement).replaceChildren(
     modelSection(),
     section(t.work, choices(t.actionSpeed, 'pace', [['deliberate', t.deliberate], ['balanced', t.balanced], ['fast', t.fast]], state.pace, pace => void save({ pace })),
-      el('div', { class: 'field' }, el('label', { class: 'switch' }, t.quiet, background), el('small', {}, t.quietNote)), field(t.instructions, instructions)),
+      el('div', { class: 'field' }, el('label', { class: 'switch' }, t.quiet, background), el('small', {}, t.quietNote)), memoryField(), field(t.instructions, instructions)),
     section(t.open, shortcutField(), el('label', { class: 'switch' }, t.startWithWindows, start)),
     section(t.voice, field(t.microphone, select, t.voiceNote)),
     noteSection(),

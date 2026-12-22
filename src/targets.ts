@@ -135,6 +135,7 @@ export class Apps {
 }
 
 type WindowOptions = {
+  auto?: boolean | import('./assist.js').Assistance;
   foreground?: boolean;
   launch: boolean;
   /** Shows a minimized window again without giving it the keyboard. */
@@ -181,7 +182,6 @@ export class WindowWorld implements World {
       await delay(350, undefined, { signal });
     }
     const alias = await this.connect(appName(app_name), { pid, window }, signal);
-    await this.views.get(alias)?.observe(signal);
     return alias;
   }
 
@@ -191,7 +191,7 @@ export class WindowWorld implements World {
     const base = /^[a-zA-Z]/.test(safe) ? safe : 'app';
     let alias = base;
     for (let i = 2; this.views.has(alias); i++) alias = `${base}_${i}`;
-    const view = new LiveWindow({ ...source, foreground: this.options.foreground });
+    const view = new LiveWindow({ ...source, foreground: this.options.foreground, driver: this.apps?.driver, auto: this.options.auto });
     await view.connect(signal);
     this.views.set(alias, view);
     this.sources.set(alias, { window: source.window, view });

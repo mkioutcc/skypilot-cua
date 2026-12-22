@@ -52,8 +52,9 @@ export type SettingsState = Omit<Preferences, 'model' | 'welcomed' | 'hidden'> &
   model: { name: string; baseUrl: string; hasKey: boolean; inherited?: { name: string; host: string } };
 };
 export type ToMain =
+  | { type: 'memory'; action: 'list' | 'on' | 'off' | 'forget'; id?: number }
   | { type: 'load' }
   | { type: 'save'; values: Partial<Omit<Preferences, 'model' | 'welcomed' | 'hidden'>> }
   | { type: 'model'; name: string; baseUrl: string; key?: string }
   | { type: 'test' };
-export type Reply = { ok: true; state?: SettingsState; detail?: string } | { ok: false; detail: string };
+export type Reply = { ok: true; state?: SettingsState; memory?: ReturnType<typeof import('../memory.js').manageMemory>; detail?: string } | { ok: false; detail: string };

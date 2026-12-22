@@ -131,6 +131,19 @@ export const foreground = () => Number(GetForegroundWindow());
 export const windowAt = ([x, y]: Point) => physical(() => Number(GetAncestor(WindowFromPoint({ x, y }), 2)));
 export const windowExists = (window: number) => Boolean(IsWindow(window));
 
+export function belongsTo(window: number, pid: number) {
+  const owner = [0];
+  return Boolean(GetWindowThreadProcessId(window, owner)) && owner[0] === pid;
+}
+
+// Windows Graphics Capture omits the invisible resize border included by GetWindowRect.
+const attribute = koffi.load('dwmapi.dll').func('long __stdcall DwmGetWindowAttribute(intptr_t window, uint32 attribute, _Out_ SkyRect *rect, uint32 size)');
+export function captureRect(window: number): Rect | undefined {
+  const r = { left: 0, top: 0, right: 0, bottom: 0 };
+  if (attribute(window, 9, r, 16) !== 0) return;
+  return { x: r.left, y: r.top, width: r.right - r.left, height: r.bottom - r.top };
+}
+
 export function windowRect(window: number): Rect | undefined {
   return physical(() => {
     const r = { left: 0, top: 0, right: 0, bottom: 0 };

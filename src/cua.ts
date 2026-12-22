@@ -7,9 +7,11 @@ import { ResourceUpdatedNotificationSchema } from '@modelcontextprotocol/sdk/typ
 import { imageSize } from 'image-size';
 import { z } from 'zod';
 import { AgentError, pidSchema, type Input, type Point } from './contract.js';
+import { navigationMap } from './navigation.js';
 import { version } from './version.js';
 import { identical, pngGrid, targetMoved, type Frame } from './view.js';
-import { Changed, NeedsDesktop, type Surface } from './world.js';
+import type { Assistance } from './assist.js';
+import { Changed, NeedsDesktop, Unsent, type Surface } from './world.js';
 
 export const installHelp = 'Install Cua Driver from https://cua.ai/docs or set SKYPILOT_DRIVER.';
 
@@ -125,7 +127,7 @@ function typing(text: string, at?: Point): Action[] {
 }
 
 function translate(step: Input): Action[] {
-  if ('hold' in step && step.hold.length) throw new NeedsDesktop('Holding a key while clicking needs the visible desktop.');
+  if ('hold' in step && step.hold.length) throw new Unsent('Holding a key while clicking needs the visible desktop.');
   switch (step.kind) {
     case 'click': case 'double_click': case 'right_click': return [{ [step.kind]: { point: step.at } }];
     case 'hover': return [{ hover: step.at }];
@@ -135,7 +137,7 @@ function translate(step: Input): Action[] {
       const { hold, key } = step.chord;
       const shortcut = shortcuts[[...hold, key].join('+')];
       if (shortcut) return [{ shortcut }];
-      if (hold.length || !plainKeys.has(key)) throw new NeedsDesktop(`The key ${[...hold, key].join('+')} needs the visible desktop.`);
+      if (hold.length || !plainKeys.has(key)) throw new Unsent(`The key ${[...hold, key].join('+')} needs the visible desktop.`);
       return [{ key }];
     }
     case 'drag': {
@@ -153,7 +155,22 @@ export class LiveWindow implements Surface {
   private current?: LiveFrame;
   private seen?: LiveFrame;
 
-  constructor(private readonly options: { pid: number; window?: number; foreground?: boolean }) {
+  readonly assist?: Surface['assist'];
+
+  constructor(private readonly options: { pid: number; window?: number; foreground?: boolean; driver?: Driver; auto?: boolean | Assistance }) {
+    const { pid, window, auto } = options;
+    if (auto && window && process.platform === 'win32') {
+      this.assist = async (signal, step) => {
+        const { borrow } = await import('./assist.js');
+        if (step && this.seen?.window !== window) throw new Changed('The requested window changed.');
+        return borrow(pid, window, signal, async () => {
+          const frame = await this.capture({ window }, signal);
+          if (frame.window !== window) throw new Changed('Another window opened.');
+          if (!step) this.seen = frame;
+          return frame;
+        }, auto === true ? undefined : auto, step, this.seen);
+      };
+    }
     this.client.setNotificationHandler(ResourceUpdatedNotificationSchema, event => {
       if (event.params.uri === preview.uri) this.dirty = true;
     });
@@ -190,20 +207,37 @@ export class LiveWindow implements Surface {
     return this.seen;
   }
 
+  async navigation(frame: Frame, signal: AbortSignal) {
+    const { pid, window, foreground, driver } = this.options;
+    if (foreground || !driver || !window || this.seen !== frame || this.seen.window !== window) return;
+    try {
+      const result = await driver.call('get_window_state', {
+        pid, window_id: window, include_screenshot: false, tree_format: 'elements', max_elements: 250, timeout_ms: 250,
+      }, signal, 800);
+      if (!result.isError) return navigationMap(result.structuredContent, pid, window, frame);
+    } catch { signal.throwIfAborted(); } // No UIA, incomplete tree or older driver: use vision.
+  }
+
   async peek(signal: AbortSignal) {
     return (this.current && !this.dirty ? this.current : await this.capture({}, signal)).grid;
   }
 
-  async perform(step: Input, signal: AbortSignal) {
+  async perform(step: Input, signal: AbortSignal, learned = false) {
     const actions = translate(step);
     const seen = this.seen;
     if (!seen) throw new Changed('No view yet.');
     for (let i = 0; i < actions.length; i += 12) {
-      const now = this.current && !this.dirty ? this.current : await this.capture({}, signal);
+      const now = !learned && this.current && !this.dirty ? this.current : await this.capture({}, signal);
+      if (learned && (!now.grid.columns || !identical(now.grid, seen.grid))) throw new Changed('The learned view changed before input.');
       if (now.window !== seen.window) throw new Changed('A different window appeared.');
       const at = 'at' in step ? step.at : undefined;
       if (at && i === 0 && now.view !== seen.view && targetMoved(seen.grid, now.grid, at)) throw new Changed('The screen changed at the target.');
-      this.current = await this.capture({ view: now.view, actions: actions.slice(i, i + 12), wait_for: 'change', wait_ms: 120 }, signal);
+      try {
+        this.current = await this.capture({ view: now.view, actions: actions.slice(i, i + 12), wait_for: 'change', wait_ms: 120 }, signal);
+      } catch (error) {
+        if (i && error instanceof Unsent) throw new Changed('Some input was already sent. Inspect the result.');
+        throw error;
+      }
     }
   }
 
@@ -226,7 +260,10 @@ export class LiveWindow implements Surface {
         if (!this.options.foreground) throw new NeedsDesktop('The window cannot be seen in the background.');
         throw new AgentError('No usable window image. Check that the window is open, not minimized and not protected.');
       }
-      if (JSON.stringify(result.content).includes('background_unavailable')) throw new NeedsDesktop('The app refuses background input.');
+      if (JSON.stringify(result.content).includes('background_unavailable')) {
+        if (meta?.attempted === 0 && meta.completed === 0 && !meta.missing_receipt) throw new Unsent('The app refuses background input.');
+        throw new Changed('The driver could not confirm background delivery. Check before acting again.');
+      }
       throw new Changed(meta?.attempted === 0 ? 'The screen changed before the step.' : 'It is unclear whether the last step worked.');
     }
     if (this.options.window !== undefined && this.seen === undefined && meta.window !== this.options.window) {

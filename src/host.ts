@@ -15,6 +15,7 @@ export type Settings = Limits & {
   model: () => Promise<ModelConfig>;
   /** The model was chosen for this process alone, so another process must not substitute its own. */
   ownModel: boolean;
+  backgroundOnly?: boolean;
   targets?: Targets;
   execute: boolean;
   foreground: boolean;
@@ -71,7 +72,8 @@ async function here(settings: Settings, task: Task, signal: AbortSignal, started
   const driver = new Driver();
   try {
     return await session.run(signal, async inner => {
-      const options = { foreground: settings.foreground || task.foreground, launch: settings.execute };
+      const options = { foreground: settings.foreground || task.foreground, launch: settings.execute,
+        auto: settings.execute && !settings.targets && !settings.backgroundOnly && !task.backgroundOnly };
       if (settings.targets) return await WindowWorld.forTargets(settings.targets, options, inner);
       const apps = new Apps(driver);
       const named = task.apps?.length ? task.apps : namedApps(task.goal, await driver.windows(inner)).slice(0, 4);
@@ -91,7 +93,7 @@ export async function perform(settings: Settings, task: Task, signal: AbortSigna
     const executable = installedApp();
     if (await reachable() || (executable && await startApp(executable, ['--background']))) {
       started({ status: () => ask({ op: 'status' }), stop: () => void ask({ op: 'stop' }), steer: text => void ask({ op: 'steer', text }) });
-      const result = await ask({ op: 'run', ...task, foreground: settings.foreground || task.foreground, plan: !settings.execute }, signal);
+      const result = await ask({ op: 'run', ...task, backgroundOnly: settings.backgroundOnly || task.backgroundOnly, foreground: settings.foreground || task.foreground, plan: !settings.execute }, signal);
       if (result) return result;
     }
   }

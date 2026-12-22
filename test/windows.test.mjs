@@ -1,4 +1,7 @@
 import test from 'node:test';
+import { mkdtemp, rm, readFile, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import assert from 'node:assert/strict';
 import { nextStep, withPanel } from './fixture.mjs';
 import { invoke, withMcp } from './client.mjs';
@@ -9,6 +12,61 @@ const click = mint => [{ click: [mint + 130, 250] }];
 const done = [{ done: 'clicked', proof: 'Verified' }];
 const json = (res, steps) => res.end(JSON.stringify(complete(steps)));
 const clicks = events => events.filter(e => e.startsWith('click '));
+
+test('navigation cannot run in a plan, on ambiguous labels or after a failed postcondition', windows, async t => {
+  const home = await mkdtemp(join(tmpdir(), 'skypilot-routes-'));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const env = { SKYPILOT_HOME: home };
+  const memory = async (...args) => JSON.parse((await invoke(['memory', ...args], env)).output);
+  assert.equal((await memory()).enabled, false);
+  assert.equal((await memory('on')).enabled, true);
+  const goal = 'Show Overview for private-case';
+  const run = async (layout, learn = false, plan = false) => withPanel(async ({events}) => {
+    await withRouter((res, n) => json(res, (learn || plan) && n === 1 ? [{ click: [196, 49] }] :
+      layout === 'refuse' ? [{ ask: 'Selection failed' }] : done), async settings => {
+      const proc = await invoke(['run','--app','SkyPilotFixture',...(plan ? ['--plan'] : []), goal], { ...settings,...env });
+      const result = JSON.parse(proc.output);
+      assert.equal(result.kind, plan ? 'planned' : layout === 'refuse' ? 'blocked' : 'done', proc.output);
+      assert.deepEqual(events.slice(1), learn ? ['tab Overview'] : layout === 'refuse' ? ['refused'] : []);
+      assert.equal(result.metrics.foregroundLoans, 0);
+      if (layout === 'refuse') assert.equal(result.metrics.unexpectedSelections, 1);
+    });
+  }, layout);
+  await run('normal', true);
+  const path = join(home, 'navigation.sqlite');
+  const disk = (await readFile(path)).toString();
+  assert.doesNotMatch(disk, /private-case|Overview|disposable test panel|data:image/);
+  await run('normal', false, true);
+  await run('duplicate');
+  await memory('off');
+  await run('normal');
+  await memory('on');
+  await run('refuse');
+  const [route] = (await memory()).routes;
+  assert.equal(route.failures, 1);
+  await run('normal');
+  await run('normal', true);
+  assert.equal((await memory()).routes[0].failures, 0);
+  assert.deepEqual((await memory('forget', String(route.id))).routes, []);
+  await run('normal', true);
+  assert.deepEqual((await memory('clear')).routes, []);
+  await writeFile(path, 'damaged');
+  await run('normal');
+});
+
+test('a modified click uses the intended window exactly once, then returns control', windows, async () => {
+  await withPanel(async ({events,mint}) => {
+    await withRouter((res, n) => json(res, n === 1 ? [{click:[mint+130,250],hold:['ctrl']}] : done), async env => {
+      const proc = await invoke(['run','--app','SkyPilotFixture','Ctrl click MINT'],env);
+      const result = JSON.parse(proc.output);
+      assert.equal(result.kind, 'done', proc.output);
+      assert.equal(result.metrics.foregroundLoans, 1);
+      assert.equal(result.metrics.borrowingFocus, false);
+      assert.equal(clicks(events).length, 1, JSON.stringify(events));
+      assert.match(clicks(events)[0], /^click MINT /);
+    });
+  });
+});
 
 test('one MCP connection finds the reopened app each time, without a PID or a prompt', windows, async () => {
   let panel;

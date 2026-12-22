@@ -74,24 +74,28 @@ class ScreenView implements Surface {
       if (shell.refusesInput(aim)) {
         throw new StepError('That window runs as administrator, so Windows blocks input to it. Tell the user if there is no other way.');
       }
-      switch (step.kind) {
-        case 'click': return await hand.click(place(step.at), signal, { hold: step.hold });
-        case 'double_click': return await hand.click(place(step.at), signal, { hold: step.hold, count: 2 });
-        case 'right_click': return await hand.click(place(step.at), signal, { hold: step.hold, button: 'right' });
-        case 'hover': return await hand.hover(place(step.at), signal, step.hold);
-        case 'scroll': return await hand.scroll(place(step.at), step.direction, step.amount, signal);
-        case 'key': return await hand.key(step.chord, signal);
-        case 'type':
-          if (step.at) await hand.click(place(step.at), signal);
-          return await hand.type(step.text, signal);
-        case 'drag': {
-          this.strokes = true;
-          const [first, ...rest] = step.path;
-          return await hand.drag([place(first), ...rest.map(place)], signal, step.hold);
-        }
-      }
+      this.strokes ||= step.kind === 'drag';
+      await dispatch(hand, step, place, signal);
     });
     this.front = shell.foreground();
+  }
+}
+
+export async function dispatch(hand: Hand, step: Input, place: (at: Point) => Point, signal: AbortSignal) {
+  switch (step.kind) {
+    case 'click': return await hand.click(place(step.at), signal, { hold: step.hold });
+    case 'double_click': return await hand.click(place(step.at), signal, { hold: step.hold, count: 2 });
+    case 'right_click': return await hand.click(place(step.at), signal, { hold: step.hold, button: 'right' });
+    case 'hover': return await hand.hover(place(step.at), signal, step.hold);
+    case 'scroll': return await hand.scroll(place(step.at), step.direction, step.amount, signal);
+    case 'key': return await hand.key(step.chord, signal);
+    case 'type':
+      if (step.at) await hand.click(place(step.at), signal);
+      return await hand.type(step.text, signal);
+    case 'drag': {
+      const [first, ...rest] = step.path;
+      return await hand.drag([place(first), ...rest.map(place)], signal, step.hold);
+    }
   }
 }
 
