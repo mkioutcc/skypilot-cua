@@ -1,37 +1,45 @@
-import { AgentError, type App, type Target, type Targets } from './contract.js';
-import { launchPaint, listWindows, type WindowInfo } from './cua.js';
+import { setTimeout as delay } from 'node:timers/promises';
+import { z } from 'zod';
+import { AgentError, pidSchema, StepError, type App, type Targets } from './contract.js';
+import { Driver, LiveWindow, type WindowInfo } from './cua.js';
+import type { World } from './world.js';
 
-const aliases = new Map([
-  ['記事本', 'notepad'], ['记事本', 'notepad'], ['小畫家', 'mspaint'], ['paint', 'mspaint'],
-  ['microsoft paint', 'mspaint'], ['ms paint', 'mspaint'],
-  ['小算盤', 'calculatorapp'], ['計算機', 'calculatorapp'], ['calculator', 'calculatorapp'],
-  ['word', 'winword'], ['powerpoint', 'powerpnt'], ['edge', 'msedge'], ['google chrome', 'chrome'],
-  ['visual studio code', 'code'], ['vs code', 'code'], ['vscode', 'code'], ['檔案總管', 'explorer'],
-]);
+type Family = { names: [string, ...string[]]; start?: Record<string, unknown> };
+const store = (id: string) => ({ aumid: id });
+// The first name is the process name Cua reports. Store ids work in every Windows language.
+const families: Family[] = [
+  { names: ['mspaint', 'paint', 'microsoft paint', 'ms paint', '小畫家', '画图'], start: store('Microsoft.Paint_8wekyb3d8bbwe!App') },
+  { names: ['notepad', 'windows notepad', '記事本', '记事本'], start: store('Microsoft.WindowsNotepad_8wekyb3d8bbwe!App') },
+  { names: ['calculatorapp', 'calculator', 'calc', '小算盤', '計算機', '计算器'], start: store('Microsoft.WindowsCalculator_8wekyb3d8bbwe!App') },
+  { names: ['windowsterminal', 'terminal', 'windows terminal', '終端機', '终端'], start: store('Microsoft.WindowsTerminal_8wekyb3d8bbwe!App') },
+  { names: ['photos', 'microsoft photos', '相片', '照片'], start: store('Microsoft.Windows.Photos_8wekyb3d8bbwe!App') },
+  { names: ['snippingtool', 'snipping tool', '剪取工具', '截图工具'], start: store('Microsoft.ScreenSketch_8wekyb3d8bbwe!App') },
+  { names: ['systemsettings', 'settings', 'windows settings', '設定', '设置'], start: { urls: ['ms-settings:'] } },
+  { names: ['explorer', 'file explorer', 'windows explorer', '檔案總管', '文件资源管理器'], start: { path: 'C:\\Windows\\explorer.exe' } },
+  { names: ['winword', 'word', 'microsoft word'] }, { names: ['excel', 'microsoft excel'] },
+  { names: ['powerpnt', 'powerpoint', 'microsoft powerpoint'] }, { names: ['outlook', 'microsoft outlook'] },
+  { names: ['msedge', 'edge', 'microsoft edge'] }, { names: ['chrome', 'google chrome'] },
+  { names: ['code', 'visual studio code', 'vs code', 'vscode'] },
+];
 
-function normalize(text: string) {
-  return text.normalize('NFKC').trim().toLowerCase();
-}
+const normalize = (text: string) => text.normalize('NFKC').trim().toLowerCase();
+const appName = (text: string) => normalize(text).replace(/\.(exe|app)$/u, '').replace(/\s+/gu, ' ');
+const familyOf = (name: string) => families.find(f => f.names.includes(name));
 
-function appName(text: string) {
-  return normalize(text).replace(/\.(exe|app)$/u, '').replace(/\s+/gu, ' ');
-}
-
-function canonicalApp(app: string) {
+/** Accepts "Paint", "小畫家", "mspaint.exe" and mixtures such as "Paint 小畫家". */
+function family(app: string): Family {
   const raw = appName(app);
-  const known = aliases.get(raw);
+  const known = familyOf(raw);
   if (known) return known;
-  const parts = raw.split(/[\s()（）/·-]+/u).filter(Boolean);
-  const [first, ...rest] = parts.map(part => aliases.get(part) ?? part);
-  return first && rest.every(part => part === first) ? first : raw;
+  const parts = raw.split(/[\s()（）/·-]+/u).filter(Boolean).map(familyOf);
+  const [first] = parts;
+  return first && parts.every(f => f === first) ? first : { names: [raw] };
 }
 
-function names(app: string) {
-  const canonical = canonicalApp(app);
-  return [canonical, ...Array.from(aliases).filter(([, name]) => name === canonical).map(([alias]) => alias)];
-}
+/** Store apps can run inside a shared frame process. Their window title is the app name. */
+const windowName = (w: WindowInfo) => appName(/^applicationframehost/i.test(w.app_name) ? w.title : w.app_name);
 
-const commonWords = new Set(['word', 'code', 'edge', 'paint', 'explorer']);
+const commonWords = new Set(['word', 'code', 'edge', 'paint', 'explorer', 'settings', 'photos', 'terminal', '設定', '相片', '照片', '设置']);
 
 function position(goal: string, name: string) {
   const term = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -39,63 +47,146 @@ function position(goal: string, name: string) {
   for (const match of goal.matchAll(pattern)) {
     const before = goal.slice(0, match.index);
     if (/(?:輸入|鍵入|貼上|\b(?:type|insert|paste|enter))\s*:?\s*$/iu.test(before) && !/」\s*(?:輸入|貼上)\s*$/u.test(before)) continue;
-    if (commonWords.has(name) && match[0] === name && !/(?:在|用|開啟|\b(?:in|into|using|open))\s*$/iu.test(before)) continue;
+    if (commonWords.has(name) && match[0] === name && !/(?:在|用|開啟|打開|\b(?:in|into|using|open))\s*$/iu.test(before)) continue;
     return match.index;
   }
   return -1;
 }
 
-function withoutQuotes(goal: string) {
-  return goal.normalize('NFKC').replace(/「[^」]*」|『[^』]*』|“[^”]*”|"[^"]*"|(?<![a-z])'[^']*'/giu, '「」');
-}
+const withoutQuotes = (goal: string) => goal.normalize('NFKC').replace(/「[^」]*」|『[^』]*』|“[^”]*”|"[^"]*"|(?<![a-z])'[^']*'/giu, '「」');
 
-function infer(goal: string, windows: WindowInfo[]): App[] {
+/** Finds apps the goal names, in the order it names them. */
+export function namedApps(goal: string, windows: WindowInfo[]): App[] {
   const text = withoutQuotes(goal);
-  const candidates = Array.from(new Set(windows.map(w => appName(w.app_name)).filter(Boolean)));
-  return candidates.map(app => ({ app, index: Math.min(...names(app).map(name => position(text, name)).filter(i => i >= 0)) }))
+  const candidates = new Set([...families, ...windows.map(w => family(windowName(w))).filter(f => f.names[0])]);
+  const unique = new Map(Array.from(candidates, f => [f.names[0], f]));
+  return Array.from(unique.values(), f => ({ app: f.names[0], index: Math.min(...f.names.map(name => position(text, name)).filter(i => i >= 0)) }))
     .filter(entry => Number.isFinite(entry.index)).sort((a, b) => a.index - b.index).map(({ app }) => ({ app }));
 }
 
-export function matchWindows(goal: string, requested: App[] | undefined, windows: WindowInfo[]): Targets {
-  const apps = requested ?? infer(goal, windows);
-  if (!apps.length) throw new AgentError('No matching open application. Include the app name in the task.');
-  if (apps.length > 4) throw new AgentError('One task can use up to four windows.');
-  const targets: Target[] = [];
-  for (const { app, title } of apps) {
-    const options = names(app);
-    const matched = windows.filter(w => options.includes(appName(w.app_name)) && (!title || normalize(w.title).includes(normalize(title))));
-    if (!matched.length) throw new AgentError(`No visible window matches ${app}. Check that it is open and not minimized.`);
-    const exact = matched.filter(w => normalize(w.title) === normalize(title ?? ''));
-    const named = matched.filter(w => normalize(goal).includes(normalize(w.title)));
-    const row = exact.length === 1 ? exact[0] : matched.length === 1 ? matched[0] : named.length === 1 ? named[0] : undefined;
-    if (!row) throw new AgentError(`Multiple ${app} windows match. Include the document title in apps[].title.`);
-    if (targets.some(t => t.window === row.window_id && t.pid === row.pid)) throw new AgentError('Duplicate window in task.');
-    const alias = appName(row.app_name).replace(/[^a-z0-9_-]+/g, '_').slice(0, 26);
-    const base = /^[a-z]/.test(alias) ? alias : 'app';
-    let unique = base;
-    for (let i = 2; targets.some(t => t.alias === unique); i++) unique = `${base}_${i}`;
-    targets.push({ alias: unique, pid: row.pid, window: row.window_id });
-  }
-  const [first, ...others] = targets;
-  if (!first) throw new AgentError('No app in task.');
-  return [first, ...others];
+/** The window the user most likely means: the named document, otherwise the one in front. */
+export function pickWindow({ app, title }: App, goal: string, windows: WindowInfo[]) {
+  const { names } = family(app);
+  const matched = windows.filter(w => names.includes(windowName(w)) && (!title || normalize(w.title).includes(normalize(title))));
+  const exact = title && matched.find(w => normalize(w.title) === normalize(title));
+  const mentioned = matched.filter(w => normalize(goal).includes(normalize(w.title)) && !names.includes(normalize(w.title)));
+  const front = matched.toSorted((a, b) => Number(a.minimized) - Number(b.minimized) || (b.z_index ?? 0) - (a.z_index ?? 0));
+  return exact || (mentioned.length === 1 ? mentioned[0] : undefined) || front[0];
 }
 
-export function needsPaint(goal: string, apps: App[] | undefined, windows: WindowInfo[]) {
-  if (apps && !apps.some(a => canonicalApp(a.app) === 'mspaint')) return false;
-  const request = withoutQuotes(goal);
-  const open = /(?:^|[。;,\s]|請|幫我)(?:打開|開啟|啟動|open|launch|start)\s*(?:一個|a\s+)?(新的?|new\s+)?\s*(?:Windows\s*)?(?:小畫家|(?:ms|microsoft)?\s*paint\b)/iu.exec(request);
-  if (!open || /(?:不要|不用|勿|別|do not|don't)\s*$/iu.test(request.slice(0, open.index).trimEnd())) return false;
-  return Boolean(open[1]) || !windows.some(w => canonicalApp(w.app_name) === 'mspaint');
+export const wantsNew = (goal: string, app: string) => {
+  const text = withoutQuotes(goal);
+  return family(app).names.some(name => new RegExp(`(?:新的?|new)\\s*(?:視窗的?|window of)?\\s*(?:microsoft\\s*)?${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`, 'iu').test(text));
+};
+
+export class Apps {
+  constructor(readonly driver: Driver) {}
+
+  private async launch(app: string, signal: AbortSignal) {
+    const { names, start } = family(app);
+    const attempts = [...(start ? [start] : []), { name: app }, ...names.filter(n => n !== appName(app)).map(name => ({ name }))];
+    for (const attempt of process.platform === 'win32' ? attempts : [{ name: app }]) {
+      const result = await this.driver.call('launch_app', attempt, signal, 20000);
+      if (!result.isError) return z.object({ pid: pidSchema.optional().catch(undefined) }).safeParse(result.structuredContent).data?.pid;
+    }
+    throw new StepError(`Cannot find an app called ${app}. Try its exact name, or find it on the screen.`);
+  }
+
+  async show(app: string, options: { title?: string; goal: string; fresh: boolean; launch: boolean }, signal: AbortSignal): Promise<WindowInfo> {
+    const wanted = { app, title: options.title };
+    const before = await this.driver.windows(signal);
+    const open = pickWindow(wanted, options.goal, before);
+    if (open && !options.fresh) return open;
+    if (!options.launch || options.title) throw new AgentError(`No open window matches ${app}${options.title ? ` with the title ${options.title}` : ''}.`);
+    const pid = await this.launch(app, signal);
+    const known = new Set(before.map(w => w.window_id));
+    const deadline = Date.now() + 15000;
+    // An app that is already running may answer with its existing window.
+    const patience = Date.now() + (open ? 3500 : 15000);
+    while (Date.now() < deadline) {
+      const windows = await this.driver.windows(signal);
+      const fresh = windows.filter(w => !known.has(w.window_id));
+      const found = pickWindow({ app }, '', fresh) ?? fresh.find(w => w.pid === pid) ??
+        (Date.now() > patience ? pickWindow(wanted, options.goal, windows) : undefined);
+      if (found) return found;
+      await delay(200, undefined, { signal });
+    }
+    throw new StepError(`${app} was started but shows no window yet.`);
+  }
 }
 
-export async function resolveTargets(goal: string, apps: App[] | undefined, signal: AbortSignal, execute: boolean) {
-  const only = apps?.length === 1 ? apps[0] : undefined;
-  const filter = only && canonicalApp(only.app) === appName(only.app) ? appName(only.app) : undefined;
-  let windows = await listWindows(signal, filter);
-  if (execute && process.platform === 'win32' && needsPaint(goal, apps, windows)) {
-    const fresh = await launchPaint(signal, windows);
-    windows = [...windows.filter(w => canonicalApp(w.app_name) !== 'mspaint'), ...fresh];
+type WindowOptions = {
+  foreground?: boolean;
+  launch: boolean;
+  /** Available when the desktop app hosts the task. */
+  desktop?: (window: { pid: number; window?: number }, signal: AbortSignal) => Promise<World>;
+};
+
+/** Up to a handful of app windows, each controlled in the background. */
+export class WindowWorld implements World {
+  readonly kind = 'window';
+  readonly views = new Map<string, LiveWindow>();
+  readonly toDesktop?: World['toDesktop'];
+  private readonly sources = new Map<string, { pid: number; window?: number }>();
+
+  private constructor(private readonly apps: Apps | undefined, private readonly goal: string, private readonly options: WindowOptions) {
+    const { desktop } = options;
+    if (desktop) {
+      this.toDesktop = async (view, signal) => {
+        const next = await desktop(this.sources.get(view) ?? { pid: 0 }, signal);
+        await this.close();
+        return next;
+      };
+    }
   }
-  return matchWindows(goal, apps, windows);
+
+  static async forApps(apps: Apps, goal: string, requested: App[], options: WindowOptions, signal: AbortSignal) {
+    const world = new WindowWorld(apps, goal, options);
+    try {
+      for (const { app, title } of requested) {
+        const row = await apps.show(app, { title, goal, fresh: wantsNew(goal, app), launch: options.launch }, signal);
+        await world.add(appName(row.app_name), { pid: row.pid, window: row.window_id }, signal);
+      }
+      return world;
+    } catch (error) {
+      await world.close();
+      if (error instanceof StepError) throw new AgentError(error.message);
+      throw error;
+    }
+  }
+
+  static async forTargets(targets: Targets, options: WindowOptions, signal: AbortSignal) {
+    const world = new WindowWorld(undefined, '', options);
+    try {
+      for (const { alias, pid, window } of targets) await world.add(alias, { pid, window }, signal);
+      return world;
+    } catch (error) {
+      await world.close();
+      throw error;
+    }
+  }
+
+  private async add(name: string, source: { pid: number; window?: number }, signal: AbortSignal) {
+    for (const [alias, known] of this.sources) if (known.window !== undefined && known.window === source.window) return alias;
+    const safe = name.replace(/[^a-zA-Z0-9_-]+/g, '_').slice(0, 26);
+    const base = /^[a-zA-Z]/.test(safe) ? safe : 'app';
+    let alias = base;
+    for (let i = 2; this.views.has(alias); i++) alias = `${base}_${i}`;
+    const view = new LiveWindow({ ...source, foreground: this.options.foreground, canMove: Boolean(this.options.desktop) });
+    await view.connect(signal);
+    this.views.set(alias, view);
+    this.sources.set(alias, source);
+    return alias;
+  }
+
+  async open(app: string, fresh: boolean, signal: AbortSignal) {
+    if (!this.apps) throw new StepError('This session only controls the windows it was started with.');
+    if (/^[a-z][a-z0-9+.-]+:|[\\/]/i.test(app)) throw new StepError('Open an app by its name here.');
+    const row = await this.apps.show(app, { goal: this.goal, fresh, launch: this.options.launch }, signal);
+    return await this.add(appName(row.app_name), { pid: row.pid, window: row.window_id }, signal);
+  }
+
+  async close() {
+    await Promise.allSettled(Array.from(this.views.values(), view => view.close()));
+  }
 }

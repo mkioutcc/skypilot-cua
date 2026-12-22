@@ -106,5 +106,5 @@ test('independent MCP and Skill installation, OpenCode legacy layout and explici
   assert.notEqual((await setup('--harness', 'pi', '--skill-only')).code, 0);
   assert.equal(await get(path), 'custom');
   assert.equal((await setup('--harness', 'pi', '--skill-only', '--update-skill')).code, 0);
-  assert.match(await get(path), /Windows Paint/);
+  assert.match(await get(path), /^name: skypilot$/m);
 });

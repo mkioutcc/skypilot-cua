@@ -2,172 +2,150 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { withPanel } from './fixture.mjs';
 import { invoke, withMcp } from './client.mjs';
-import { complete, withRouter } from './router.mjs';
-import { LiveWindow } from '../dist/cua.js';
+import { complete, told, withRouter } from './router.mjs';
 
-const windows = { skip: process.platform !== 'win32', timeout: 35000 };
-const blocked = { kind: 'blocked', reason: 'No action required.' };
-const click = mint => ({ kind: 'act', actions: [{ click: { point: [mint + 130, 250] } }] });
-const json = (res, decision) => res.end(JSON.stringify(complete(decision)));
+const windows = { skip: process.platform !== 'win32', timeout: 60000 };
+const click = mint => [{ click: [mint + 130, 250] }];
+const done = [{ done: 'clicked', proof: 'Verified' }];
+const json = (res, steps) => res.end(JSON.stringify(complete(steps)));
+const clicks = events => events.filter(e => e.startsWith('click '));
 
-test('one MCP connection resolves the reopened app each time without a PID, prompt or extra model turn', windows, async () => {
+test('one MCP connection finds the reopened app each time, without a PID or a prompt', windows, async () => {
   let center;
-  await withRouter((res, n) => json(res, n % 2 === 1 ? click(center) : { kind: 'done', answer: 'clicked', evidence: 'Verified' }), async (env, requests) => {
+  await withRouter((res, n) => json(res, n % 2 === 1 ? click(center) : done), async (env, requests) => {
     await withMcp([], env, async (_client, call) => {
       assert.equal((await call('desktop_status')).structuredContent.phase, 'idle');
-      for (const params of [
-        { goal: 'Click MINT', apps: [{ app: 'SkyPilotFixture', title: 'disposable test' }] },
-        { goal: 'Click MINT in SkyPilotFixture' },
-      ]) {
+      for (const apps of [[{ app: 'SkyPilotFixture', title: 'disposable test' }], [{ app: 'SkyPilotFixture' }]]) {
         await withPanel(async ({ mint, events }) => {
           center = mint;
-          const reply = await call('desktop_run', params);
+          const reply = await call('desktop_run', { goal: 'Click MINT', apps });
           assert.equal(reply.structuredContent?.kind, 'done', reply.content[0].text);
           assert.equal(reply.structuredContent.metrics.dispatched, 1);
-          assert.equal(events.length, 2);
+          assert.equal(clicks(events).length, 1);
           assert.match(events[1], /^click MINT /);
+          assert.ok(!events.includes('activated'), 'Background work must not take the focus.');
         });
       }
-      const absent = await call('desktop_run', { goal: 'inspect', apps: [{ app: 'SkyPilotFixture' }] });
+      const absent = await call('desktop_run', { goal: 'inspect', apps: [{ app: 'SkyPilotFixture', title: 'gone' }] });
       assert.equal(absent.isError, true);
+      assert.match(absent.content[0].text, /No open window matches/);
       assert.equal(requests.length, 4);
-      for (const req of requests) assert.doesNotMatch(req.input[0].content[0].text, /disposable test panel/i);
+      for (const req of requests) assert.doesNotMatch(JSON.stringify(req.input.map(i => i.content[0])), /disposable test panel/i);
     });
   });
 });
 
-test('pinning a process forbids redirecting it from an MCP request', windows, async () => {
-  await withRouter(res => json(res, blocked), async (env, requests) => {
+test('MCP connects without a configured model and says what is missing when used', windows, async () => {
+  const env = { SKYPILOT_MODEL: '', SKYPILOT_API_KEY: '', SKYPILOT_BASE_URL: '', SKYPILOT_HEADLESS: '1', SKYPILOT_CHANNEL: `test-${process.pid}` };
+  await withMcp([], env, async (client, call) => {
+    assert.equal((await client.listTools()).tools.length, 4);
+    const reply = await call('desktop_run', { goal: 'read Notepad' });
+    assert.equal(reply.isError, true);
+    assert.match(reply.content[0].text, /SKYPILOT_MODEL/);
+    assert.equal((await call('desktop_status')).structuredContent.phase, 'idle');
+  });
+});
+
+test('a pinned process cannot be redirected by a request', windows, async () => {
+  await withRouter(res => json(res, done), async (env, requests) => {
     await withMcp(['--pid', String(process.pid)], env, async (_client, call) => {
-      const redirected = await call('desktop_run', { goal: 'read', apps: [{ app: 'SkyPilotFixture' }] });
-      assert.equal(redirected.isError, true);
-      assert.match(redirected.content[0].text, /fixed targets/);
-      const changed = await call('desktop_run', { goal: 'draw', foreground: true });
-      assert.equal(changed.isError, true);
-      assert.match(changed.content[0].text, /fixed targets/);
+      for (const extra of [{ apps: [{ app: 'SkyPilotFixture' }] }, { foreground: true }]) {
+        const reply = await call('desktop_run', { goal: 'read', ...extra });
+        assert.equal(reply.isError, true);
+        assert.match(reply.content[0].text, /fixed targets/);
+      }
       assert.equal(requests.length, 0);
     });
   });
 });
 
-test('CLI pinned to a PID defaults to a plan and delivers no input', windows, async () => {
+test('planning sends no input, by PID or by app name and title', windows, async () => {
   await withPanel(async ({ pid, mint, events }) => {
     await withRouter(res => json(res, click(mint)), async (env, requests) => {
-      const proc = await invoke(['run', '--pid', String(pid), 'test'], env);
-      assert.equal(proc.code, 0, proc.error || proc.output);
-      const plan = JSON.parse(proc.output);
-      assert.equal(plan.kind, 'planned');
-      assert.deepEqual(plan.actions, click(mint).actions);
-      assert.equal(requests.length, 1);
-      assert.equal(events.length, 1);
-    });
-  });
-});
-
-test('a CLI app name and title route to the exact window, --plan sends no input', windows, async () => {
-  await withPanel(async ({ mint, events }) => {
-    await withRouter(res => json(res, click(mint)), async (env, requests) => {
-      const args = ['run', '--app', 'SkyPilotFixture', '--plan', '--title'];
-      const missing = await invoke([...args, 'other document', 'click'], env);
+      const missing = await invoke(['run', '--app', 'SkyPilotFixture', '--title', 'other document', '--plan', 'click'], env);
       assert.equal(JSON.parse(missing.output).kind, 'failed');
       assert.equal(requests.length, 0);
-      const proc = await invoke([...args, 'disposable test', 'click'], env);
-      assert.equal(proc.code, 0, proc.error || proc.output);
-      assert.equal(JSON.parse(proc.output).kind, 'planned');
-      assert.equal(requests.length, 1);
-      assert.equal(events.length, 1);
+      for (const target of [['--pid', String(pid)], ['--app', 'SkyPilotFixture', '--title', 'disposable test', '--plan']]) {
+        const proc = await invoke(['run', ...target, 'click'], env);
+        assert.equal(proc.code, 0, proc.error || proc.output);
+        const plan = JSON.parse(proc.output);
+        assert.equal(plan.kind, 'planned');
+        assert.deepEqual(plan.actions[0].at, click(mint)[0].click);
+      }
+      assert.equal(clicks(events).length, 0);
     });
   });
 });
 
-test('a view consumed by Cua cannot be replayed', windows, async () => {
-  await withPanel(async ({ pid, mint, events }) => {
-    const win = new LiveWindow(AbortSignal.timeout(12000));
-    try {
-      await win.connect(pid);
-      const view = await win.observe();
-      const after = await win.act(view, click(mint).actions);
-      assert.notEqual(view.view, after.view);
-      assert.throws(() => win.act(view, click(mint).actions), /Stale/);
-      assert.equal(events.length, 2);
-    } finally {
-      await win.close();
-    }
-  });
-});
-
-test('while MCP awaits a model, other workers cannot input; steer cancels inference and CLI stop works', windows, async () => {
+test('while a task waits for the model, others are refused; steer and stop reach it', windows, async () => {
   await withPanel(async ({ pid, events }) => {
     const first = Promise.withResolvers();
     const second = Promise.withResolvers();
     await withRouter((_res, n) => (n === 1 ? first : second).resolve(), async (env, requests) => {
-      const args = ['--pid', String(pid), '--execute', '--timeout', '20'];
+      const args = ['--pid', String(pid), '--execute', '--timeout', '30'];
       await withMcp(args, env, async (_client, call) => {
         const pending = call('desktop_run', { goal: 'read the test window' });
         await Promise.race([first.promise, pending.then(res => assert.fail(res.content[0].text))]);
         assert.equal((await call('desktop_status')).structuredContent.phase, 'thinking');
-        assert.equal(JSON.parse((await invoke(['status'])).output).phase, 'thinking');
+        assert.equal(JSON.parse((await invoke(['status'], env)).output).phase, 'thinking');
         const duplicate = await invoke(['run', ...args, 'duplicate'], env);
         assert.notEqual(duplicate.code, 0);
-        assert.match(duplicate.error, /busy/);
+        assert.match(duplicate.error + duplicate.output, /busy/);
+        assert.equal((await call('desktop_run', { goal: 'again' })).structuredContent.kind, 'busy');
         assert.equal((await call('desktop_steer', { correction: 'look again' })).structuredContent.accepted, true);
         await Promise.race([second.promise, pending.then(res => assert.fail(res.content[0].text))]);
-        assert.deepEqual(JSON.parse(requests[1].input[0].content[0].text).corrections, ['look again']);
-        assert.equal(JSON.parse((await invoke(['stop'])).output).phase, 'stopping');
+        assert.match(told(requests[1]), /look again/);
+        await invoke(['stop'], env);
         assert.equal((await pending).structuredContent.kind, 'stopped');
         assert.equal((await call('desktop_status')).structuredContent.phase, 'idle');
-        assert.equal(events.length, 1);
+        assert.equal(clicks(events).length, 0);
       });
     });
   });
 });
 
-test('switching uses only named, host-authorized targets and refuses unknown aliases', windows, async () => {
+test('a task longer than the client waits keeps running and hands over its result', windows, async () => {
+  await withPanel(async ({ mint, events }) => {
+    await withRouter((res, n) => n === 1 ? setTimeout(() => json(res, click(mint)), 2500) : json(res, done), async env => {
+      await withMcp(['--patience', '1'], env, async (_client, call) => {
+        const early = await call('desktop_run', { goal: 'Click MINT', apps: [{ app: 'SkyPilotFixture' }] });
+        assert.equal(early.structuredContent.kind, 'running');
+        let state = early;
+        for (let i = 0; i < 15 && state.structuredContent.kind === 'running'; i++) state = await call('desktop_status', { wait: true });
+        assert.equal(state.structuredContent.kind ?? state.structuredContent.last?.kind, 'done', state.content[0].text);
+        assert.equal(clicks(events).length, 1);
+      });
+    });
+  });
+});
+
+test('several windows: the model switches by name and unknown names are refused', windows, async () => {
   await withPanel(async a => withPanel(async b => {
-    await withRouter((res, n) => json(res, { kind: 'switch', target: n === 1 ? 'second' : 'not_allowed' }), async (env, requests) => {
+    await withRouter((res, n) => json(res, [[{ switch: 'second' }], [{ switch: 'stranger' }], done][n - 1]), async (env, requests) => {
       const proc = await invoke(['run', '--target', 'first=' + a.pid, '--target', 'second=' + b.pid, '--execute', 'compare'], env);
-      const result = JSON.parse(proc.output);
-      assert.equal(result.kind, 'failed');
-      assert.match(result.reason, /Unknown/);
-      assert.deepEqual(requests.map(r => JSON.parse(r.input[0].content[0].text).active), ['first', 'second']);
-      assert.equal(a.events.length + b.events.length, 2);
+      assert.equal(JSON.parse(proc.output).kind, 'done', proc.output);
+      assert.match(told(requests[0]), /View: first/);
+      assert.match(told(requests[1]), /View: second/);
+      assert.match(told(requests[2]), /Unknown view stranger/);
+      assert.equal(clicks(a.events).length + clicks(b.events).length, 0);
     });
   }));
 });
 
-test('a changed window cannot confirm a stale completion or receive stale keys', windows, async () => {
-  for (const stale of [{ kind: 'done', answer: 'stale result', evidence: 'old image' }, { kind: 'act', actions: [{ key: 'tab' }] }]) {
-    await withPanel(async ({ pid, change }) => {
+test('a window that changed while the model was thinking gets neither a stale click nor a stale result', windows, async () => {
+  for (const kind of ['click', 'done']) {
+    await withPanel(async ({ pid, mint, events, change }) => {
       await withRouter(async (res, n) => {
         if (n === 1) await change();
-        json(res, n === 1 ? stale : blocked);
+        json(res, n > 1 ? [{ ask: 'enough' }] : kind === 'click' ? click(mint) : [{ done: 'stale', proof: 'old image' }]);
       }, async (env, requests) => {
-        const proc = await invoke(['run', '--pid', String(pid), '--execute', 'inspect'], env);
-        const result = JSON.parse(proc.output);
-        assert.equal(result.kind, 'blocked', proc.output);
+        const result = JSON.parse((await invoke(['run', '--pid', String(pid), '--execute', 'inspect'], env)).output);
+        assert.equal(result.kind, 'blocked', kind);
         assert.equal(result.metrics.dispatched, 0);
+        assert.equal(clicks(events).length, 0);
         assert.equal(requests.length, 2);
-        assert.notEqual(requests[0].input[0].content[1].image_url, requests[1].input[0].content[1].image_url);
+        assert.notEqual(requests[0].input.at(-1).content[1].image_url, requests[1].input.at(-1).content[1].image_url);
       });
     });
   }
-});
-
-test('changing the screen mid-inference discards a pending click', windows, async () => {
-  await withPanel(async ({ pid, mint, events, change }) => {
-    await withRouter(async (res, n) => {
-      if (n === 1) {
-        await change();
-        json(res, click(mint));
-      } else json(res, blocked);
-    }, async (env, requests) => {
-      const proc = await invoke(['run', '--pid', String(pid), '--execute', 'select a color'], env);
-      const result = JSON.parse(proc.output);
-      if (result.kind === 'failed') assert.match(result.reason, /outcome partial or unknown/);
-      else assert.equal(result.kind, 'blocked');
-      assert.equal(result.metrics.dispatched, 0);
-      assert.equal(events.filter(e => e.startsWith('click ')).length, 0);
-      if (result.kind === 'blocked') assert.equal(requests.length, 2);
-    });
-  });
 });

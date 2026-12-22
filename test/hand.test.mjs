@@ -1,0 +1,88 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { setTimeout as delay } from 'node:timers/promises';
+import { Hand } from '../dist/hand.js';
+
+/** Records input. The user can grab the pointer or press keys at any time. */
+function machine() {
+  const m = { at: [100, 100], log: [], touchedAt: -1e9, down: new Set() };
+  const touch = () => { m.touchedAt = performance.now(); };
+  m.grab = to => { m.at = to; touch(); };
+  m.press = touch;
+  m.device = {
+    cursor: () => m.at, move: to => { m.at = to; m.log.push(['move', ...to]); touch(); },
+    button: (button, down) => { down ? m.down.add(button) : m.down.delete(button); m.log.push([button, down]); touch(); },
+    wheel: (amount, horizontal) => { m.log.push(['wheel', amount, horizontal]); touch(); },
+    key: (name, down) => { down ? m.down.add(name) : m.down.delete(name); m.log.push([name, down]); touch(); },
+    text: text => { m.log.push(['text', text]); touch(); },
+    idle: () => performance.now() - m.touchedAt, escapeDown: () => false,
+  };
+  return m;
+}
+const signal = () => AbortSignal.timeout(8000);
+
+test('a curve is one press through every point, then one release', async () => {
+  const m = machine();
+  const hand = new Hand(m.device);
+  hand.pace = 'fast';
+  await hand.drag([[10, 10], [40, 60], [90, 20]], signal());
+  const buttons = m.log.filter(e => e[0] === 'left').map(e => e[1]);
+  assert.deepEqual(buttons, [true, false]);
+  const drawn = m.log.slice(m.log.findIndex(e => e[0] === 'left')).filter(e => e[0] === 'move').map(e => e.slice(1).join());
+  assert.ok(drawn.includes('40,60') && drawn.at(-1) === '90,20');
+});
+
+test('when the user moves the mouse mid-stroke, the button is released and the stroke ends', async () => {
+  const m = machine();
+  const hand = new Hand(m.device);
+  const stroke = hand.drag([[10, 10], [900, 900]], signal());
+  await delay(350);
+  m.grab([500, 20]);
+  await assert.rejects(stroke, /user took the pointer/);
+  assert.equal(m.down.size, 0);
+  assert.deepEqual(m.at, [500, 20], 'The pointer must stay where the user put it.');
+});
+
+test('stopping releases held keys and buttons', async () => {
+  const m = machine();
+  const hand = new Hand(m.device);
+  const stop = new AbortController();
+  const stroke = hand.drag([[10, 10], [1900, 1000]], stop.signal, ['shift']);
+  await delay(300);
+  assert.ok(m.down.has('left') && m.down.has('shift'));
+  stop.abort();
+  await assert.rejects(stroke);
+  assert.equal(m.down.size, 0);
+});
+
+test('waits for the user to finish, and own input never looks like the user', async () => {
+  const m = machine();
+  const states = [];
+  const hand = new Hand(m.device, paused => states.push(paused));
+  hand.pace = 'fast';
+  await hand.click([200, 200], signal());
+  assert.equal(await hand.yield(signal()), false);
+  await delay(120);
+  m.press();
+  const begin = performance.now();
+  const typing = setInterval(m.press, 100);
+  setTimeout(() => clearInterval(typing), 500);
+  assert.equal(await hand.yield(signal()), true);
+  assert.ok(performance.now() - begin > 1200, 'It resumed while the user was still typing.');
+  assert.deepEqual(states, [true, false]);
+});
+
+test('text keeps emoji whole, and new lines and tabs are real keys', async () => {
+  const m = machine();
+  const hand = new Hand(m.device);
+  await hand.type('你好😀\n結束\t!', signal());
+  const text = m.log.map(([kind, value]) => kind === 'text' ? value : value ? `<${kind}>` : '').join('');
+  assert.equal(text, '你好😀<enter>結束<tab>!');
+  assert.ok(m.log.every(([kind, value]) => kind !== 'text' || value.isWellFormed()));
+});
+
+test('shortcuts press modifiers around the key', async () => {
+  const m = machine();
+  await new Hand(m.device).key({ hold: ['ctrl', 'shift'], key: 's' }, signal());
+  assert.deepEqual(m.log, [['ctrl', true], ['shift', true], ['s', true], ['s', false], ['shift', false], ['ctrl', false]]);
+});

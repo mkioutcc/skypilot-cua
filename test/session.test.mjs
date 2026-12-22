@@ -1,0 +1,198 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { setTimeout as delay } from 'node:timers/promises';
+import { Session } from '../dist/session.js';
+import { Changed, NeedsDesktop } from '../dist/world.js';
+import { stream, told, withRouter } from './router.mjs';
+
+/** A view whose content is a number. Every step increases it unless told otherwise. */
+class Fake {
+  constructor(kind = 'desktop', perform) {
+    this.kind = kind;
+    this.sent = [];
+    this.opened = [];
+    this.light = 0;
+    this.closed = false;
+    const surface = {
+      observe: async () => ({ width: 800, height: 600, data: 'AA==', mimeType: 'image/png', grid: { columns: 10, rows: 10, light: new Uint8Array(100).fill(this.light) } }),
+      perform: async (step, signal) => {
+        await perform?.(step, signal, this);
+        this.sent.push(step);
+        if (this.effect !== false) this.light += 20;
+      },
+    };
+    this.views = new Map([[kind === 'desktop' ? 'screen1' : 'notepad', surface]]);
+  }
+  async open(app) { this.opened.push(app); this.light += 20; return this.views.keys().next().value; }
+  async close() { this.closed = true; }
+}
+
+async function play(replies, world, { goal = 'task', during, options = {}, stage, talk, speaking } = {}) {
+  let session, result;
+  const requests = [];
+  await withRouter((res, n, data) => {
+    requests.push(data);
+    const reply = replies[Math.min(n, replies.length) - 1];
+    if (typeof reply === 'function') return reply(res, session);
+    return stream(res, reply);
+  }, async env => {
+    session = new Session({ model: async () => ({ url: env.SKYPILOT_BASE_URL + '/responses', model: 'fixture', apiKey: env.SKYPILOT_API_KEY }),
+      execute: true, instructions: '', maxTurns: 12, timeoutMs: 15000, ...options }, goal, { stage, talk, speaking });
+    const pending = session.run(new AbortController().signal, async () => world);
+    await during?.(session, requests);
+    result = await pending;
+  });
+  return { result, requests, session };
+}
+const sent = world => world.sent.map(s => s.kind);
+
+test('steps run while the model is still writing, and done needs a later look', async () => {
+  const world = new Fake();
+  let early;
+  const { result, requests } = await play([
+    res => stream(res, [{ click: [5, 5] }, { type: 'hi' }, { done: 'typed', proof: 'guess' }], async i => {
+      if (i === 1) {
+        await delay(150);
+        early = world.sent.length;
+      }
+    }),
+    [{ done: 'typed', proof: 'hi is visible' }],
+  ], world);
+  assert.equal(early, 1, 'The first click must not wait for the rest of the reply.');
+  assert.deepEqual(sent(world), ['click', 'type']);
+  assert.equal(result.kind, 'done');
+  assert.equal(result.evidence, 'hi is visible');
+  assert.equal(result.metrics.dispatched, 2);
+  assert.match(told(requests[1]), /Check the new image/);
+  assert.equal(world.closed, true);
+});
+
+test('a correction while the model writes replaces the rest of the plan', async () => {
+  const world = new Fake();
+  const { result, requests } = await play([
+    res => stream(res, [{ click: [5, 5] }, { type: 'wrong' }], async () => await delay(800)),
+    [{ type: 'right' }],
+    [{ done: 'ok', proof: 'p' }],
+  ], world, { during: async session => {
+    while (!world.sent.length) await delay(10);
+    session.steer('write right instead');
+  } });
+  assert.equal(result.kind, 'done');
+  assert.deepEqual(world.sent.map(s => s.text ?? s.kind), ['click', 'right']);
+  assert.match(told(requests[1]), /write right instead/);
+});
+
+test('stop ends a running step at once and nothing follows', async () => {
+  const world = new Fake('desktop', async (_step, signal) => { await delay(10000, undefined, { signal }); });
+  const started = performance.now();
+  const { result } = await play([[{ click: [5, 5] }, { click: [6, 6] }]], world, { during: async session => {
+    await delay(300);
+    session.stop();
+  } });
+  assert.equal(result.kind, 'stopped');
+  assert.deepEqual(sent(world), []);
+  assert.ok(performance.now() - started < 3000);
+});
+
+test('a changed screen cancels the remaining steps and asks again with a new image', async () => {
+  let first = true;
+  const world = new Fake('desktop', async () => {
+    if (first) {
+      first = false;
+      throw new Changed('The screen changed at the target.');
+    }
+  });
+  const { result, requests } = await play([[{ click: [5, 5] }, { type: 'x' }], [{ click: [9, 9] }], [{ done: 'ok' }]], world);
+  assert.equal(result.kind, 'done');
+  assert.deepEqual(world.sent.map(s => s.at), [[9, 9]]);
+  assert.match(told(requests[1]), /changed at the target.*not sent/);
+});
+
+test('invalid steps get feedback and another try, but not forever', async () => {
+  const world = new Fake();
+  const { result, requests } = await play([[{ click: [5000, 5] }], [{ fly: true }], [{ done: 'ok' }]], world);
+  assert.equal(result.kind, 'done');
+  assert.match(told(requests[1]), /outside the 800×600/);
+  const broken = await play([[{ fly: true }]], new Fake());
+  assert.equal(broken.result.kind, 'failed');
+  assert.equal(broken.requests.length, 4);
+});
+
+test('background work moves to the visible desktop when it is not enough', async () => {
+  for (const cause of ['refused', 'ineffective']) {
+    const desktop = new Fake('desktop');
+    const world = new Fake('window', step => { if (cause === 'refused' && step.kind === 'drag') throw new NeedsDesktop('Drawing needs the real pointer.'); });
+    if (cause === 'ineffective') world.effect = false;
+    world.toDesktop = async view => { assert.equal(view, 'notepad'); return desktop; };
+    const replies = cause === 'refused' ? [[{ drag: [[1, 1], [9, 9]] }]] : [[{ click: [1, 1] }], [{ click: [1, 1] }]];
+    const { result, requests } = await play([...replies, [{ drag: [[1, 1], [5, 9], [9, 9]] }], [{ done: 'drawn' }]], world);
+    assert.equal(result.kind, 'done', cause);
+    assert.deepEqual(sent(desktop), ['drag']);
+    assert.match(told(requests[replies.length]), /whole screen/);
+    assert.equal(desktop.closed, true);
+  }
+});
+
+test('input without any visible effect ends as blocked instead of looping', async () => {
+  const world = new Fake();
+  world.effect = false;
+  const { result, requests } = await play([[{ click: [5, 5] }]], world);
+  assert.equal(result.kind, 'blocked');
+  assert.match(told(requests[1]), /no visible change/);
+  assert.equal(world.sent.length, 4);
+});
+
+test('questions are answered on the screen without input', async () => {
+  const shown = [];
+  const world = new Fake();
+  const { result } = await play([[{ circle: [10, 10, 60, 40], label: 'here' }, { say: 'Turn it on here.' }, { done: 'Shown.' }]], world,
+    { stage: { phase() {}, show: step => shown.push(step.kind), async review() {} } });
+  assert.equal(result.kind, 'done');
+  assert.deepEqual(shown, ['circle', 'say']);
+  assert.deepEqual(sent(world), []);
+});
+
+test('a review pause comes before the step it announces, and stopping there prevents it', async () => {
+  const world = new Fake();
+  const { result } = await play([[{ review: 'Sending to Amy' }, { click: [5, 5] }]], world,
+    { stage: { phase() {}, show() {}, review: async (_text, signal) => { await delay(10000, undefined, { signal }); } },
+      during: async session => { while (session.status().phase !== 'reviewing') await delay(10); session.stop(); } });
+  assert.equal(result.kind, 'stopped');
+  assert.deepEqual(sent(world), []);
+});
+
+test('speech: the named app opens early, everything else waits for the whole sentence', async () => {
+  const world = new Fake();
+  const { result, requests } = await play([
+    [{ open: 'Paint' }, { click: [1, 1] }],
+    [{ click: [7, 7] }],
+    [{ done: 'ok' }],
+  ], world, { goal: '打開小畫家', speaking: true, during: async session => {
+    while (!world.opened.length) await delay(10);
+    await delay(200);
+    assert.deepEqual(sent(world), []);
+    session.hear('打開小畫家畫一隻貓', true);
+  } });
+  assert.equal(result.kind, 'done');
+  assert.deepEqual(world.opened, ['Paint']);
+  assert.deepEqual(world.sent.map(s => s.at), [[7, 7]]);
+  assert.match(told(requests[1]), /complete request:\]\n打開小畫家畫一隻貓/);
+});
+
+test('a follow-up still knows what was said before', async () => {
+  const talk = [];
+  await play([[{ say: 'The switch is here.' }, { done: 'Shown.' }]], new Fake(), { goal: 'Where is dark mode?', talk });
+  const { requests } = await play([[{ done: 'ok' }]], new Fake(), { goal: 'Turn it on for me', talk });
+  const text = JSON.stringify(requests[0].input);
+  assert.match(text, /Where is dark mode\?/);
+  assert.match(text, /The switch is here/);
+  assert.match(told(requests[0]), /Turn it on for me/);
+});
+
+test('planning only returns the steps and sends nothing', async () => {
+  const world = new Fake();
+  const { result } = await play([[{ click: [5, 5] }, { type: 'x' }]], world, { options: { execute: false } });
+  assert.equal(result.kind, 'planned');
+  assert.deepEqual(result.actions.map(a => a.kind), ['click', 'type']);
+  assert.deepEqual(sent(world), []);
+});

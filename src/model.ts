@@ -1,0 +1,172 @@
+import { setTimeout as delay } from 'node:timers/promises';
+import { EventSourceParserStream } from 'eventsource-parser/stream';
+import { z } from 'zod';
+import type { ModelConfig } from './config.js';
+import { AgentError, StepError } from './contract.js';
+
+export type Message = { role: 'user' | 'assistant'; text: string };
+export type Request = { instructions: string; talk: Message[]; image: { data: string; mimeType: string } };
+
+/** A failure that a new request may fix. */
+class Transient extends Error {
+  constructor(message: string, readonly after = 0) {
+    super(message);
+  }
+}
+
+/** Splits streamed text into top-level JSON objects, whatever surrounds them. */
+export class ObjectScanner {
+  private text = '';
+  private depth = 0;
+  private start = 0;
+  private at = 0;
+  private quoted = false;
+
+  push(chunk: string) {
+    this.text += chunk;
+    const found: unknown[] = [];
+    for (; this.at < this.text.length; this.at++) {
+      const char = this.text[this.at];
+      if (this.quoted) {
+        if (char === '\\') {
+          if (this.at + 1 >= this.text.length) break;
+          this.at++;
+        } else if (char === '"') this.quoted = false;
+      } else if (char === '"') this.quoted = this.depth > 0;
+      else if (char === '{') {
+        if (this.depth++ === 0) this.start = this.at;
+      } else if (char === '}' && this.depth > 0 && --this.depth === 0) {
+        const source = this.text.slice(this.start, this.at + 1);
+        try {
+          found.push(JSON.parse(source));
+        } catch {
+          throw new StepError(`Not valid JSON: ${source.slice(0, 120)}`);
+        }
+      }
+    }
+    if (this.depth === 0) {
+      this.text = '';
+      this.at = 0;
+    }
+    return found;
+  }
+
+  get unfinished() {
+    return this.depth > 0;
+  }
+}
+
+const wrapper = z.union([z.object({ steps: z.array(z.unknown()) }), z.object({ actions: z.array(z.unknown()) })]);
+const unwrap = (value: unknown) => {
+  const inner = wrapper.safeParse(value).data;
+  return !inner ? [value] : 'steps' in inner ? inner.steps : inner.actions;
+};
+
+const event = z.object({ type: z.string(), delta: z.unknown().optional(), response: z.unknown().optional(), error: z.unknown().optional() });
+const problem = z.object({ message: z.string() });
+const output = z.object({
+  output: z.array(z.object({ type: z.string(), content: z.array(z.object({ type: z.string(), text: z.string().optional() })).optional() })),
+});
+
+function finalText(response: unknown) {
+  const items = output.safeParse(response).data?.output ?? [];
+  return items.filter(i => i.type === 'message').flatMap(i => i.content ?? []).map(c => c.text ?? '').join('\n');
+}
+
+function explain(body: string) {
+  try {
+    const parsed = z.object({ error: problem }).safeParse(JSON.parse(body));
+    return parsed.data ? ` ${parsed.data.error.message.slice(0, 200)}` : '';
+  } catch {
+    return '';
+  }
+}
+
+async function open(config: ModelConfig, request: Request, signal: AbortSignal) {
+  const { talk, image } = request;
+  const input = talk.map(({ role, text }, i) => ({
+    role, content: [
+      { type: role === 'user' ? 'input_text' : 'output_text', text },
+      ...(i === talk.length - 1 ? [{ type: 'input_image', image_url: `data:${image.mimeType};base64,${image.data}` }] : []),
+    ],
+  }));
+  let response: Response;
+  try {
+    response = await fetch(config.url, {
+      method: 'POST', redirect: 'error', signal,
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${config.apiKey}` },
+      body: JSON.stringify({
+        model: config.model, stream: true, store: false, instructions: request.instructions, max_output_tokens: 6000, input,
+        ...(config.effort ? { reasoning: { effort: config.effort } } : {}),
+        ...(config.priority ? { service_tier: 'priority' } : {}),
+      }),
+    });
+  } catch (error) {
+    signal.throwIfAborted();
+    throw new Transient(`Cannot reach the model service${error instanceof Error && error.cause instanceof Error && 'code' in error.cause ? ` (${String(error.cause.code)})` : ''}.`);
+  }
+  if (response.ok && response.body) return response;
+  const body = await response.text().catch(() => '');
+  if (response.status === 401 || response.status === 403) throw new AgentError(`Model service returned HTTP ${response.status}. Check the API key and model access.`);
+  const reason = `Model service returned HTTP ${response.status}.${explain(body)}`;
+  if ([408, 409, 425, 429].includes(response.status) || response.status >= 500) {
+    throw new Transient(reason, Math.min(15, Number(response.headers.get('retry-after')) || 0) * 1000);
+  }
+  throw new AgentError(reason);
+}
+
+async function* texts(response: Response) {
+  if (!response.body) return;
+  if (!response.headers.get('content-type')?.includes('text/event-stream')) {
+    yield finalText(await response.json());
+    return;
+  }
+  const events = response.body.pipeThrough(new TextDecoderStream()).pipeThrough(new EventSourceParserStream({ maxBufferSize: 4 << 20 }));
+  let streamed = false;
+  for await (const { data } of events) {
+    if (data === '[DONE]') break;
+    const item = event.parse(JSON.parse(data));
+    if (item.type === 'response.output_text.delta' && typeof item.delta === 'string') {
+      streamed = true;
+      yield item.delta;
+    } else if (item.type === 'response.completed') {
+      if (!streamed) yield finalText(item.response);
+      return;
+    } else if (item.type === 'response.incomplete') {
+      return;
+    } else if (item.type === 'error' || item.type === 'response.failed') {
+      const nested = z.object({ error: problem }).safeParse(item.response).data?.error ?? problem.safeParse(item.error).data;
+      throw new Transient(`The model stopped with an error. ${nested?.message.slice(0, 200) ?? ''}`.trim());
+    }
+  }
+  if (!streamed) throw new Transient('The model connection ended without an answer.');
+}
+
+/** Yields each JSON object as soon as the model has finished writing it. */
+export async function* think(config: ModelConfig, request: Request, signal: AbortSignal): AsyncGenerator<unknown> {
+  for (let attempt = 1; ; attempt++) {
+    const scanner = new ObjectScanner();
+    const deadline = AbortSignal.timeout(90000);
+    let count = 0;
+    try {
+      const response = await open(config, request, AbortSignal.any([signal, deadline]));
+      for await (const text of texts(response)) {
+        for (const value of scanner.push(text)) for (const step of unwrap(value)) {
+          count++;
+          yield step;
+        }
+      }
+      if (scanner.unfinished) throw new StepError('Your last line was cut off. Use shorter replies.');
+      if (!count) throw new StepError('Reply with JSON lines only.');
+      return;
+    } catch (error) {
+      signal.throwIfAborted();
+      if (error instanceof AgentError || error instanceof StepError) throw error;
+      const reason = error instanceof Transient ? error.message : deadline.aborted ? 'The model took too long to answer.' : 'The model connection was interrupted.';
+      // Steps already sent must not run twice. The caller observes again instead.
+      if (count) throw new StepError(reason);
+      if (attempt === 3) throw new AgentError(reason);
+      await delay(Math.max(error instanceof Transient ? error.after : 0, 400 * 2 ** attempt), undefined, { signal });
+    }
+  }
+}

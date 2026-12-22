@@ -1,0 +1,267 @@
+import { shell as system } from 'electron';
+import { setTimeout as delay } from 'node:timers/promises';
+import type { ModelConfig } from '../config.js';
+import { AgentError, type App, type Mark } from '../contract.js';
+import type { Delegated } from '../control.js';
+import { Driver } from '../cua.js';
+import { DesktopWorld, type Body, type Shell } from '../desktop.js';
+import { Hand } from '../hand.js';
+import type { Message } from '../model.js';
+import type { Preferences } from '../preferences.js';
+import { Session, type Result } from '../session.js';
+import { Apps, wantsNew, WindowWorld } from '../targets.js';
+import { desktopReachable, device, foreground, raise, refusesInput, windowAt, windowExists, windowRect } from '../win32.js';
+import type { Stage, World } from '../world.js';
+import { LiveEye } from './eye.js';
+import type { Mood } from './messages.js';
+import type { Text } from './text.js';
+import type { Bar, Overlay } from './windows.js';
+
+type Setup = { bar: Bar; overlay: Overlay; text: Text; preferences: () => Preferences; model: () => Promise<ModelConfig>; restyle: (look: { background?: string; text?: string }) => void };
+type Request = { goal: string; apps?: App[]; foreground?: boolean; plan?: boolean; speaking?: boolean; from?: string };
+
+const stopWords = /^(停|停止|停下來?|先停|不要動|取消|stop|cancel|abort)[。.!！]?$/iu;
+const noise = /^(嗯+|啊+|呃+|喔+|哦+|欸+|誒+|um+|uh+|hm+|ah+|oh+)[。.!！]?$/iu;
+
+/** Decides who controls the desktop: one task at a time, and the user before everything else. */
+export class Conductor {
+  private readonly driver = new Driver();
+  private readonly hand: Hand;
+  private readonly eye: LiveEye;
+  private readonly body: Body;
+  private talk: Message[] = [];
+  private session?: Session;
+  private spoken?: Session;
+  private pendingWords?: NodeJS.Timeout;
+  private deaf = false;
+  private mood: Mood = 'idle';
+  private moodBefore: Mood = 'idle';
+  private userWindow = 0;
+  private approve?: () => void;
+  private task?: { text: string; from?: string };
+  private halo?: NodeJS.Timeout;
+
+  constructor(private readonly setup: Setup) {
+    this.eye = new LiveEye(() => this.lastUserWindow());
+    this.hand = new Hand(device, paused => {
+      if (paused) this.moodBefore = this.mood;
+      this.feel(paused ? 'paused' : this.moodBefore);
+    });
+    this.body = { eye: this.eye, hand: this.hand, shell: this.shell(), apps: new Apps(this.driver) };
+  }
+
+  get busy() {
+    return Boolean(this.session);
+  }
+
+  status() {
+    return this.session?.status() ?? { phase: 'idle' };
+  }
+
+  private ours(window: number) {
+    const handle = this.setup.bar.window.isDestroyed() ? undefined : this.setup.bar.window.getNativeWindowHandle();
+    return Boolean(handle) && window === Number(handle?.readBigUInt64LE());
+  }
+
+  /** Remembers which app the user came from before the bar took the keyboard. */
+  lastUserWindow() {
+    const now = foreground();
+    if (now && !this.ours(now)) this.userWindow = now;
+    return windowExists(this.userWindow) ? this.userWindow : 0;
+  }
+
+  private shell(): Shell {
+    return {
+      reachable: desktopReachable, windowAt, foreground, refusesInput, area: windowRect, raise,
+      external: async target => {
+        if (/^[a-z]:[\\/]|^\\\\/i.test(target)) {
+          const problem = await system.openPath(target);
+          if (problem) throw new AgentError(problem);
+        } else await system.openExternal(target);
+      },
+      shield: work => this.setup.bar.shield(async () => {
+        if (this.ours(foreground())) {
+          const window = this.lastUserWindow();
+          if (!window || !raise(window)) this.setup.bar.window.blur();
+          await delay(40);
+        }
+        const follow = setInterval(() => this.setup.overlay.agent(device.cursor()), 16);
+        clearTimeout(this.halo);
+        try {
+          return await work();
+        } finally {
+          clearInterval(follow);
+          this.halo = setTimeout(() => this.setup.overlay.agent(), 700);
+        }
+      }),
+    };
+  }
+
+  private feel(mood: Mood) {
+    this.mood = mood;
+    this.setup.bar.send({ type: 'mood', mood, busy: this.busy, task: this.task?.text, from: this.task?.from });
+  }
+
+  private stage(): Stage {
+    const { bar, overlay } = this.setup;
+    return {
+      phase: phase => {
+        if (phase === 'closing') return;
+        this.feel(phase === 'acting' || phase === 'listening' || phase === 'reviewing' ? phase : phase === 'paused' ? 'paused' : 'thinking');
+      },
+      show: (step, frame) => {
+        if (step.kind === 'say') bar.send({ type: 'say', kind: 'reply', text: step.text });
+        else if (step.kind === 'clear') overlay.erase();
+        else if (step.kind === 'style') this.setup.restyle(step);
+        else overlay.draw(step satisfies Mark, frame);
+      },
+      review: async (text, signal) => {
+        const ms = 4000;
+        const approved = new Promise<void>(resolve => { this.approve = resolve; });
+        bar.show(false);
+        bar.send({ type: 'review', text, ms });
+        try {
+          await Promise.race([approved, delay(ms, undefined, { signal })]);
+          signal.throwIfAborted();
+        } finally {
+          this.approve = undefined;
+          bar.send({ type: 'reviewed' });
+        }
+      },
+    };
+  }
+
+  private async arrive({ goal, apps = [], foreground: visible, plan }: Request, signal: AbortSignal): Promise<World> {
+    const front = async (window: { pid: number; window?: number }, inner: AbortSignal) => {
+      if (window.window && !raise(window.window)) await this.driver.call('bring_to_front', { pid: window.pid, window_id: window.window }, inner);
+      await delay(150, undefined, { signal: inner });
+      return new DesktopWorld(this.body, goal);
+    };
+    if (!apps.length) return new DesktopWorld(this.body, goal);
+    if (!visible) return await WindowWorld.forApps(this.body.apps, goal, apps, { launch: !plan, desktop: front }, signal);
+    let world: World | undefined;
+    for (const { app, title } of apps.toReversed()) {
+      const window = await this.body.apps.show(app, { title, goal, fresh: wantsNew(goal, app), launch: !plan }, signal);
+      world = await front({ pid: window.pid, window: window.window_id }, signal);
+    }
+    return world ?? new DesktopWorld(this.body, goal);
+  }
+
+  private async run(request: Request, talk: Message[], gone: AbortSignal): Promise<Result> {
+    const { instructions, pace } = this.setup.preferences();
+    this.lastUserWindow();
+    this.hand.pace = pace;
+    this.task = { text: request.goal, from: request.from };
+    const session = new Session(
+      { model: this.setup.model, execute: !request.plan, instructions, maxTurns: 120, timeoutMs: 30 * 60000 }, request.goal,
+      { stage: this.stage(), talk, speaking: request.speaking });
+    this.session = session;
+    if (request.speaking) this.spoken = session;
+    const watch = this.watchEscape();
+    try {
+      return await session.run(gone, signal => this.arrive(request, signal));
+    } finally {
+      clearInterval(watch);
+      this.hand.release();
+      this.session = undefined;
+      this.spoken = undefined;
+      this.task = undefined;
+      this.eye.release(45000);
+      this.feel('idle');
+    }
+  }
+
+  private report(result: Result) {
+    const { bar, text } = this.setup;
+    if (result.kind === 'done') {
+      if (result.answer) bar.send({ type: 'say', kind: 'answer', text: result.answer });
+    } else if (result.kind === 'planned') bar.send({ type: 'say', kind: 'answer', text: text.finished });
+    else bar.send({ type: 'say', kind: result.kind === 'blocked' ? 'question' : result.kind === 'stopped' ? 'notice' : 'problem', text: result.kind === 'stopped' ? text.stopped : result.reason });
+  }
+
+  /** Words from the user: a new request, or a correction while something is running. */
+  async request(goal: string, speaking = false) {
+    if (this.session) {
+      try {
+        this.session.steer(goal);
+      } catch {
+        // The task ended in this very moment. The words then start a new one.
+        await delay(100);
+        if (!this.session) await this.request(goal, speaking);
+      }
+      return;
+    }
+    this.report(await this.run({ goal, speaking }, this.talk, new AbortController().signal));
+  }
+
+  /** A task from a coding agent. It has its own conversation, on the same desktop. */
+  async delegate({ goal, apps, foreground: visible, plan, from }: Delegated, gone: AbortSignal): Promise<Result | { kind: 'busy'; reason: string }> {
+    if (this.session) return { kind: 'busy', reason: 'SkyPilot is working on another task. Try again when it has finished.' };
+    const { bar } = this.setup;
+    const wasVisible = bar.visible;
+    bar.show(false);
+    const result = await this.run({ goal, apps, foreground: visible, plan, from }, [], gone);
+    this.report(result);
+    if (!wasVisible) setTimeout(() => { if (!this.busy && !bar.window.isFocused()) bar.hide(); }, 9000);
+    return result;
+  }
+
+  steer(words: string) {
+    if (!this.session) throw new AgentError('No task is running.');
+    this.session.steer(words);
+  }
+
+  stop() {
+    this.session?.stop();
+    clearTimeout(this.pendingWords);
+  }
+
+  answerReview(go: boolean) {
+    if (go) this.approve?.();
+    else this.stop();
+  }
+
+  /** The first clear words already start the work. The rest of the sentence refines it. */
+  hear(words: string, final: boolean) {
+    this.setup.bar.send({ type: 'words', text: words, final });
+    clearTimeout(this.pendingWords);
+    if (this.deaf) {
+      this.deaf = !final;
+      return;
+    }
+    if (this.session && stopWords.test(words)) {
+      this.deaf = !final;
+      return this.stop();
+    }
+    if (this.spoken) return this.spoken.hear(words, final);
+    if (noise.test(words)) return;
+    if (this.session) {
+      if (final) this.steer(words);
+    } else if (final) void this.request(words);
+    else if (words.length >= 4) this.pendingWords = setTimeout(() => { if (!this.session) void this.request(words, true); }, 420);
+  }
+
+  /** Reads one key only: whether Escape is down. */
+  private watchEscape() {
+    let down = false;
+    let last = -Infinity;
+    return setInterval(() => {
+      const now = device.escapeDown();
+      if (now && !down && !this.hand.escaping) {
+        if (performance.now() - last < 1000) this.stop();
+        last = performance.now();
+      }
+      down = now;
+    }, 20);
+  }
+
+  forget() {
+    this.talk = [];
+  }
+
+  async close() {
+    this.stop();
+    this.hand.release();
+    await this.driver.close().catch(() => {});
+  }
+}

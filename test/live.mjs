@@ -12,7 +12,7 @@ assert.ok(['mcp', 'cli'].includes(values.via), 'Use --via cli or --via mcp.');
 const config = await loadModel(values);
 const env = {
   SKYPILOT_MODEL: config.model, SKYPILOT_BASE_URL: config.url, SKYPILOT_API_KEY: config.apiKey,
-  SKYPILOT_CONFIG: '', SKYPILOT_PROVIDER: '',
+  SKYPILOT_CONFIG: '', SKYPILOT_PROVIDER: '', SKYPILOT_HEADLESS: '1',
   ...(config.effort ? { SKYPILOT_EFFORT: config.effort } : {}),
 };
 const goal = 'Click the MINT button once. Read the six-digit Verified number that then appears. Return only the digits in answer. If the number is already visible never click again.';
@@ -41,6 +41,5 @@ await withPanel(async ({ events }) => {
   const code = events[1].split(' ')[2];
   assert.equal(result.answer, code, 'The model must read the new random number, not infer success from a receipt.');
   assert.equal(result.metrics.dispatched, 1);
-  assert.ok(result.metrics.updates > 0, 'No Cua preview updates received.');
   console.log(JSON.stringify({ model: config.model, via: values.via, verified: true, ...result.metrics }));
 });

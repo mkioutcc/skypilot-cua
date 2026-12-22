@@ -1,7 +1,7 @@
 {
   "name": "skypilot-cua",
-  "version": "0.2.1",
-  "description": "A vision-only desktop agent for Cua Driver, exposed as a CLI and a stdio MCP server.",
+  "version": "0.3.0",
+  "description": "An open-source desktop agent for Windows: talk or type, and watch it work on your screen. Also available to coding agents over MCP.",
   "type": "module",
   "repository": {
     "type": "git",
@@ -16,19 +16,24 @@
   },
   "files": [
     "dist",
+    "app",
     "skills/skypilot/SKILL.md"
   ],
   "scripts": {
-    "build": "tsc -p tsconfig.json",
-    "test": "npm run build && node --test test/*.test.mjs",
+    "build": "node -e \"require('node:fs').rmSync('dist',{recursive:true,force:true})\" && tsc -p tsconfig.json",
+    "test": "npm run build && node --test --test-concurrency=1 test/*.test.mjs",
     "test:live": "npm run build && node test/live.mjs",
     "prepare": "npm run build"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.3",
+    "electron": "^45.8.2",
     "eventsource-parser": "^3.1.1",
     "image-size": "^2.4.0",
     "jsonc-parser": "^3.3.1",
+    "koffi": "^3.5.1",
+    "opencc-js": "^1.4.2",
+    "sherpa-onnx-node": "^2.0.4",
     "smol-toml": "^1.9.1",
     "zod": "^4.6.7"
   },

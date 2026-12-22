@@ -1,9 +1,25 @@
 import { once } from 'node:events';
 import { createServer } from 'node:http';
 
-export function complete(decision) {
-  return { status: 'completed', output: [{ type: 'message', content: [{ type: 'output_text', text: JSON.stringify(decision) }] }] };
+/** Steps as the model writes them: one JSON object per line. */
+export const lines = steps => steps.map(step => JSON.stringify(step)).join('\n');
+
+export function complete(steps) {
+  return { status: 'completed', output: [{ type: 'message', content: [{ type: 'output_text', text: lines(steps) }] }] };
 }
+
+/** Streams each step as its own delta. Pass a gate to hold the rest back. */
+export async function stream(res, steps, gate = async () => {}) {
+  res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+  for (const [i, step] of steps.entries()) {
+    if (i) await gate(i);
+    res.write('data: ' + JSON.stringify({ type: 'response.output_text.delta', delta: JSON.stringify(step) + '\n' }) + '\n\n');
+  }
+  res.end('data: ' + JSON.stringify({ type: 'response.completed', response: { status: 'completed' } }) + '\n\n');
+}
+
+/** The text of the last message, which describes the current view. */
+export const told = request => request.input.at(-1).content[0].text;
 
 export async function withRouter(reply, use) {
   const requests = [];
@@ -25,6 +41,7 @@ export async function withRouter(reply, use) {
     await use({
       SKYPILOT_MODEL: 'fixture', SKYPILOT_API_KEY: 'fixture-only', SKYPILOT_BASE_URL: url,
       SKYPILOT_CONFIG: '', SKYPILOT_PROVIDER: '',
+      SKYPILOT_HEADLESS: '1', SKYPILOT_CHANNEL: `test-${process.pid}`,
     }, requests);
   } finally {
     server.close();

@@ -1,22 +1,17 @@
 import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { setTimeout as delay } from 'node:timers/promises';
 import { delimiter, isAbsolute, join, resolve } from 'node:path';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { ResourceUpdatedNotificationSchema } from '@modelcontextprotocol/sdk/types.js';
 import { imageSize } from 'image-size';
 import { z } from 'zod';
-import { AgentError, pidSchema, type Action, type Frame } from './contract.js';
+import { AgentError, pidSchema, type Input, type Point } from './contract.js';
 import { version } from './version.js';
+import { pngGrid, targetMoved, type Frame } from './view.js';
+import { Changed, NeedsDesktop, type Surface } from './world.js';
 
-const preview = { uri: 'cua://live/preview' };
-const live = z.object({
-  view: z.int().positive(), window: z.int(),
-  requested: z.int(), attempted: z.int(), completed: z.int(), unattempted: z.literal(0), missing_receipt: z.literal(false),
-});
-const imageBlock = z.object({ type: z.literal('image'), data: z.string().min(1), mimeType: z.enum(['image/png', 'image/jpeg', 'image/webp']) });
-const previewImage = z.object({ blob: z.string(), _meta: z.object({ window: z.int(), display_only: z.literal(true) }) });
+export const installHelp = 'Install Cua Driver from https://cua.ai/docs or set SKYPILOT_DRIVER.';
 
 function driverPath() {
   const override = process.env.SKYPILOT_DRIVER;
@@ -25,167 +20,217 @@ function driverPath() {
     return override;
   }
   const exe = process.platform === 'win32' ? 'cua-driver.exe' : 'cua-driver';
-  const dirs = (process.env.PATH ?? '').split(delimiter).map(s => s.replace(/^"|"$/g, ''));
+  const dirs = (process.env.PATH ?? process.env.Path ?? '').split(delimiter).map(s => s.replace(/^"|"$/g, ''));
   if (process.platform === 'win32' && process.env.LOCALAPPDATA) {
     dirs.unshift(join(process.env.LOCALAPPDATA, 'Programs/Cua/cua-driver/bin'));
   }
   const found = dirs.filter(d => isAbsolute(d) && resolve(d) !== process.cwd()).map(d => join(d, exe)).find(p => existsSync(p));
-  if (!found) throw new AgentError('Install Cua Driver or set SKYPILOT_DRIVER.');
+  if (!found) throw new AgentError(`Cua Driver is missing. ${installHelp}`);
   return found;
 }
 
-function driverTransport(pid?: number, foreground = false) {
+function driverTransport(args: string[]) {
   const env: Record<string, string> = {};
   for (const [key, value] of Object.entries(process.env)) {
     if (value && key.startsWith('CUA_DRIVER_')) env[key] = value;
   }
   return new StdioClientTransport({
-    command: driverPath(), args: ['mcp', '--direct', ...(pid ? ['--pid', String(pid)] : ['--legacy-mcp']), ...(foreground ? ['--foreground'] : [])],
-    env, cwd: homedir(), stderr: 'ignore', maxBufferSize: 32 * 1024 * 1024,
+    command: driverPath(), args: ['mcp', '--direct', ...args], env, cwd: homedir(), stderr: 'ignore', maxBufferSize: 32 * 1024 * 1024,
   });
 }
 
 const listing = z.object({ windows: z.array(z.object({
   pid: pidSchema, window_id: z.int(), app_name: z.string(), title: z.string(),
-  is_on_screen: z.boolean(), minimized: z.boolean(),
+  is_on_screen: z.boolean(), minimized: z.boolean(), z_index: z.number().nullish(),
 })) });
 export type WindowInfo = z.infer<typeof listing>['windows'][number];
 
-async function withCatalog<T>(signal: AbortSignal, use: (client: Client) => Promise<T>) {
-  signal.throwIfAborted();
-  const client = new Client({ name: 'skypilot-cua', version });
-  try {
-    await client.connect(driverTransport(), { signal, timeout: 5000 });
-    return await use(client);
-  } catch (err) {
-    if (err instanceof AgentError) throw err;
-    throw new AgentError('Cannot access application windows. Check Cua Driver.');
-  } finally {
-    await client.close();
+/** Window list and app launching. Reconnects when the driver process has gone away. */
+export class Driver {
+  private client?: Promise<Client>;
+
+  private connected() {
+    this.client ??= (async () => {
+      const client = new Client({ name: 'skypilot-cua', version });
+      client.onclose = () => { this.client = undefined; };
+      try {
+        await client.connect(driverTransport(['--legacy-mcp']), { timeout: 10000 });
+        return client;
+      } catch (error) {
+        this.client = undefined;
+        await client.close().catch(() => {});
+        if (error instanceof AgentError) throw error;
+        throw new AgentError('Cua Driver did not start. Run cua-driver doctor.');
+      }
+    })();
+    return this.client;
+  }
+
+  async call(name: string, args: Record<string, unknown>, signal: AbortSignal, timeout = 8000) {
+    signal.throwIfAborted();
+    const client = await this.connected();
+    try {
+      return await client.callTool({ name, arguments: args }, undefined, { signal, timeout });
+    } catch (error) {
+      signal.throwIfAborted();
+      throw new AgentError(`Cua Driver did not answer (${name}).`, { cause: error });
+    }
+  }
+
+  async windows(signal: AbortSignal, filter: { app?: string; pid?: number } = {}) {
+    const result = await this.call('list_windows', { on_screen_only: false, ...filter }, signal);
+    if (result.isError) throw new AgentError('Cua Driver could not list windows.');
+    return listing.parse(result.structuredContent).windows.filter(w => w.title.trim() && (w.is_on_screen || w.minimized));
+  }
+
+  async version(signal: AbortSignal) {
+    signal.throwIfAborted();
+    return (await this.connected()).getServerVersion()?.version;
+  }
+
+  async close() {
+    const client = this.client;
+    this.client = undefined;
+    await (await client?.catch(() => undefined))?.close();
   }
 }
 
-async function visibleWindows(client: Client, signal: AbortSignal, filter: { app?: string; pid?: number }) {
-  const result = await client.callTool({ name: 'list_windows', arguments: { on_screen_only: true, ...filter } }, undefined, { signal, timeout: 5000 });
-  if (result.isError) throw new AgentError('Window discovery was refused.');
-  return listing.parse(result.structuredContent).windows.filter(w => w.is_on_screen && !w.minimized && w.title.trim());
+const preview = { uri: 'cua://live/preview' };
+const live = z.object({
+  view: z.int().positive(), window: z.int(),
+  requested: z.int(), attempted: z.int(), completed: z.int(), unattempted: z.int().default(0), missing_receipt: z.boolean().default(false),
+});
+const imageBlock = z.object({ type: z.literal('image'), data: z.string().min(1), mimeType: z.enum(['image/png', 'image/jpeg', 'image/webp']) });
+
+type Action = Record<string, unknown>;
+const shortcuts: Record<string, string> = { 'ctrl+f': 'find', 'ctrl+a': 'select_all', 'ctrl+s': 'save', 'ctrl+z': 'undo' };
+const plainKeys = new Set(['enter', 'tab', 'escape', 'space', 'backspace', 'delete', 'home', 'end', 'pageup', 'pagedown', 'up', 'down', 'left', 'right']);
+
+function typing(text: string, at?: Point): Action[] {
+  const actions: Action[] = [];
+  const parts = text.split(/([\n\t])/).filter(Boolean);
+  for (const [i, part] of parts.entries()) {
+    if (part === '\n') actions.push({ key: 'enter' });
+    else if (part === '\t') actions.push({ key: 'tab' });
+    else for (let from = 0; from < part.length; from += 1400) {
+      const value = part.slice(from, from + 1400);
+      actions.push(at && i === 0 && from === 0 ? { type: { point: at, value } } : { insert: value });
+    }
+  }
+  return at && actions[0] && !('type' in actions[0]) ? [{ click: { point: at } }, ...actions] : actions;
 }
 
-export function listWindows(signal: AbortSignal, app?: string) {
-  return withCatalog(signal, client => visibleWindows(client, signal, { app }));
+function translate(step: Input, canMove: boolean): Action[] {
+  if ('hold' in step && step.hold.length) throw new NeedsDesktop('Holding a key while clicking needs the visible desktop.');
+  switch (step.kind) {
+    case 'click': case 'double_click': case 'right_click': return [{ [step.kind]: { point: step.at } }];
+    case 'hover': return [{ hover: step.at }];
+    case 'scroll': return [{ scroll: { x: step.at[0], y: step.at[1], direction: step.direction, amount: step.amount } }];
+    case 'type': return typing(step.text, step.at);
+    case 'key': {
+      const { hold, key } = step.chord;
+      const shortcut = shortcuts[[...hold, key].join('+')];
+      if (shortcut) return [{ shortcut }];
+      if (hold.length || !plainKeys.has(key)) throw new NeedsDesktop(`The key ${[...hold, key].join('+')} needs the visible desktop.`);
+      return [{ key }];
+    }
+    case 'drag': {
+      // Many canvases ignore posted mouse messages and still report success.
+      if (canMove) throw new NeedsDesktop('Dragging and drawing need the real pointer.');
+      return step.path.slice(1).map((to, i) => ({ drag: [...step.path[i] ?? to, ...to] }));
+    }
+  }
 }
 
-export function launchPaint(signal: AbortSignal, previous: WindowInfo[]) {
-  return withCatalog(signal, async client => {
-    const result = await client.callTool({
-      name: 'launch_app', arguments: { aumid: 'Microsoft.Paint_8wekyb3d8bbwe!App' },
-    }, undefined, { signal, timeout: 10000 });
-    const launched = z.object({ pid: pidSchema }).safeParse(result.structuredContent);
-    if (result.isError || !launched.success) throw new AgentError('Cua could not open Windows Paint. Check its installation.');
-    const deadline = Date.now() + 5000;
-    do {
-      const windows = await visibleWindows(client, signal, { pid: launched.data.pid });
-      const fresh = windows.filter(w => !previous.some(old => old.pid === w.pid && old.window_id === w.window_id));
-      if (fresh.length) return fresh;
-      await delay(150, undefined, { signal });
-    } while (Date.now() < deadline);
-    throw new AgentError('No new Paint window appeared. Existing canvases were not modified.');
-  });
-}
+type LiveFrame = Frame & { view: number; window: number };
 
-export class LiveWindow {
+/** One app window, controlled in the background through Cua's live view. */
+export class LiveWindow implements Surface {
   private readonly client = new Client({ name: 'skypilot-cua', version });
   private dirty = false;
-  private current?: Frame;
-  private active = false;
-  updates = 0;
-  calls = 0;
+  private current?: LiveFrame;
+  private seen?: LiveFrame;
 
-  constructor(private readonly signal: AbortSignal, private readonly allowedWindow?: number) {
+  constructor(private readonly options: { pid: number; window?: number; foreground?: boolean; canMove?: boolean }) {
     this.client.setNotificationHandler(ResourceUpdatedNotificationSchema, event => {
-      if (event.params.uri === preview.uri) {
-        this.dirty = true;
-        this.updates++;
-      }
+      if (event.params.uri === preview.uri) this.dirty = true;
     });
   }
 
-  async connect(pid: number, foreground = false) {
-    this.signal.throwIfAborted();
-    const options = { signal: this.signal, timeout: 5000 };
-    const transport = driverTransport(pid, foreground);
+  async connect(signal: AbortSignal) {
+    signal.throwIfAborted();
+    const options = { signal, timeout: 10000 };
+    const transport = driverTransport(['--pid', String(this.options.pid), ...(this.options.foreground ? ['--foreground'] : [])]);
     try {
       await this.client.connect(transport, options);
       const { tools } = await this.client.listTools({}, options);
       if (tools.length !== 1 || tools[0]?.name !== 'computer' || !tools[0].inputSchema.properties?.image_only) {
-        throw new AgentError('Cua Driver must support PID-locked, image-only computer.');
+        throw new AgentError('This Cua Driver is too old. Run cua-driver update --apply.');
       }
       await this.client.subscribeResource(preview, options);
       return this.client.getServerVersion()?.version;
     } catch (error) {
       await transport.close();
+      signal.throwIfAborted();
       if (error instanceof AgentError) throw error;
-      throw new AgentError('Could not connect to Cua live mode. Check the authorized PID, driver and policy.');
+      throw new AgentError('Could not connect to the app window. Check that it is still open.');
     }
   }
 
-  observe(wait = false) {
-    if (!this.active && this.allowedWindow !== undefined) return this.capture({ window: this.allowedWindow });
-    return this.capture(wait ? { wait_for: 'change', wait_ms: 900 } : {});
+  async observe(signal: AbortSignal, settle = false) {
+    if (!this.current && this.options.window !== undefined) this.seen = await this.capture({ window: this.options.window }, signal);
+    else {
+      this.seen = await this.capture(settle ? { wait_for: 'change', wait_ms: 500 } : {}, signal);
+      for (let i = 0; settle && this.dirty && i < 4; i++) this.seen = await this.capture({ wait_for: 'change', wait_ms: 200 }, signal);
+    }
+    return this.seen;
   }
 
-  async refreshIfChanged(frame: Frame) {
-    if (!this.dirty) return frame;
+  async perform(step: Input, signal: AbortSignal) {
+    const actions = translate(step, this.options.canMove ?? false);
+    const seen = this.seen;
+    if (!seen) throw new Changed('No view yet.');
+    for (let i = 0; i < actions.length; i += 12) {
+      const now = this.current && !this.dirty ? this.current : await this.capture({}, signal);
+      if (now.window !== seen.window) throw new Changed('A different window appeared.');
+      const at = 'at' in step ? step.at : undefined;
+      if (at && i === 0 && now.view !== seen.view && targetMoved(seen.grid, now.grid, at)) throw new Changed('The screen changed at the target.');
+      this.current = await this.capture({ view: now.view, actions: actions.slice(i, i + 12), wait_for: 'change', wait_ms: 120 }, signal);
+    }
+  }
+
+  private async capture(args: { window?: number; view?: number; actions?: Action[]; wait_for?: string; wait_ms?: number }, signal: AbortSignal): Promise<LiveFrame> {
+    signal.throwIfAborted();
     this.dirty = false;
-    this.signal.throwIfAborted();
-    const result = await this.client.readResource(preview, { signal: this.signal, timeout: 3000 });
-    const next = previewImage.safeParse(result.contents[0]);
-    if (next.success && next.data._meta.window === frame.window && next.data.blob === frame.data) return frame;
-    // A preview can invalidate a plan but cannot authorize one.
-    return this.observe();
-  }
-
-  act(frame: Frame, actions: Action[]) {
-    if (frame !== this.current) throw new AgentError('Stale view. Nothing dispatched.');
-    return this.capture({ view: frame.view, actions, wait_for: 'change', wait_ms: 350 });
-  }
-
-  private async capture(args: { window?: number; view?: number; actions?: Action[]; wait_for?: string; wait_ms?: number }): Promise<Frame> {
-    this.signal.throwIfAborted();
-    this.active = true;
-    this.current = undefined;
-    this.dirty = false;
-    this.calls++;
     const sent = args.actions?.length ?? 0;
-    const failure = sent ? 'Action outcome partial or unknown. Inspect before retrying.' : 'No usable window image. Check the PID, visibility and capture permissions.';
+    let result;
     try {
-      const result = await this.client.callTool({ name: 'computer', arguments: { image_only: true, ...args } }, undefined,
-        { signal: this.signal, timeout: 14000 });
-      const meta = live.safeParse(result._meta?.['ai.cua/live']);
-      if (result.isError || !meta.success) throw new AgentError(failure);
-      const { requested, attempted, completed, window, view } = meta.data;
-      if (this.allowedWindow !== undefined && window !== this.allowedWindow) {
-        throw new AgentError('The approved window changed. Inspect any prior input before continuing.');
-      }
-      if (requested !== sent || attempted !== sent || completed !== sent || view === args.view) throw new AgentError(failure);
-      const images = z.array(z.unknown()).parse(result.content).map(b => imageBlock.safeParse(b).data).filter(Boolean);
-      const image = images[0];
-      if (images.length !== 1 || !image) throw new AgentError(failure);
-      const { width, height } = imageSize(Buffer.from(image.data, 'base64'));
-      if (!width || !height) throw new AgentError(failure);
-      this.current = { window, view, width, height, data: image.data, mimeType: image.mimeType };
-      return this.current;
-    } catch (err) {
-      if (err instanceof AgentError) throw err;
-      throw new AgentError(failure);
+      result = await this.client.callTool({ name: 'computer', arguments: { image_only: true, ...args } }, undefined, { signal, timeout: 20000 });
+    } catch {
+      signal.throwIfAborted();
+      throw new AgentError(sent ? 'The driver stopped during a step. Check the app before retrying.' : 'The app window is gone or cannot be captured.');
     }
+    const meta = live.safeParse(result._meta?.['ai.cua/live']).data;
+    if (result.isError || !meta || meta.completed !== sent || meta.missing_receipt) {
+      this.current = undefined;
+      if (!sent) throw new AgentError('No usable window image. Check that the window is open and not protected.');
+      if (JSON.stringify(result.content).includes('background_unavailable')) throw new NeedsDesktop('The app refuses background input.');
+      throw new Changed(meta?.attempted === 0 ? 'The screen changed before the step.' : 'It is unclear whether the last step worked.');
+    }
+    if (this.options.window !== undefined && this.seen === undefined && meta.window !== this.options.window) {
+      throw new AgentError('The requested window is no longer available.');
+    }
+    const image = z.array(z.unknown()).parse(result.content).map(b => imageBlock.safeParse(b).data).find(Boolean);
+    if (!image) throw new AgentError('The driver returned no image.');
+    const file = Buffer.from(image.data, 'base64');
+    const { width, height } = imageSize(file);
+    const grid = image.mimeType === 'image/png' ? pngGrid(file) : { columns: 0, rows: 0, light: new Uint8Array() };
+    this.current = { window: meta.window, view: meta.view, width, height, data: image.data, mimeType: image.mimeType, grid };
+    return this.current;
   }
 
   async close() {
-    if (this.active) {
-      await this.client.callTool({ name: 'computer', arguments: { stop: true } }, undefined, { timeout: 800 }).catch(() => {});
-    }
+    if (this.current) await this.client.callTool({ name: 'computer', arguments: { stop: true } }, undefined, { timeout: 800 }).catch(() => {});
     await this.client.close();
-    this.current = undefined;
   }
 }

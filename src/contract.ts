@@ -1,89 +1,167 @@
 import { z } from 'zod';
 
+/** An expected problem whose message is safe and useful to show to the user. */
 export class AgentError extends Error {}
 
-export const goalSchema = z.string().trim().min(1).max(4000);
+/** The model wrote a step that cannot run. It gets the message back and another try. */
+export class StepError extends Error {}
+
+export const goalSchema = z.string().trim().min(1).max(8000);
 export const aliasSchema = z.string().regex(/^[a-zA-Z][a-zA-Z0-9_-]{0,31}$/);
 export const pidSchema = z.int().positive().max(0xffffffff);
 export type Target = { alias: string; pid: number; window?: number };
 export type Targets = [Target, ...Target[]];
 export const appSchema = z.strictObject({
-  app: z.string().trim().min(1).max(120).describe('Name of a requested app, e.g. mspaint, Notepad or Excel.'),
+  app: z.string().trim().min(1).max(120).describe('Name of a requested app, e.g. Paint, Notepad or Excel.'),
   title: z.string().trim().min(1).max(240).optional().describe('Optional title fragment from the user, for multiple windows.'),
 });
 export type App = z.infer<typeof appSchema>;
-export type Frame = {
-  view: number;
-  window: number;
-  width: number;
-  height: number;
-  mimeType: string;
-  data: string;
+
+export type Point = [number, number];
+export type Size = { width: number; height: number };
+export type Rect = Size & { x: number; y: number };
+export type Modifier = 'ctrl' | 'shift' | 'alt' | 'meta';
+export type Chord = { hold: Modifier[]; key: string };
+
+export type Input =
+  | { kind: 'click' | 'double_click' | 'right_click' | 'hover'; at: Point; hold: Modifier[] }
+  | { kind: 'drag'; path: [Point, Point, ...Point[]]; hold: Modifier[] }
+  | { kind: 'scroll'; at: Point; direction: 'up' | 'down' | 'left' | 'right'; amount: number }
+  | { kind: 'type'; text: string; at?: Point }
+  | { kind: 'key'; chord: Chord };
+
+export type Mark =
+  | { kind: 'point'; at: Point; label: string }
+  | { kind: 'circle' | 'box' | 'arrow'; from: Point; to: Point; label: string }
+  | { kind: 'sketch'; path: [Point, Point, ...Point[]]; label: string }
+  | { kind: 'note'; at?: Point; label: string };
+
+export type Guidance = Mark
+  | { kind: 'say'; text: string }
+  | { kind: 'clear' }
+  | { kind: 'style'; background?: string; text?: string };
+
+export type Step = Input | Guidance
+  | { kind: 'open'; app: string; fresh: boolean }
+  | { kind: 'switch'; target: string }
+  | { kind: 'wait'; ms: number }
+  | { kind: 'review'; text: string }
+  | { kind: 'done'; answer: string; proof: string }
+  | { kind: 'ask'; text: string };
+
+const inputs = new Set(['click', 'double_click', 'right_click', 'hover', 'drag', 'scroll', 'type', 'key']);
+const guidance = new Set(['point', 'circle', 'box', 'arrow', 'sketch', 'note', 'say', 'clear', 'style']);
+export const isInput = (step: Step): step is Input => inputs.has(step.kind);
+export const isGuidance = (step: Step): step is Guidance => guidance.has(step.kind);
+
+const names: Record<string, string> = {
+  control: 'ctrl', cmd: 'meta', command: 'meta', win: 'meta', windows: 'meta', super: 'meta', option: 'alt',
+  return: 'enter', esc: 'escape', del: 'delete', ins: 'insert', spacebar: 'space', ' ': 'space', pgup: 'pageup', pgdn: 'pagedown',
+  page_up: 'pageup', page_down: 'pagedown', arrowup: 'up', arrowdown: 'down', arrowleft: 'left', arrowright: 'right', prtsc: 'printscreen',
 };
+export const namedKeys = ['enter', 'tab', 'escape', 'space', 'backspace', 'delete', 'insert', 'home', 'end', 'pageup', 'pagedown',
+  'up', 'down', 'left', 'right', 'printscreen', 'capslock', 'menu', 'meta', 'alt'] as const;
+const known = new Set<string>(namedKeys);
 
-const coord = z.int().nonnegative();
-const point = z.tuple([coord, coord]);
-const at = z.strictObject({ point });
-const value = z.string().min(1).max(1500).regex(/^[^\x00-\x1f\x7f]+$/u);
-const action = z.union([
-  z.strictObject({ click: at }),
-  z.strictObject({ double_click: at }),
-  z.strictObject({ right_click: at }),
-  z.strictObject({ hover: point }),
-  z.strictObject({ drag: z.tuple([coord, coord, coord, coord]) }),
-  z.strictObject({ scroll: z.strictObject({ x: coord, y: coord, direction: z.enum(['up', 'down', 'left', 'right']), amount: z.int().min(1).max(12) }) }),
-  z.strictObject({ type: z.strictObject({ point, value }) }),
-  z.strictObject({ insert: value }),
-  z.strictObject({ key: z.enum(['tab', 'escape', 'space', 'backspace', 'home', 'end', 'pageup', 'pagedown', 'up', 'down', 'left', 'right', 'enter']) }),
-]);
-export type Action = z.infer<typeof action>;
-const message = z.string().trim().min(1).max(2000);
-export const maxActions = 12;
-const decision = z.discriminatedUnion('kind', [
-  z.strictObject({ kind: z.literal('act'), actions: z.array(action).min(1).max(maxActions) }),
-  z.strictObject({ kind: z.literal('wait') }),
-  z.strictObject({ kind: z.literal('switch'), target: aliasSchema, note: z.string().max(800).optional() }),
-  z.strictObject({ kind: z.literal('done'), answer: message, evidence: message }),
-  z.strictObject({ kind: z.literal('blocked'), reason: message }),
-]);
-export type Decision = z.infer<typeof decision>;
+function isModifier(key: string): key is Modifier {
+  return key === 'ctrl' || key === 'shift' || key === 'alt' || key === 'meta';
+}
 
-function checkBounds(a: Action, frame: Frame) {
-  function check([x, y]: [number, number]) {
-    if (x >= frame.width || y >= frame.height) throw new AgentError('Point outside the current image. Nothing dispatched.');
+export function parseChord(text: string): Chord {
+  const plus = text.length > 1 && text.endsWith('+');
+  const parts = (plus ? text.slice(0, -1).replace(/\+$/, '') : text).split('+').map(part => {
+    const name = part.length === 1 ? part.toLowerCase() : part.trim().toLowerCase();
+    return names[name] ?? name;
+  }).filter(Boolean);
+  const key = plus ? '+' : parts.pop() ?? '';
+  const hold: Modifier[] = [];
+  for (const part of parts) {
+    if (!isModifier(part)) throw new StepError(`Unknown modifier in key "${text}".`);
+    if (!hold.includes(part)) hold.push(part);
   }
-  if ('click' in a) check(a.click.point);
-  if ('double_click' in a) check(a.double_click.point);
-  if ('right_click' in a) check(a.right_click.point);
-  if ('type' in a) check(a.type.point);
-  if ('hover' in a) check(a.hover);
-  if ('scroll' in a) check([a.scroll.x, a.scroll.y]);
-  if ('drag' in a) {
-    const [x, y, endX, endY] = a.drag;
-    check([x, y]);
-    check([endX, endY]);
+  const usable = known.has(key) || /^f([1-9]|1\d|2[0-4])$/.test(key) || /^[!-~]$/.test(key);
+  if (!usable) throw new StepError(`Unknown key "${text}".`);
+  return { hold, key };
+}
+
+const coordinate = z.number().min(0).transform(Math.round);
+const point = z.tuple([coordinate, coordinate]);
+const area = z.tuple([coordinate, coordinate, coordinate, coordinate]);
+const path = z.tuple([point, point], point).refine(points => points.length <= 600);
+const hold = z.array(z.string()).max(4).default([]).transform((keys, ctx) => keys.flatMap(raw => {
+  const key = names[raw.toLowerCase()] ?? raw.toLowerCase();
+  if (isModifier(key)) return [key];
+  ctx.addIssue({ code: 'custom', message: `Unknown modifier ${raw}` });
+  return [];
+}));
+const words = z.string().trim().min(1).max(4000);
+const label = z.string().trim().max(600).default('');
+const color = z.string().regex(/^#[0-9a-f]{6}$/i);
+
+function corners([x1, y1, x2, y2]: z.infer<typeof area>): { from: Point; to: Point } {
+  return { from: [x1, y1], to: [x2, y2] };
+}
+
+const verbs = {
+  click: z.object({ click: point, hold }).transform(v => ({ kind: 'click' as const, at: v.click, hold: v.hold })),
+  double_click: z.object({ double_click: point, hold }).transform(v => ({ kind: 'double_click' as const, at: v.double_click, hold: v.hold })),
+  right_click: z.object({ right_click: point, hold }).transform(v => ({ kind: 'right_click' as const, at: v.right_click, hold: v.hold })),
+  hover: z.object({ hover: point, hold }).transform(v => ({ kind: 'hover' as const, at: v.hover, hold: v.hold })),
+  drag: z.object({ drag: path, hold }).transform(v => ({ kind: 'drag' as const, path: v.drag, hold: v.hold })),
+  scroll: z.object({ scroll: point, direction: z.enum(['up', 'down', 'left', 'right']).default('down'), amount: z.number().min(1).max(50).default(3) })
+    .transform(v => ({ kind: 'scroll' as const, at: v.scroll, direction: v.direction, amount: Math.round(v.amount) })),
+  type: z.object({ type: z.string().min(1).max(12000), at: point.optional() }).transform(v => ({ kind: 'type' as const, text: v.type.replace(/\r\n?/g, '\n'), at: v.at })),
+  key: z.object({ key: z.string().min(1).max(60) }).transform(v => ({ kind: 'key' as const, chord: parseChord(v.key) })),
+  open: z.object({ open: z.string().trim().min(1).max(2000), new: z.boolean().default(false) }).transform(v => ({ kind: 'open' as const, app: v.open, fresh: v.new })),
+  switch: z.object({ switch: aliasSchema }).transform(v => ({ kind: 'switch' as const, target: v.switch })),
+  wait: z.object({ wait: z.number().min(0) }).transform(v => ({ kind: 'wait' as const, ms: Math.min(5000, v.wait) })),
+  point: z.object({ point, label }).transform(v => ({ kind: 'point' as const, at: v.point, label: v.label })),
+  circle: z.object({ circle: area, label }).transform(v => ({ kind: 'circle' as const, ...corners(v.circle), label: v.label })),
+  box: z.object({ box: area, label }).transform(v => ({ kind: 'box' as const, ...corners(v.box), label: v.label })),
+  arrow: z.object({ arrow: area, label }).transform(v => ({ kind: 'arrow' as const, ...corners(v.arrow), label: v.label })),
+  sketch: z.object({ sketch: path, label }).transform(v => ({ kind: 'sketch' as const, path: v.sketch, label: v.label })),
+  note: z.object({ note: words, at: point.optional() }).transform(v => ({ kind: 'note' as const, label: v.note, at: v.at })),
+  say: z.object({ say: words }).transform(v => ({ kind: 'say' as const, text: v.say })),
+  clear: z.object({ clear: z.unknown() }).transform(() => ({ kind: 'clear' as const })),
+  style: z.object({ style: z.object({ background: color.optional(), text: color.optional() }) }).transform(v => ({ kind: 'style' as const, ...v.style })),
+  review: z.object({ review: words }).transform(v => ({ kind: 'review' as const, text: v.review })),
+  done: z.object({ done: z.string().trim().max(8000), proof: z.string().trim().max(4000).default('') }).transform(v => ({ kind: 'done' as const, answer: v.done, proof: v.proof })),
+  ask: z.object({ ask: words }).transform(v => ({ kind: 'ask' as const, text: v.ask })),
+};
+type Verb = keyof typeof verbs;
+const isVerb = (key: string): key is Verb => Object.hasOwn(verbs, key);
+
+function points(step: Step): Point[] {
+  switch (step.kind) {
+    case 'drag': case 'sketch': return step.path;
+    case 'circle': case 'box': case 'arrow': return [step.from, step.to];
+    case 'click': case 'double_click': case 'right_click': case 'hover': case 'scroll': case 'point': return [step.at];
+    case 'type': case 'note': return step.at ? [step.at] : [];
+    default: return [];
   }
 }
 
-export function parseDecision(text: string, frame: Frame): Decision {
-  let raw: unknown;
-  try {
-    raw = JSON.parse(text);
-  } catch {
-    throw new AgentError('Model did not return a single JSON decision. Nothing dispatched.');
+export function parseStep(raw: unknown, view: Size): Step {
+  if (typeof raw !== 'object' || raw === null) throw new StepError('Each line must be one JSON object.');
+  // "type" may carry "at"; "point" and "note" labels never collide with other verbs.
+  const found = Object.keys(raw).filter(isVerb);
+  const [verb, other] = found;
+  if (!verb) throw new StepError(`Unknown step: ${JSON.stringify(raw).slice(0, 120)}`);
+  if (other) throw new StepError(`Write "${verb}" and "${other}" as two lines.`);
+  const parsed = verbs[verb].safeParse(raw);
+  if (!parsed.success) throw new StepError(`Invalid "${verb}": ${parsed.error.issues[0]?.message ?? 'wrong format'}.`);
+  const step: Step = parsed.data;
+  for (const [x, y] of points(step)) {
+    if (x >= view.width || y >= view.height) throw new StepError(`[${x},${y}] is outside the ${view.width}×${view.height} image.`);
   }
-  const parsed = decision.safeParse(raw);
-  if (!parsed.success) {
-    const issue = parsed.error.issues[0];
-    if (issue?.code === 'too_big' && issue.path[0] === 'actions' && issue.path.length === 1) {
-      const count = z.object({ actions: z.array(z.unknown()) }).parse(raw).actions.length;
-      throw new AgentError(`Model returned ${count} actions; the batch limit is ${maxActions}. Nothing dispatched.`);
-    }
-    const index = issue?.path[1];
-    const where = typeof index === 'number' ? ` at actions[${index}]` : '';
-    throw new AgentError(`Invalid decision or unsupported action${where}. Nothing dispatched.`);
-  }
-  const value = parsed.data;
-  if (value.kind === 'act') for (const step of value.actions) checkBounds(step, frame);
-  return value;
+  return step;
+}
+
+/** What the conversation keeps of a step. Long strokes would crowd out useful context. */
+export function brief(raw: unknown) {
+  const text = JSON.stringify(raw, (_key, value: unknown) => {
+    if (Array.isArray(value) && value.length > 6 && Array.isArray(value[0])) return `${value.length} points from ${JSON.stringify(value[0])} to ${JSON.stringify(value.at(-1))}`;
+    return typeof value === 'string' && value.length > 400 ? value.slice(0, 400) + '…' : value;
+  });
+  return text ?? '';
 }

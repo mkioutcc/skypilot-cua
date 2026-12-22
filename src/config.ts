@@ -13,7 +13,7 @@ const provider = z.object({
 const registry = z.object({ providers: z.array(z.unknown()) });
 const identity = z.object({ id: z.string() });
 
-export type ModelConfig = { url: string; model: string; apiKey: string; effort?: string };
+export type ModelConfig = { url: string; model: string; apiKey: string; effort?: string; priority?: boolean };
 export type ModelOptions = { config?: string; provider?: string; model?: string; effort?: string; 'key-env'?: string };
 
 async function selectedProvider(path: string, id?: string) {
@@ -76,8 +76,12 @@ export async function loadModel(options: ModelOptions): Promise<ModelConfig> {
   }
   const apiKey = env[settings.apiKeyEnv];
   if (!apiKey?.trim()) throw new AgentError(`Set ${settings.apiKeyEnv} in the host environment.`);
-  if (!URL.canParse(settings.baseUrl)) throw new AgentError('Invalid baseUrl.');
-  const endpoint = new URL(settings.baseUrl);
+  return { url: responsesUrl(settings.baseUrl), model, apiKey, effort: options.effort ?? env.SKYPILOT_EFFORT };
+}
+
+export function responsesUrl(baseUrl: string) {
+  if (!URL.canParse(baseUrl)) throw new AgentError('Invalid baseUrl.');
+  const endpoint = new URL(baseUrl);
   const local = ['127.0.0.1', '[::1]', 'localhost'].includes(endpoint.hostname);
   if (endpoint.username || endpoint.password || endpoint.search || endpoint.hash ||
       !(endpoint.protocol === 'https:' || (local && endpoint.protocol === 'http:'))) {
@@ -85,5 +89,5 @@ export async function loadModel(options: ModelOptions): Promise<ModelConfig> {
   }
   endpoint.pathname = endpoint.pathname.replace(/\/+$/, '');
   if (!endpoint.pathname.endsWith('/responses')) endpoint.pathname = endpoint.pathname.replace(/\/$/, '') + '/responses';
-  return { url: endpoint.href, model, apiKey, effort: options.effort ?? env.SKYPILOT_EFFORT };
+  return endpoint.href;
 }

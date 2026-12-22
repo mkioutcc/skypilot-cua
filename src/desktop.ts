@@ -1,0 +1,122 @@
+import { setTimeout as delay } from 'node:timers/promises';
+import { AgentError, StepError, type Input, type Point, type Rect } from './contract.js';
+import type { Hand } from './hand.js';
+import type { Apps } from './targets.js';
+import { targetMoved, type Frame, type Grid } from './view.js';
+import { Changed, type Surface, type World } from './world.js';
+
+export type Screen = { name: string; area: Rect };
+
+/** Live images of whole screens. SkyPilot's own windows never appear in them. */
+export interface Eye {
+  /** The screen the user is working on comes first. */
+  screens(): [Screen, ...Screen[]];
+  shoot(screen: Screen, settle: boolean, signal: AbortSignal): Promise<Frame>;
+  grid(screen: Screen): Promise<Grid>;
+}
+
+/** What the operating system knows about windows. */
+export interface Shell {
+  reachable(): boolean;
+  windowAt(at: Point): number;
+  foreground(): number;
+  refusesInput(window: number): boolean;
+  area(window: number): Rect | undefined;
+  raise(window: number): boolean;
+  /** Opens an address or file with its default app. */
+  external(target: string): Promise<void>;
+  /** Keeps SkyPilot's own windows out of the way of the pointer and keyboard. */
+  shield<T>(work: () => Promise<T>): Promise<T>;
+}
+
+export type Body = { eye: Eye; hand: Hand; shell: Shell; apps: Apps };
+
+class ScreenView implements Surface {
+  private seen?: Frame;
+  private strokes = false;
+
+  constructor(private readonly body: Body, private readonly screen: Screen) {}
+
+  async observe(signal: AbortSignal, settle = false) {
+    if (!this.body.shell.reachable()) throw new AgentError('The screen is locked or shows an administrator prompt. Unlock it, then ask again.');
+    this.seen = await this.body.eye.shoot(this.screen, settle, signal);
+    this.strokes = false;
+    return this.seen;
+  }
+
+  async perform(step: Input, signal: AbortSignal) {
+    const { seen, screen: { area }, body: { eye, hand, shell } } = this;
+    if (!seen) throw new Changed('No view yet.');
+    if (!shell.reachable()) throw new AgentError('The screen was locked or shows an administrator prompt.');
+    if (await hand.yield(signal)) throw new Changed('The user was using the computer.');
+    const place = ([x, y]: Point): Point => [
+      Math.min(area.x + area.width - 1, Math.round(area.x + (x + 0.5) * area.width / seen.width - 0.5)),
+      Math.min(area.y + area.height - 1, Math.round(area.y + (y + 0.5) * area.height / seen.height - 0.5)),
+    ];
+    const target = step.kind === 'drag' ? step.path[0] : 'at' in step ? step.at : undefined;
+    // Earlier strokes of the same drawing legitimately change the picture around the next one.
+    const continues = step.kind === 'drag' && this.strokes;
+    if (target && !continues && targetMoved(seen.grid, await eye.grid(this.screen), target)) throw new Changed('The screen changed at the target.');
+    await shell.shield(async () => {
+      if (shell.refusesInput(target ? shell.windowAt(place(target)) : shell.foreground())) {
+        throw new StepError('That window runs as administrator, so Windows blocks input to it. Tell the user if there is no other way.');
+      }
+      switch (step.kind) {
+        case 'click': return await hand.click(place(step.at), signal, { hold: step.hold });
+        case 'double_click': return await hand.click(place(step.at), signal, { hold: step.hold, count: 2 });
+        case 'right_click': return await hand.click(place(step.at), signal, { hold: step.hold, button: 'right' });
+        case 'hover': return await hand.hover(place(step.at), signal, step.hold);
+        case 'scroll': return await hand.scroll(place(step.at), step.direction, step.amount, signal);
+        case 'key': return await hand.key(step.chord, signal);
+        case 'type':
+          if (step.at) await hand.click(place(step.at), signal);
+          return await hand.type(step.text, signal);
+        case 'drag': {
+          this.strokes = true;
+          const [first, ...rest] = step.path;
+          return await hand.drag([place(first), ...rest.map(place)], signal, step.hold);
+        }
+      }
+    });
+  }
+}
+
+const isAddress = (target: string) => /^(https?|mailto|ms-settings):/i.test(target);
+const isFile = (target: string) => /^([a-z]:[\\/]|\\\\)/i.test(target);
+
+/** Everything the user can see, operated with the real pointer and keyboard. */
+export class DesktopWorld implements World {
+  readonly kind = 'desktop';
+  readonly views: ReadonlyMap<string, Surface>;
+  private readonly screens: Screen[];
+
+  constructor(private readonly body: Body, private readonly goal: string) {
+    this.screens = body.eye.screens();
+    this.views = new Map(this.screens.map(screen => [screen.name, new ScreenView(body, screen)]));
+  }
+
+  private screenOf(window: number) {
+    const area = this.body.shell.area(window);
+    if (!area) return undefined;
+    const x = area.x + area.width / 2;
+    const y = area.y + area.height / 2;
+    return this.screens.find(({ area: s }) => x >= s.x && x < s.x + s.width && y >= s.y && y < s.y + s.height);
+  }
+
+  async open(app: string, fresh: boolean, signal: AbortSignal) {
+    const { shell, apps } = this.body;
+    const before = shell.foreground();
+    if (isAddress(app) || isFile(app)) {
+      await shell.external(app);
+      for (let i = 0; i < 15 && shell.foreground() === before; i++) await delay(100, undefined, { signal });
+    } else {
+      const window = await apps.show(app, { goal: this.goal, fresh, launch: true }, signal);
+      if (!shell.raise(window.window_id)) await apps.driver.call('bring_to_front', { pid: window.pid, window_id: window.window_id }, signal);
+      // A new window can take a moment to receive its final place.
+      for (let i = 0; i < 20 && shell.foreground() !== window.window_id; i++) await delay(50, undefined, { signal });
+    }
+    return (this.screenOf(shell.foreground()) ?? this.screens[0])?.name ?? '';
+  }
+
+  async close() {}
+}

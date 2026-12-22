@@ -1,0 +1,99 @@
+import { spawn } from 'node:child_process';
+import { existsSync, readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { dirname, join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
+import type { ModelConfig } from './config.js';
+import { ask, hold, reachable, type Delegated } from './control.js';
+import { AgentError, type Targets } from './contract.js';
+import { Driver } from './cua.js';
+import { Session, type Limits } from './session.js';
+import { Apps, namedApps, WindowWorld } from './targets.js';
+
+export type Settings = Limits & {
+  model: () => Promise<ModelConfig>;
+  /** The model was chosen for this process alone, so another process must not substitute its own. */
+  ownModel: boolean;
+  targets?: Targets;
+  execute: boolean;
+  foreground: boolean;
+};
+export type Task = Omit<Delegated, 'op' | 'plan'>;
+export type Running = { status: () => unknown; stop: () => void; steer: (text: string) => void };
+
+const require = createRequire(import.meta.url);
+
+/** The Electron binary is downloaded on first use, not with the package. */
+export function installedApp() {
+  try {
+    const root = dirname(require.resolve('electron/package.json'));
+    const file = join(root, 'dist', readFileSync(join(root, 'path.txt'), 'utf8').trim());
+    return existsSync(file) ? file : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Downloads the app runtime if it is not here yet. */
+export async function ensureApp() {
+  const present = installedApp();
+  if (present) return present;
+  console.log('Downloading the app runtime once (about 140 MB)…');
+  try {
+    await import('electron');
+  } catch {
+    throw new AgentError('The app runtime could not be downloaded. Check the connection and run skypilot app again.');
+  }
+  return installedApp();
+}
+
+export async function startApp(executable: string, args: string[] = []) {
+  if (await reachable()) return true;
+  const { ELECTRON_RUN_AS_NODE: _node, ...env } = process.env;
+  spawn(executable, [fileURLToPath(new URL('app/main.js', import.meta.url)), ...args], { detached: true, stdio: 'ignore', windowsHide: false, env }).unref();
+  for (let i = 0; i < 60; i++) {
+    await delay(200);
+    if (await reachable()) return true;
+  }
+  return false;
+}
+
+async function here(settings: Settings, task: Task, signal: AbortSignal, started: (running: Running) => void) {
+  const session = new Session({ model: settings.model, execute: settings.execute, instructions: '', maxTurns: settings.maxTurns, timeoutMs: settings.timeoutMs }, task.goal);
+  started(session);
+  const release = await hold(async request => {
+    if (request.op === 'stop') session.stop();
+    else if (request.op === 'steer') session.steer(request.text);
+    else if (request.op !== 'status') throw new AgentError('SkyPilot is busy with another task. Run skypilot status, or skypilot stop.');
+    return session.status();
+  });
+  const driver = new Driver();
+  try {
+    return await session.run(signal, async inner => {
+      const options = { foreground: settings.foreground || task.foreground, launch: settings.execute };
+      if (settings.targets) return await WindowWorld.forTargets(settings.targets, options, inner);
+      const apps = new Apps(driver);
+      const named = task.apps?.length ? task.apps : namedApps(task.goal, await driver.windows(inner)).slice(0, 4);
+      if (!named.length) throw new AgentError('Name the app to use in the task, or start the desktop app with skypilot app.');
+      return await WindowWorld.forApps(apps, task.goal, named, options, inner);
+    });
+  } finally {
+    release();
+    await driver.close();
+  }
+}
+
+/** Runs in the desktop app when possible, so the user sees the work and can take over. */
+export async function perform(settings: Settings, task: Task, signal: AbortSignal, started: (running: Running) => void = () => {}): Promise<Record<string, unknown>> {
+  const shared = process.platform === 'win32' && !settings.targets && !settings.ownModel && process.env.SKYPILOT_HEADLESS !== '1';
+  if (shared) {
+    const executable = installedApp();
+    if (await reachable() || (executable && await startApp(executable, ['--background']))) {
+      started({ status: () => ask({ op: 'status' }), stop: () => void ask({ op: 'stop' }), steer: text => void ask({ op: 'steer', text }) });
+      const result = await ask({ op: 'run', ...task, foreground: settings.foreground || task.foreground, plan: !settings.execute }, signal);
+      if (result) return result;
+    }
+  }
+  return await here(settings, task, signal, started);
+}

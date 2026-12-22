@@ -1,0 +1,44 @@
+const zh = {
+  placeholder: '想做什麼？打字或直接說', placeholderBusy: '補充或修正…', send: '送出', stop: '停止', mic: '開始聆聽', mute: '關閉麥克風',
+  settings: '設定', hide: '收起', clear: '清除標記', quit: '結束 SkyPilot', open: '開啟 SkyPilot',
+  idle: '準備好了', listening: '聆聽中', thinking: '正在看畫面', acting: '操作中', paused: '換你操作，停手後我再繼續', reviewing: '即將執行',
+  stopHint: '連按兩下 Esc 停止', goNow: '立即執行', cancel: '取消', from: '來自 {name}',
+  stopped: '已停止。', finished: '完成。', downloading: '首次使用，正在下載語音辨識 {share}%', starting: '正在啟動麥克風',
+  denied: 'Windows 不允許使用麥克風。請到「設定 › 隱私權與安全性 › 麥克風」開啟。', missing: '找不到麥克風。仍可打字。',
+  download: '語音辨識下載失敗。請檢查網路後再按一次麥克風。', engine: '語音辨識無法啟動。仍可打字。',
+  welcome: '我看得到螢幕，也能替你操作。試試看：「深色模式要在哪裡開？」\n隨時按 {shortcut} 叫我。',
+  noModel: '還沒有設定模型。請在設定中填入模型與金鑰。', shortcutTaken: '快捷鍵 {shortcut} 已被其他程式使用，請在設定中換一組。',
+  busy: '還有一項工作正在進行。',
+};
+export type Text = typeof zh;
+const en: Text = {
+  placeholder: 'What should we do? Type or just speak', placeholderBusy: 'Add or correct…', send: 'Send', stop: 'Stop', mic: 'Start listening', mute: 'Mute microphone',
+  settings: 'Settings', hide: 'Minimize', clear: 'Clear marks', quit: 'Quit SkyPilot', open: 'Open SkyPilot',
+  idle: 'Ready', listening: 'Listening', thinking: 'Looking at the screen', acting: 'Working', paused: 'Your turn. I continue when you pause', reviewing: 'About to',
+  stopHint: 'Press Esc twice to stop', goNow: 'Do it now', cancel: 'Cancel', from: 'from {name}',
+  stopped: 'Stopped.', finished: 'Done.', downloading: 'First use: downloading speech recognition {share}%', starting: 'Starting microphone',
+  denied: 'Windows blocks the microphone. Turn it on in Settings › Privacy & security › Microphone.', missing: 'No microphone found. You can still type.',
+  download: 'Speech recognition could not be downloaded. Check the connection and select the microphone again.', engine: 'Speech recognition could not start. You can still type.',
+  welcome: 'I can see your screen and work with it. Try: “Where do I turn on dark mode?”\nPress {shortcut} any time.',
+  noModel: 'No model is set up yet. Add one in Settings.', shortcutTaken: '{shortcut} is used by another app. Choose a different shortcut in Settings.',
+  busy: 'Another task is still running.',
+};
+export const texts = (locale: string): Text => /^zh/i.test(locale) ? zh : en;
+export const fill = (text: string, values: Record<string, string | number>) => text.replace(/\{(\w+)\}/g, (whole, key: string) => String(values[key] ?? whole));
+
+// The engine reports to coding agents in English. People see these in their own language.
+const problems: [RegExp, string][] = [
+  [/HTTP 40[13]/, '模型服務拒絕了金鑰。請到設定檢查 API 金鑰與模型權限。'],
+  [/HTTP 429/, '模型服務目前限流，請稍後再試。'],
+  [/HTTP 5\d\d|stopped with an error/, '模型服務暫時發生問題，請稍後再試。'],
+  [/Cannot reach the model|interrupted|too long to answer|ended without/, '連不上模型服務。請檢查網路與 API 網址。'],
+  [/Choose a vision model|Set \w+ in the host|No model is set up/, zh.noModel],
+  [/Cua Driver is missing/, '找不到 Cua Driver。請先到 https://cua.ai/docs 安裝。'],
+  [/driver/i, 'Cua Driver 沒有回應。請重新啟動 SkyPilot 再試。'],
+  [/locked|administrator prompt/, '螢幕已鎖定，或正顯示系統管理員確認視窗。處理後再告訴我一次。'],
+  [/screen setup changed|screen image/, '目前取不到螢幕畫面。請確認螢幕已開啟，再試一次。'],
+  [/no visible effect/, '操作後畫面沒有反應。程式可能忙碌中，或以系統管理員身分執行。'],
+  [/Turn budget/, '步驟已達上限，工作可能還沒完成。要我繼續嗎？'],
+  [/The model could not continue/, '模型的回覆無法執行。換個說法或換一個模型再試。'],
+];
+export const explain = (text: Text, message: string) => text === zh ? problems.find(([pattern]) => pattern.test(message))?.[1] ?? message : message;

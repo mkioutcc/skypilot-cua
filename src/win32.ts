@@ -1,0 +1,175 @@
+import koffi from 'koffi';
+import type { Point, Rect } from './contract.js';
+import type { Device } from './hand.js';
+
+const user32 = koffi.load('user32.dll');
+const kernel32 = koffi.load('kernel32.dll');
+const advapi32 = koffi.load('advapi32.dll');
+koffi.struct('SkyPoint', { x: 'long', y: 'long' });
+koffi.struct('SkyRect', { left: 'long', top: 'long', right: 'long', bottom: 'long' });
+koffi.struct('SkyLastInput', { cbSize: 'uint32', dwTime: 'uint32' });
+
+const SendInput = user32.func('uint32 __stdcall SendInput(uint32 count, void *inputs, int size)');
+const GetCursorPos = user32.func('bool __stdcall GetCursorPos(_Out_ SkyPoint *point)');
+const GetSystemMetrics = user32.func('int __stdcall GetSystemMetrics(int index)');
+const GetLastInputInfo = user32.func('bool __stdcall GetLastInputInfo(_Inout_ SkyLastInput *info)');
+const GetTickCount = kernel32.func('uint32 __stdcall GetTickCount()');
+const GetAsyncKeyState = user32.func('int16 __stdcall GetAsyncKeyState(int key)');
+const VkKeyScanW = user32.func('int16 __stdcall VkKeyScanW(uint16 character)');
+const MapVirtualKeyW = user32.func('uint32 __stdcall MapVirtualKeyW(uint32 code, uint32 type)');
+const WindowFromPoint = user32.func('intptr_t __stdcall WindowFromPoint(SkyPoint point)');
+const GetAncestor = user32.func('intptr_t __stdcall GetAncestor(intptr_t window, uint32 flags)');
+const GetForegroundWindow = user32.func('intptr_t __stdcall GetForegroundWindow()');
+const SetForegroundWindow = user32.func('bool __stdcall SetForegroundWindow(intptr_t window)');
+const ShowWindow = user32.func('bool __stdcall ShowWindow(intptr_t window, int command)');
+const IsIconic = user32.func('bool __stdcall IsIconic(intptr_t window)');
+const IsWindow = user32.func('bool __stdcall IsWindow(intptr_t window)');
+const GetWindowRect = user32.func('bool __stdcall GetWindowRect(intptr_t window, _Out_ SkyRect *rect)');
+const GetWindowThreadProcessId = user32.func('uint32 __stdcall GetWindowThreadProcessId(intptr_t window, _Out_ uint32 *pid)');
+const SetThreadDpiAwarenessContext = user32.func('intptr_t __stdcall SetThreadDpiAwarenessContext(intptr_t context)');
+const OpenInputDesktop = user32.func('intptr_t __stdcall OpenInputDesktop(uint32 flags, bool inherit, uint32 access)');
+const CloseDesktop = user32.func('bool __stdcall CloseDesktop(intptr_t desktop)');
+const OpenProcess = kernel32.func('intptr_t __stdcall OpenProcess(uint32 access, bool inherit, uint32 pid)');
+const CloseHandle = kernel32.func('bool __stdcall CloseHandle(intptr_t handle)');
+const OpenProcessToken = advapi32.func('bool __stdcall OpenProcessToken(intptr_t process, uint32 access, _Out_ intptr_t *token)');
+const GetTokenInformation = advapi32.func('bool __stdcall GetTokenInformation(intptr_t token, int kind, _Out_ uint32 *value, uint32 size, _Out_ uint32 *used)');
+
+// Physical pixels everywhere, also when the host process is not DPI aware.
+const physical = <T>(work: () => T): T => {
+  const before: number | bigint = SetThreadDpiAwarenessContext(-4);
+  try {
+    return work();
+  } finally {
+    if (before) SetThreadDpiAwarenessContext(before);
+  }
+};
+
+const size = 40;
+const mouse = (flags: number, x = 0, y = 0, data = 0) => {
+  const input = Buffer.alloc(size);
+  input.writeInt32LE(x, 8);
+  input.writeInt32LE(y, 12);
+  input.writeInt32LE(data, 16);
+  input.writeUInt32LE(flags, 20);
+  return input;
+};
+const keyboard = (code: number, scan: number, flags: number) => {
+  const input = Buffer.alloc(size);
+  input.writeUInt32LE(1, 0);
+  input.writeUInt16LE(code, 8);
+  input.writeUInt16LE(scan, 10);
+  input.writeUInt32LE(flags, 12);
+  return input;
+};
+const send = (...inputs: Buffer[]) => {
+  if (inputs.length) SendInput(inputs.length, Buffer.concat(inputs), size);
+};
+
+const codes: Record<string, number> = {
+  backspace: 0x08, tab: 0x09, enter: 0x0d, shift: 0x10, ctrl: 0x11, alt: 0x12, capslock: 0x14, escape: 0x1b, space: 0x20,
+  pageup: 0x21, pagedown: 0x22, end: 0x23, home: 0x24, left: 0x25, up: 0x26, right: 0x27, down: 0x28, printscreen: 0x2c,
+  insert: 0x2d, delete: 0x2e, meta: 0x5b, menu: 0x5d,
+};
+const extended = new Set([0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x2c, 0x2d, 0x2e, 0x5b, 0x5d]);
+
+function virtualKey(name: string) {
+  const code = codes[name];
+  if (code) return code;
+  const f = /^f(\d+)$/.exec(name);
+  if (f) return 0x6f + Number(f[1]);
+  if (/^[a-z0-9]$/.test(name)) return name.toUpperCase().charCodeAt(0);
+  const found: number = VkKeyScanW(name.charCodeAt(0));
+  return found === -1 ? 0 : found & 0xff;
+}
+
+export const device: Device = {
+  cursor() {
+    return physical(() => {
+      const point = { x: 0, y: 0 };
+      GetCursorPos(point);
+      return [point.x, point.y];
+    });
+  },
+  move([x, y]) {
+    physical(() => {
+      const [left, top, width, height] = [76, 77, 78, 79].map(i => Number(GetSystemMetrics(i)));
+      if (!width || !height) return;
+      // Windows floors when it maps back, so round up to land on the exact pixel.
+      send(mouse(0xc001, Math.ceil((x - (left ?? 0)) * 65536 / width), Math.ceil((y - (top ?? 0)) * 65536 / height)));
+    });
+  },
+  button(button, down) {
+    send(mouse(button === 'left' ? (down ? 0x2 : 0x4) : (down ? 0x8 : 0x10)));
+  },
+  wheel(amount, horizontal) {
+    send(mouse(horizontal ? 0x1000 : 0x800, 0, 0, amount));
+  },
+  key(name, down) {
+    const code = virtualKey(name);
+    if (code) send(keyboard(code, Number(MapVirtualKeyW(code, 0)), (extended.has(code) ? 1 : 0) | (down ? 0 : 2)));
+  },
+  text(text) {
+    const inputs: Buffer[] = [];
+    for (let i = 0; i < text.length; i++) inputs.push(keyboard(0, text.charCodeAt(i), 4), keyboard(0, text.charCodeAt(i), 6));
+    send(...inputs);
+  },
+  idle() {
+    const info = { cbSize: 8, dwTime: 0 };
+    GetLastInputInfo(info);
+    return (Number(GetTickCount()) - info.dwTime) >>> 0;
+  },
+  escapeDown: () => (Number(GetAsyncKeyState(0x1b)) & 0x8000) !== 0,
+};
+
+export const foreground = () => Number(GetForegroundWindow());
+export const windowAt = ([x, y]: Point) => physical(() => Number(GetAncestor(WindowFromPoint({ x, y }), 2)));
+export const windowExists = (window: number) => Boolean(IsWindow(window));
+
+export function windowRect(window: number): Rect | undefined {
+  return physical(() => {
+    const r = { left: 0, top: 0, right: 0, bottom: 0 };
+    return GetWindowRect(window, r) ? { x: r.left, y: r.top, width: r.right - r.left, height: r.bottom - r.top } : undefined;
+  });
+}
+
+/** Restores and activates a window. Windows may refuse unless recent input came from this process. */
+export function raise(window: number) {
+  if (IsIconic(window)) ShowWindow(window, 9);
+  if (SetForegroundWindow(window) && foreground() === window) return true;
+  // An unassigned key counts as input of this process and lifts the refusal.
+  send(keyboard(0xfc, 0, 0), keyboard(0xfc, 0, 2));
+  SetForegroundWindow(window);
+  return foreground() === window;
+}
+
+/** False on the lock screen and on administrator prompts, where no app may send input. */
+export function desktopReachable() {
+  const desktop = Number(OpenInputDesktop(0, false, 0x100));
+  if (desktop) CloseDesktop(desktop);
+  return desktop !== 0;
+}
+
+function runsAsAdministrator(pid: number) {
+  const handle = Number(OpenProcess(0x1000, false, pid));
+  if (!handle) return false;
+  const token = [0];
+  try {
+    if (!OpenProcessToken(handle, 8, token)) return true;
+    const value = [0];
+    GetTokenInformation(token[0], 20, value, 4, [0]);
+    return value[0] !== 0;
+  } finally {
+    if (token[0]) CloseHandle(token[0]);
+    CloseHandle(handle);
+  }
+}
+
+const privileged = runsAsAdministrator(process.pid);
+
+/** Windows silently discards input from normal apps to administrator windows. */
+export function refusesInput(window: number) {
+  if (privileged || !window) return false;
+  const pid = [0];
+  GetWindowThreadProcessId(window, pid);
+  return runsAsAdministrator(pid[0] ?? 0);
+}

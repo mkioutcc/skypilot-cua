@@ -3,33 +3,34 @@ import { parseArgs } from 'node:util';
 import { createInterface } from 'node:readline';
 import { loadModel } from './config.js';
 import { AgentError, aliasSchema, appSchema, goalSchema, pidSchema, type Targets } from './contract.js';
-import { version } from './version.js';
+import { ask, reachable } from './control.js';
 import { LiveWindow } from './cua.js';
-import { Run, type Settings } from './run.js';
-import { control, withLease } from './control.js';
+import { ensureApp, installedApp, perform, startApp, type Running, type Settings } from './host.js';
 import { serve } from './mcp.js';
+import { version } from './version.js';
 
-const help = `SkyPilot ${version} • vision-only desktop agent
+const help = `SkyPilot ${version} • talk to your computer, watch it work
 
-  skypilot setup                       Install the MCP server and Skill in detected harnesses
-  skypilot doctor                      Check local settings without capturing a screen
-  skypilot mcp                         Start stdio MCP with automatic app targeting
+  skypilot app                         Open the desktop app (Windows)
+  skypilot setup                       Add SkyPilot to your coding agents
+  skypilot doctor                      Check driver, model and app without capturing a screen
   skypilot run "Read the result in Excel"
   skypilot run --app Notepad "Type Hello"
   skypilot status | stop               Inspect or interrupt the current task
+  skypilot mcp                         Start the MCP server over stdio
 
+App:     --background starts it in the notification area, --quit closes it
 Setup:   --harness pi,claude,codex,droid,cursor,opencode,antigravity
          --dry-run (preview only), --mcp-only or --skill-only, --update-skill
-Targets: name an open app in your goal or use --app NAME [--title TEXT].
+Targets: name an app in your task or use --app NAME [--title TEXT].
          --pid N or --target name=PID pins a process (plan only unless --execute).
-Model:   --model ID [--config FILE [--provider ID] [--key-env NAME]] [--effort low]
-         or SKYPILOT_MODEL, SKYPILOT_BASE_URL and SKYPILOT_API_KEY
-Limits:  --max-turns 12 (2-60), --timeout 120 (seconds, 5-600)
+Model:   SKYPILOT_MODEL, SKYPILOT_BASE_URL and SKYPILOT_API_KEY
+         or --model ID [--config FILE [--provider ID] [--key-env NAME]] [--effort low]
+Limits:  --max-turns 60 (2-200), --timeout 900 (seconds, 5-3600)
 
-Automatic targets allow input by default. --plan disables input, not image sharing.
-Input stays in the background unless you specify --foreground (real mouse and focus).
-Use Ctrl+C or skypilot stop to interrupt.
-During interactive runs, type a correction and press Enter to steer.`;
+--plan shows the next steps without input. --foreground uses the real pointer from the start.
+Stop a task with Ctrl+C, skypilot stop, or Esc twice while the desktop app runs.
+While a task runs, type a correction and press Enter to steer.`;
 
 function parseTargets(pid?: string, targets?: string[]): Targets {
   if ((pid !== undefined) === (targets !== undefined)) throw new AgentError('Specify either --pid or --target name=PID.');
@@ -59,16 +60,24 @@ function argumentsFromHost() {
   try {
     return parseArgs({ allowPositionals: true, options: {
       help: { type: 'boolean', short: 'h' }, version: { type: 'boolean', short: 'v' },
-      foreground: { type: 'boolean' }, execute: { type: 'boolean' }, plan: { type: 'boolean' }, app: { type: 'string' }, title: { type: 'string' },
+      foreground: { type: 'boolean' }, background: { type: 'boolean' }, quit: { type: 'boolean' }, execute: { type: 'boolean' }, plan: { type: 'boolean' }, app: { type: 'string' }, title: { type: 'string' },
       harness: { type: 'string', multiple: true }, 'dry-run': { type: 'boolean' },
       'mcp-only': { type: 'boolean' }, 'skill-only': { type: 'boolean' }, 'update-skill': { type: 'boolean' },
       pid: { type: 'string' }, target: { type: 'string', multiple: true },
       'key-env': { type: 'string' }, model: { type: 'string' }, config: { type: 'string' }, provider: { type: 'string' }, effort: { type: 'string' },
-      'max-turns': { type: 'string', default: '12' }, timeout: { type: 'string', default: '120' },
+      'max-turns': { type: 'string', default: '60' }, timeout: { type: 'string', default: '900' }, patience: { type: 'string', default: '100' },
     } });
   } catch {
     throw new AgentError('Invalid option. Run skypilot --help.');
   }
+}
+
+async function app(options: { background?: boolean; quit?: boolean }) {
+  if (options.quit) return console.log(await ask({ op: 'quit' }) ? 'SkyPilot closed.' : 'SkyPilot is not running.');
+  if (process.platform !== 'win32') throw new AgentError('The desktop app supports Windows only for now. skypilot run and skypilot mcp work here.');
+  if (await reachable()) return void await ask({ op: 'show' });
+  const executable = await ensureApp();
+  if (!executable || !await startApp(executable, options.background ? ['--background'] : [])) throw new AgentError('The desktop app did not start. Run skypilot doctor.');
 }
 
 async function main() {
@@ -78,19 +87,24 @@ async function main() {
   if (command === 'setup') {
     if (args.length) throw new AgentError('Use skypilot setup --harness pi,claude to specify clients.');
     const { setup } = await import('./setup.js');
-    return setup(values);
+    await setup(values);
+    // Tasks from agents then start at once instead of waiting for a download.
+    if (process.platform === 'win32' && !values['dry-run'] && !values['skill-only'] && process.env.SKYPILOT_HEADLESS !== '1') await ensureApp();
+    return;
   }
-  if (command === 'status' || command === 'stop') return console.log(JSON.stringify(await control(command)));
+  if (command === 'status' || command === 'stop') return console.log(JSON.stringify(await ask({ op: command }) ?? { phase: 'idle' }));
+  if (command === 'app') return await app(values);
   if (!['run', 'mcp', 'doctor'].includes(command)) throw new AgentError('Unknown command. Run skypilot --help.');
   const shutdown = new AbortController();
   process.once('SIGINT', () => shutdown.abort());
   process.once('SIGTERM', () => shutdown.abort());
   if (command === 'doctor') {
-    const driver = new LiveWindow(shutdown.signal);
+    const driver = new LiveWindow({ pid: process.pid });
     try {
-      const version = await driver.connect(process.pid);
-      const model = await loadModel(values);
-      console.log(JSON.stringify({ driver: version, preview: 'subscribed', model: model.model, credentials: 'present', inference: 'not called' }));
+      const version = await driver.connect(shutdown.signal);
+      const { model } = await loadModel(values);
+      const app = process.platform !== 'win32' ? 'windows only' : await reachable() ? 'running' : installedApp() ? 'installed' : 'not downloaded, run skypilot app';
+      console.log(JSON.stringify({ driver: version, model, credentials: 'present', app, inference: 'not called' }));
     } finally {
       await driver.close();
     }
@@ -101,27 +115,28 @@ async function main() {
   if ((values.app || values.title) && (targets || command === 'mcp' || !values.app)) {
     throw new AgentError('Use --app and optional --title only with an unpinned run.');
   }
-  const app = values.app !== undefined ? appSchema.safeParse({ app: values.app, title: values.title }) : undefined;
-  if (app && !app.success) throw new AgentError('Expected an application name and nonempty title filter.');
+  const wanted = values.app !== undefined ? appSchema.safeParse({ app: values.app, title: values.title }) : undefined;
+  if (wanted && !wanted.success) throw new AgentError('Expected an application name and nonempty title filter.');
   const settings: Settings = {
-    targets, model: await loadModel(values), foreground: values.foreground ?? false, execute: !values.plan && (!targets || Boolean(values.execute)),
-    maxTurns: limit(values['max-turns'], 2, 60), timeoutMs: 1000 * limit(values.timeout, 5, 600),
+    targets, model: () => loadModel(values), foreground: values.foreground ?? false, execute: !values.plan && (!targets || Boolean(values.execute)),
+    ownModel: Boolean(values.model ?? values.config ?? values.provider ?? values.effort),
+    maxTurns: limit(values['max-turns'], 2, 200), timeoutMs: 1000 * limit(values.timeout, 5, 3600),
   };
-  if (command === 'mcp') return serve(settings, shutdown.signal);
+  if (command === 'mcp') return serve(settings, shutdown.signal, 1000 * limit(values.patience, 1, 3600));
   const goal = goalSchema.safeParse(args.join(' '));
-  if (!goal.success) throw new AgentError('Provide a task (1–4000 characters).');
-  const run = new Run(settings);
+  if (!goal.success) throw new AgentError('Provide a task (1–8000 characters).');
+  let running: Running | undefined;
   const input = process.stdin.isTTY ? createInterface({ input: process.stdin, output: process.stderr }) : undefined;
-  input?.on('SIGINT', () => run.stop());
+  input?.on('SIGINT', () => shutdown.abort());
   input?.on('line', line => {
-    if (line.trim() === '/stop') return run.stop();
+    if (line.trim() === '/stop') return shutdown.abort();
     const correction = goalSchema.safeParse(line);
     if (correction.success) {
-      try { run.steer(correction.data); } catch { console.error('Correction rejected.'); }
+      try { running?.steer(correction.data); } catch { console.error('Correction rejected.'); }
     }
   });
   try {
-    const result = await withLease(run, () => run.execute(goal.data, shutdown.signal, app ? [app.data] : undefined));
+    const result = await perform(settings, { goal: goal.data, apps: wanted ? [wanted.data] : undefined, foreground: settings.foreground, from: 'CLI' }, shutdown.signal, r => { running = r; });
     console.log(JSON.stringify(result));
     if (result.kind !== 'done' && result.kind !== 'planned') process.exitCode = 1;
   } finally {
@@ -130,6 +145,6 @@ async function main() {
 }
 
 main().catch(error => {
-  console.error(error instanceof AgentError ? error.message : 'SkyPilot could not start. Check configuration and driver.');
+  console.error(error instanceof AgentError ? error.message : error instanceof Error && error.name === 'AbortError' ? 'Stopped.' : 'SkyPilot could not start. Run skypilot doctor.');
   process.exitCode = 1;
 });
