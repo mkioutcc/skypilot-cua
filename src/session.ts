@@ -154,23 +154,33 @@ export class Session {
     let told = '';
     let toldAll = false;
     const said: string[] = [];
-    let frame = await this.look(world, signal);
     let still = 0;
     let confused = 0;
     let unsettled = 0;
     let chatty = 0;
     let renewed = 0;
     const plan: Input[] = [];
-    const toDesktop = async (why: string) => {
-      if (!world.toDesktop) return false;
+    const toDesktop = async (why: string): Promise<Frame | undefined> => {
+      if (!world.toDesktop) return undefined;
       world = await world.toDesktop(this.active, signal);
       moved(world);
       this.active = world.views.keys().next().value ?? '';
       still = 0;
       this.tell('user', `[${why} You now see the whole screen and control the real pointer. Use new coordinates.]`);
-      frame = await this.look(world, signal, true);
-      return true;
+      return await this.look(world, signal, true);
     };
+    /** A window can be minimized or closed at any time. The visible desktop then takes over. */
+    const see = async (settle = false): Promise<Frame> => {
+      try {
+        return await this.look(world, signal, settle);
+      } catch (error) {
+        if (!(error instanceof NeedsDesktop)) throw error;
+        const visible = await toDesktop(error.message);
+        if (!visible) throw new AgentError(error.message);
+        return visible;
+      }
+    };
+    let frame = await see();
     while (true) {
       const { text, final } = this.words;
       if (final) {
@@ -181,7 +191,7 @@ export class Session {
         await Promise.race([this.moreWords.promise, delay(20000, undefined, { signal })]);
         signal.throwIfAborted();
         if (this.words.text === text && !this.words.final) this.words = { text, final: true };
-        frame = await this.look(world, signal);
+        frame = await see();
         continue;
       } else this.tell('user', `[The user is still speaking, the sentence may change and some words may be misheard. Only open the app or page they clearly named, otherwise write {"wait":0}.]\n${text}`);
       told = text;
@@ -273,19 +283,26 @@ export class Session {
       }
       if (stale.signal.aborted) {
         renewed++;
-        frame = await this.look(world, signal);
+        frame = await see();
         continue;
       }
       renewed = 0;
       if (plan.length) return { kind: 'planned', actions: plan };
       if (escalate) {
-        if (await toDesktop(escalate)) continue;
+        const visible = await toDesktop(escalate);
+        if (visible) {
+          frame = visible;
+          continue;
+        }
         fact = `${escalate} Not available here. Find another way or ask the user.`;
       }
       // A question written together with steps is often answered by what those steps show.
       if (finish?.kind === 'ask' && final && !acted) return { kind: 'blocked', reason: finish.text };
       const settle = acted > 0 || waited;
-      frame = await this.look(world, signal, settle);
+      const before = world;
+      frame = await see(settle);
+      // The new image shows another view, so nothing can be concluded from comparing the two.
+      if (world !== before) continue;
       if (fact) this.tell('user', `[${fact}]`);
       if (revision.aborted || !final) continue;
       if (finish?.kind === 'done') {
@@ -295,7 +312,11 @@ export class Session {
         continue;
       }
       if (acted && identical(seen.grid, frame.grid)) {
-        if (++still >= 2 && await toDesktop('Input in the background had no visible effect.')) continue;
+        const visible = ++still >= 2 ? await toDesktop('Input in the background had no visible effect.') : undefined;
+        if (visible) {
+          frame = visible;
+          continue;
+        }
         if (still >= 4) return { kind: 'blocked', reason: 'Input had no visible effect. The app may be busy, protected or run as administrator.' };
         this.tell('user', `[Sent: ${acted} ${acted === 1 ? 'step' : 'steps'}. The view looks the same as before. If it already shows the result, write done. Otherwise try another way. Never repeat a step that sends, pays or deletes.]`);
       } else if (acted) {

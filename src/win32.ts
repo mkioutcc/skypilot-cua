@@ -133,6 +133,11 @@ export function windowRect(window: number): Rect | undefined {
 }
 
 /** Restores and activates a window. Windows may refuse unless recent input came from this process. */
+/** Shows a minimized window without activating it. */
+export function wake(window: number) {
+  if (IsIconic(window)) ShowWindow(window, 4);
+}
+
 export function raise(window: number) {
   if (IsIconic(window)) ShowWindow(window, 9);
   if (SetForegroundWindow(window) && foreground() === window) return true;

@@ -237,3 +237,23 @@ test('a question written together with steps waits until the model has seen thei
   assert.equal(stuck.kind, 'blocked');
   assert.equal(stuck.reason, 'Which one?');
 });
+
+test('a window that can no longer be seen in the background continues on the visible desktop', async () => {
+  for (const lostAt of [1, 2]) {
+    const desktop = new Fake();
+    const world = new Fake('window');
+    const surface = world.views.get('notepad');
+    const { observe } = surface;
+    let looks = 0;
+    surface.observe = async () => { if (++looks >= lostAt) throw new NeedsDesktop('The window cannot be seen in the background.'); return observe(); };
+    world.toDesktop = async () => desktop;
+    const { result, requests } = await play([[{ click: [5, 5] }], [{ done: 'ok', proof: 'p' }], [{ done: 'ok', proof: 'p' }]], world);
+    assert.equal(result.kind, 'done', JSON.stringify(result));
+    assert.match(JSON.stringify(requests), /cannot be seen in the background.*whole screen/);
+  }
+  const alone = new Fake('window');
+  alone.views.get('notepad').observe = async () => { throw new NeedsDesktop('The window cannot be seen in the background.'); };
+  const { result } = await play([[{ done: 'x', proof: 'p' }]], alone);
+  assert.equal(result.kind, 'failed');
+  assert.match(result.reason, /cannot be seen/);
+});

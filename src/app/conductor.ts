@@ -10,7 +10,7 @@ import type { Message } from '../model.js';
 import type { Preferences } from '../preferences.js';
 import { Session, type Result } from '../session.js';
 import { Apps, namedApps, needsScreen, WindowWorld } from '../targets.js';
-import { desktopReachable, device, foreground, raise, refusesInput, windowAt, windowExists, windowRect } from '../win32.js';
+import { desktopReachable, device, foreground, raise, refusesInput, windowAt, windowExists, windowRect, wake } from '../win32.js';
 import type { Stage, World } from '../world.js';
 import { LiveEye } from './eye.js';
 import type { Mood } from './messages.js';
@@ -147,7 +147,7 @@ export class Conductor {
       return new DesktopWorld(body, goal);
     };
     if (!apps.length) return new DesktopWorld(body, goal);
-    if (!visible) return await WindowWorld.forApps(body.apps, goal, apps, { launch: !plan, desktop: front }, signal);
+    if (!visible) return await WindowWorld.forApps(body.apps, goal, apps, { launch: !plan, desktop: front, wake }, signal);
     let world: World | undefined;
     for (const wanted of apps.toReversed()) {
       const window = await body.apps.prepare(wanted, goal, !plan, signal);

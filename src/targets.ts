@@ -2,7 +2,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { z } from 'zod';
 import { AgentError, pidSchema, StepError, type App, type Targets } from './contract.js';
 import { Driver, LiveWindow, type WindowInfo } from './cua.js';
-import type { World } from './world.js';
+import { NeedsDesktop, type World } from './world.js';
 
 type Family = { names: [string, ...string[]]; start?: Record<string, unknown> };
 const store = (id: string) => ({ aumid: id });
@@ -11,7 +11,7 @@ const families: Family[] = [
   { names: ['mspaint', 'paint', 'microsoft paint', 'ms paint', '小畫家', '画图'], start: store('Microsoft.Paint_8wekyb3d8bbwe!App') },
   { names: ['notepad', 'windows notepad', '記事本', '记事本'], start: store('Microsoft.WindowsNotepad_8wekyb3d8bbwe!App') },
   { names: ['calculatorapp', 'calculator', 'calc', '小算盤', '計算機', '计算器'], start: store('Microsoft.WindowsCalculator_8wekyb3d8bbwe!App') },
-  { names: ['windowsterminal', 'terminal', 'windows terminal', '終端機', '终端'], start: store('Microsoft.WindowsTerminal_8wekyb3d8bbwe!App') },
+  { names: ['windowsterminal', 'terminal', 'windows terminal', '終端機', '終端', '终端'], start: store('Microsoft.WindowsTerminal_8wekyb3d8bbwe!App') },
   { names: ['photos', 'microsoft photos', '相片', '照片'], start: store('Microsoft.Windows.Photos_8wekyb3d8bbwe!App') },
   { names: ['snippingtool', 'snipping tool', '剪取工具', '截图工具'], start: store('Microsoft.ScreenSketch_8wekyb3d8bbwe!App') },
   { names: ['systemsettings', 'settings', 'windows settings', '設定', '设置'], start: { urls: ['ms-settings:'] } },
@@ -139,6 +139,8 @@ type WindowOptions = {
   launch: boolean;
   /** Available when the desktop app hosts the task. */
   desktop?: (window: { pid: number; window?: number }, signal: AbortSignal) => Promise<World>;
+  /** Shows a minimized window again without giving it the keyboard. */
+  wake?: (window: number) => void;
 };
 
 /** Up to a handful of app windows, each controlled in the background. */
@@ -147,27 +149,30 @@ export class WindowWorld implements World {
   readonly views = new Map<string, LiveWindow>();
   readonly toDesktop?: World['toDesktop'];
   private readonly sources = new Map<string, { pid: number; window?: number }>();
+  /** A window that could not be controlled in the background. */
+  private refused?: { pid: number; window?: number };
 
   private constructor(private readonly apps: Apps | undefined, private readonly goal: string, private readonly options: WindowOptions) {
     const { desktop } = options;
     if (desktop) {
       this.toDesktop = async (view, signal) => {
-        const next = await desktop(this.sources.get(view) ?? { pid: 0 }, signal);
+        const next = await desktop(this.refused ?? this.sources.get(view) ?? { pid: 0 }, signal);
         await this.close();
         return next;
       };
     }
   }
 
-  static async forApps(apps: Apps, goal: string, requested: App[], options: WindowOptions, signal: AbortSignal) {
+  static async forApps(apps: Apps, goal: string, requested: App[], options: WindowOptions, signal: AbortSignal): Promise<World> {
     const world = new WindowWorld(apps, goal, options);
     try {
       for (const wanted of requested) {
         const row = await apps.prepare(wanted, goal, options.launch, signal);
-        await world.add(appName(row.app_name), { pid: row.pid, window: row.window_id }, signal);
+        await world.add(row, signal);
       }
       return world;
     } catch (error) {
+      if (error instanceof NeedsDesktop && world.toDesktop) return await world.toDesktop('', signal);
       await world.close();
       if (error instanceof StepError) throw new AgentError(error.message);
       throw error;
@@ -177,7 +182,7 @@ export class WindowWorld implements World {
   static async forTargets(targets: Targets, options: WindowOptions, signal: AbortSignal) {
     const world = new WindowWorld(undefined, '', options);
     try {
-      for (const { alias, pid, window } of targets) await world.add(alias, { pid, window }, signal);
+      for (const { alias, pid, window } of targets) await world.connect(alias, { pid, window }, signal);
       return world;
     } catch (error) {
       await world.close();
@@ -185,7 +190,22 @@ export class WindowWorld implements World {
     }
   }
 
-  private async add(name: string, source: { pid: number; window?: number }, signal: AbortSignal) {
+  private async add({ app_name, pid, window_id: window, minimized }: WindowInfo, signal: AbortSignal) {
+    if (minimized && this.options.wake) {
+      this.options.wake(window);
+      await delay(350, undefined, { signal });
+    }
+    const alias = await this.connect(appName(app_name), { pid, window }, signal);
+    try {
+      await this.views.get(alias)?.observe(signal);
+    } catch (error) {
+      if (error instanceof NeedsDesktop) this.refused = { pid, window };
+      throw error;
+    }
+    return alias;
+  }
+
+  private async connect(name: string, source: { pid: number; window?: number }, signal: AbortSignal) {
     for (const [alias, known] of this.sources) if (known.window !== undefined && known.window === source.window) return alias;
     const safe = name.replace(/[^a-zA-Z0-9_-]+/g, '_').slice(0, 26);
     const base = /^[a-zA-Z]/.test(safe) ? safe : 'app';
@@ -202,7 +222,7 @@ export class WindowWorld implements World {
     if (!this.apps) throw new StepError('This session only controls the windows it was started with.');
     if (/^[a-z][a-z0-9+.-]+:|[\\/]/i.test(app)) throw new StepError('Open an app by its name here.');
     const row = await this.apps.show(app, { goal: this.goal, fresh, launch: this.options.launch }, signal);
-    return await this.add(appName(row.app_name), { pid: row.pid, window: row.window_id }, signal);
+    return await this.add(row, signal);
   }
 
   async close() {

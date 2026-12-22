@@ -45,11 +45,12 @@ function line(kind: string, words: string) {
 function peek(kind = '') {
   clearTimeout(fading);
   open('feed', !compact || Boolean(kind));
-  if (compact && kind && kind !== 'question' && kind !== 'problem' && kind !== 'you live') fading = setTimeout(fade, 7000);
+  if (compact && kind && kind !== 'question' && kind !== 'problem' && kind !== 'you live') fading = setTimeout(fade, 7000, performance.now() + 20000);
 }
-function fade() {
+/** Waits while the pointer rests on the text, but not forever: Windows may never report that it left. */
+function fade(latest: number) {
   if (!compact) return;
-  if (card.matches(':hover')) fading = setTimeout(fade, 1500);
+  if (card.matches(':hover') && performance.now() < latest) fading = setTimeout(fade, 1500, latest);
   else open('feed', false);
 }
 

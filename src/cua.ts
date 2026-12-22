@@ -45,6 +45,10 @@ const listing = z.object({ windows: z.array(z.object({
 })) });
 export type WindowInfo = z.infer<typeof listing>['windows'][number];
 
+/** The driver's cursor layer and SkyPilot's own windows are nothing a user could mean. */
+const ownWindow = ({ pid, app_name, title }: WindowInfo) => pid === process.pid || /^cua-driver(\.exe)?$/i.test(app_name) ||
+  (/^electron(\.exe)?$/i.test(app_name) && /^SkyPilot\b/.test(title));
+
 /** Window list and app launching. Reconnects when the driver process has gone away. */
 export class Driver {
   private client?: Promise<Client>;
@@ -80,7 +84,7 @@ export class Driver {
   async windows(signal: AbortSignal, filter: { app?: string; pid?: number } = {}) {
     const result = await this.call('list_windows', { on_screen_only: false, ...filter }, signal);
     if (result.isError) throw new AgentError('Cua Driver could not list windows.');
-    return listing.parse(result.structuredContent).windows.filter(w => w.title.trim() && (w.is_on_screen || w.minimized));
+    return listing.parse(result.structuredContent).windows.filter(w => w.title.trim() && (w.is_on_screen || w.minimized) && !ownWindow(w));
   }
 
   async version(signal: AbortSignal) {
@@ -214,12 +218,16 @@ export class LiveWindow implements Surface {
       result = await this.client.callTool({ name: 'computer', arguments: { image_only: true, ...args } }, undefined, { signal, timeout: 20000 });
     } catch {
       signal.throwIfAborted();
+      if (!sent && this.options.canMove) throw new NeedsDesktop('The window is gone or cannot be seen in the background.');
       throw new AgentError(sent ? 'The driver stopped during a step. Check the app before retrying.' : 'The app window is gone or cannot be captured.');
     }
     const meta = live.safeParse(result._meta?.['ai.cua/live']).data;
     if (result.isError || !meta || meta.completed !== sent || meta.missing_receipt) {
       this.current = undefined;
-      if (!sent) throw new AgentError('No usable window image. Check that the window is open and not protected.');
+      if (!sent) {
+        if (this.options.canMove) throw new NeedsDesktop('The window cannot be seen in the background.');
+        throw new AgentError('No usable window image. Check that the window is open, not minimized and not protected.');
+      }
       if (JSON.stringify(result.content).includes('background_unavailable')) throw new NeedsDesktop('The app refuses background input.');
       throw new Changed(meta?.attempted === 0 ? 'The screen changed before the step.' : 'It is unclear whether the last step worked.');
     }

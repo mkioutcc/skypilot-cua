@@ -8,7 +8,7 @@ import { homedir, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { installedApp } from '../dist/host.js';
-import { device, ownWindow } from './screen.mjs';
+import { device, minimize, ownWindow } from './screen.mjs';
 import { withPanel } from './fixture.mjs';
 import { invoke, withMcp } from './client.mjs';
 import { stream, told, withRouter } from './router.mjs';
@@ -158,8 +158,26 @@ test('collapsed, the bar stays above everything and still takes requests; a name
       assert.equal(events.filter(e => e.startsWith('click MINT')).length, 1);
       assert.ok(!events.includes('activated'), 'The app stays in the background.');
       assert.deepEqual(device.cursor(), cursor, 'The mouse stays with the user.');
-      await until(async () => await bar(feed) === 'hidden', 'the answer to fade', 12000);
+      // While the real mouse rests on the bar, the answer stays readable on purpose.
+      await until(async () => await bar(feed) === 'hidden' || await bar(`document.getElementById('card').matches(':hover')`), 'the answer to fade', 12000);
       assert.deepEqual(await onScreen(), { visible: true, topmost: true });
+    });
+  });
+});
+
+test('a minimized app is brought back and used without taking the mouse or the keyboard', options, async () => {
+  await withPanel(async ({ pid, mint, events }) => {
+    await withApp((res, n) => stream(res, n === 1 ? [{ click: [mint + 130, 250] }] : [{ done: '按好了。', proof: 'Verified' }]), async ({ env, bar }) => {
+      const minimized = minimize(pid);
+      assert.equal(minimized(), true);
+      events.length = 0;
+      const cursor = device.cursor();
+      await bar(`(() => { const i = document.getElementById('input'); i.value = '在 SkyPilotFixture 按 MINT'; i.dispatchEvent(new Event('input')); document.getElementById('form').requestSubmit(); })()`);
+      await until(async () => (await bar(`document.getElementById('lines').textContent`)).includes('按好了。'), 'the answer');
+      assert.equal(minimized(), false);
+      assert.equal(events.filter(e => e.startsWith('click MINT')).length, 1);
+      assert.ok(!events.includes('activated'));
+      assert.deepEqual(device.cursor(), cursor);
     });
   });
 });

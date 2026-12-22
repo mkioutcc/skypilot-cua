@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { Driver } from '../dist/cua.js';
 import { Apps, namedApps, needsScreen, pickWindow, wantsNew } from '../dist/targets.js';
 
 const open = (id, name, title, z = id, minimized = false) => ({ pid: id * 10, window_id: id, app_name: name, title, is_on_screen: true, minimized, z_index: z });
@@ -91,4 +92,16 @@ test('a window the user already had is never handed out as a new one', async () 
 test('only pointing out, drawing and dragging need the visible screen', () => {
   for (const goal of ['記事本的字型在哪裡改？', '在小畫家畫一隻貓', '把 Excel 的圖表拖到右邊', 'Show me where Excel sorts', 'How do I sort in Excel?']) assert.equal(needsScreen(goal), true, goal);
   for (const goal of ['打開小畫家', '在記事本輸入「怎麼畫貓」', '讀出 Excel 的合計', 'Type hello in Notepad', '用小算盤算 128 × 46']) assert.equal(needsScreen(goal), false, goal);
+});
+
+test('a program that is only mentioned is not mistaken for the app to operate', () => {
+  assert.deepEqual(namedApps('打開終端幫我檢測cua-driver 版本號', windows).map(a => a.app), ['windowsterminal']);
+  assert.deepEqual(namedApps('打開終端機', windows).map(a => a.app), ['windowsterminal']);
+});
+
+test('the cursor layer of the driver and SkyPilot itself are never offered as windows', async () => {
+  const row = (app_name, title) => ({ pid: 77, window_id: 5, app_name, title, is_on_screen: true, minimized: false, z_index: 1 });
+  const driver = new Driver();
+  driver.call = async () => ({ structuredContent: { windows: [row('cua-driver.exe', 'Cua cursor'), row('electron.exe', 'SkyPilot'), row('electron.exe', 'My editor'), row('Notepad.exe', 'a.txt')] } });
+  assert.deepEqual((await driver.windows(never)).map(w => w.title), ['My editor', 'a.txt']);
 });
