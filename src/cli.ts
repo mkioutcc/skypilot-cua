@@ -12,7 +12,8 @@ import { version } from './version.js';
 const help = `SkyPilot ${version} • talk to your computer, watch it work
 
   skypilot app                         Open the desktop app (Windows)
-  skypilot setup                       Add SkyPilot to your coding agents
+  skypilot setup --harness pi          Add the MCP server and Skill to Pi
+  skypilot uninstall --harness pi      Remove Pi’s integration, not the app
   skypilot doctor                      Check driver, model and app without capturing a screen
   skypilot run "Read the result in Excel"
   skypilot run --app Notepad "Type Hello"
@@ -20,8 +21,10 @@ const help = `SkyPilot ${version} • talk to your computer, watch it work
   skypilot mcp                         Start the MCP server over stdio
 
 App:     --background starts it in the notification area, --quit closes it
-Setup:   --harness pi,claude,codex,droid,cursor,opencode,antigravity
-         --dry-run (preview only), --mcp-only or --skill-only, --update-skill
+Setup and uninstall require --harness: pi, claude, codex, droid, cursor, opencode, antigravity
+         Use --harness pi,claude to select both. Preview with --dry-run.
+         --mcp-only or --skill-only limits changes. --update-skill is for setup only.
+         All except Claude Code share ~/.agents/skills/skypilot. The last uninstall removes it.
 Targets: name an app in your task or use --app NAME [--title TEXT].
          --pid N or --target name=PID pins a process (plan only unless --execute).
 Model:   SKYPILOT_MODEL, SKYPILOT_BASE_URL and SKYPILOT_API_KEY
@@ -88,10 +91,11 @@ async function main() {
   const { values, positionals: [command, ...args] } = argumentsFromHost();
   if (values.version) return console.log(version);
   if (values.help || !command || command === 'help') return console.log(help);
-  if (command === 'setup') {
-    if (args.length) throw new AgentError('Use skypilot setup --harness pi,claude to specify clients.');
+  if (command === 'setup' || command === 'uninstall') {
+    if (args.length) throw new AgentError(`Use skypilot ${command} --harness pi to select Pi.`);
     const { setup } = await import('./setup.js');
-    await setup(values);
+    await setup(command, values);
+    if (command === 'uninstall') return;
     // Tasks from agents then start at once instead of waiting for a download.
     if (process.platform === 'win32' && !values['dry-run'] && !values['skill-only'] && process.env.SKYPILOT_HEADLESS !== '1') await ensureApp();
     return;

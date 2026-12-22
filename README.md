@@ -17,10 +17,14 @@ SkyPilot 是開源的桌面代理，架在 [Cua Driver](https://github.com/trycu
 需要 Windows 10 或 11、[Node.js 24 以上](https://nodejs.org/)、[Git](https://git-scm.com/downloads) 和 [Cua Driver](https://cua.ai/docs/cua-driver)（已驗證 0.83.0）。在 PowerShell 執行：
 
 ```powershell
-$package = npm pack github:mkioutcc/skypilot-cua --silent
-npm install -g ".\$package"
-skypilot app
+$package = npm pack github:mkioutcc/skypilot-cua --allow-git=all --loglevel=error
+if ($LASTEXITCODE -eq 0 -and $package) {
+    npm install -g ".\$package"
+    if ($LASTEXITCODE -eq 0) { skypilot app }
+}
 ```
+
+npm 12 預設不允許從 Git 下載套件。`--allow-git=all` 只對這次打包生效，不會修改全域設定。
 
 第一次執行會下載約 140 MB 的執行環境。之後可以從開始功能表開啟 SkyPilot。
 
@@ -73,11 +77,26 @@ skypilot app
 
 ## 交給其他 AI 工具使用
 
-```powershell
-skypilot setup
-```
+只想用桌面程式可以跳過這一步。要讓 AI 工具使用 SkyPilot，**只執行你要用的那一列**。安裝與解除安裝都必須指定 `--harness`，省略時不會修改任何設定。
 
-這會在已安裝的工具中加入 SkyPilot 的 MCP 與 [Skill](skills/skypilot/SKILL.md)，不會寫入金鑰。Pi 輸入 `/reload` 即可使用，其他工具請重新啟動。接著可以說：
+- **MCP**：只在指定工具註冊 SkyPilot，不會寫入金鑰。
+- **[Skill](skills/skypilot/SKILL.md)**：Pi、Codex、Droid、Cursor、OpenCode 和 Antigravity 共用一份 `~/.agents/skills/skypilot/SKILL.md`。Claude Code 另用 `~/.claude/skills/skypilot/SKILL.md`（可用 `CLAUDE_CONFIG_DIR` 更改根目錄）。
+
+其他支援共用目錄的工具即使沒有註冊 MCP，也可能看見 Skill。若不想新增共用 Skill，請只安裝 MCP，例如 `skypilot setup --harness pi --mcp-only`。
+
+| 工具 | 安裝 | 解除安裝 |
+| --- | --- | --- |
+| Pi | `skypilot setup --harness pi` | `skypilot uninstall --harness pi` |
+| Claude Code | `skypilot setup --harness claude` | `skypilot uninstall --harness claude` |
+| Codex | `skypilot setup --harness codex` | `skypilot uninstall --harness codex` |
+| Droid | `skypilot setup --harness droid` | `skypilot uninstall --harness droid` |
+| Cursor | `skypilot setup --harness cursor` | `skypilot uninstall --harness cursor` |
+| OpenCode | `skypilot setup --harness opencode` | `skypilot uninstall --harness opencode` |
+| Antigravity | `skypilot setup --harness antigravity` | `skypilot uninstall --harness antigravity` |
+
+解除安裝會移除指定工具的 MCP，保留桌面程式和 CLI。共用 Skill 會保留到最後一個透過 `setup` 安裝它的工具解除安裝為止。例如 Pi 和 Codex 都裝了 SkyPilot，移除 Pi 時會保留共用 Skill，之後移除 Codex 才會刪除。Claude Code 的 Skill 獨立管理。遇到自訂的同名 MCP 或 Skill 時，指令不會直接刪除。
+
+變更後，在 Pi 輸入 `/reload`，其他工具請重新啟動。安裝後可以說：
 
 > 用 SkyPilot 在前景操作小畫家，畫一隻坐著的貓，不要存檔。
 
@@ -93,11 +112,15 @@ SkyPilot 會把結果和證據，或無法繼續的原因，交給派工的 AI�
 
 | 需求 | 指令 |
 | --- | --- |
-| 先看會修改哪些檔案 | `skypilot setup --dry-run` |
-| 只設定特定工具 | `skypilot setup --harness pi,claude` |
-| 升級後更新 Skill | `skypilot setup --update-skill` |
+| 預覽 Pi 的安裝變更 | `skypilot setup --harness pi --dry-run` |
+| 預覽 Pi 的移除變更 | `skypilot uninstall --harness pi --dry-run` |
+| 透過 Pi 更新共用 Skill（會覆寫共用內容） | `skypilot setup --harness pi --skill-only --update-skill` |
+| 只移除 Pi 的 MCP，保留 Skill | `skypilot uninstall --harness pi --mcp-only` |
+| 同時安裝到 Pi 和 Claude Code | `skypilot setup --harness pi,claude` |
 
-支援 `pi`、`claude`、`codex`、`droid`、`cursor`、`opencode`、`antigravity`。其他 MCP 客戶端請將命令設為 `skypilot`，參數設為 `mcp`。
+安裝和解除安裝都能加上 `--mcp-only` 或 `--skill-only`。其他 MCP 客戶端請將命令設為 `skypilot`，參數設為 `mcp`。
+
+**從舊版升級：** 逐一對要保留的工具重新執行上表的安裝指令。SkyPilot 會將指定工具未修改的舊版 Skill 改為共用，不會清理其他工具的目錄。可先加上 `--dry-run` 預覽。
 
 不開聊天工具也能執行：
 
@@ -131,7 +154,7 @@ skypilot stop
 
 **升級。** 先執行 `skypilot app --quit`，再重複安裝步驟。
 
-**移除。** 執行 `skypilot app --quit` 和 `npm uninstall -g skypilot-cua`，然後刪除 `%USERPROFILE%\.skypilot`，以及開始功能表中的 SkyPilot。
+**移除整個 SkyPilot。** 先按上表逐一解除已安裝的 AI 工具整合，再執行 `skypilot app --quit` 和 `npm uninstall -g skypilot-cua`，然後刪除 `%USERPROFILE%\.skypilot`，以及開始功能表中的 SkyPilot。
 
 ## 授權
 

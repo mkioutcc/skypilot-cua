@@ -7,7 +7,7 @@ compatibility: SkyPilot, Cua Driver and a configured vision model
 
 # SkyPilot
 
-Use the connected `skypilot` server. Tool names may have a client prefix such as `mcp__skypilot__`. If it is missing, check the client's MCP list, run `skypilot doctor`, and reload the client after `skypilot setup`. Never print credentials.
+Use the connected `skypilot` server. Tool names may have a client prefix such as `mcp__skypilot__`. If it is missing, check the client's MCP list, run `skypilot doctor`, and reload the client after the user runs `skypilot setup --harness <client>` for that client. Never print credentials.
 
 ## Delegate a task
 
