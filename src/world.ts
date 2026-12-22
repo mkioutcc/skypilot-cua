@@ -1,5 +1,6 @@
 import type { Guidance, Input } from './contract.js';
 import type { Control } from './controls.js';
+import type { Query, TerminalResult } from './terminal.js';
 import type { NavigationMap } from './navigation.js';
 import type { Frame, Grid } from './view.js';
 
@@ -22,6 +23,12 @@ export interface Surface {
   counters?(): { captures: number; reusedFrames: number; accessibilityMs: number; decodeMs: number };
   /** How the view looks right now, without a new image for the model. */
   peek(signal: AbortSignal): Promise<Grid>;
+  /** Single command in an already connected, window-bound terminal only. */
+  terminal?(query: Query, signal: AbortSignal, submitted: () => void, focus: (active: boolean) => void): Promise<TerminalResult>;
+  /** Wake a read-only condition check on a repaint, with a bounded polling fallback. */
+  waitForChange?(ms: number, signal: AbortSignal): Promise<boolean>;
+  /** A single guarded background write. Never fallback to typing after a partial receipt. */
+  fill?(target: Control, value: string, signal: AbortSignal, receipt: AbortSignal): Promise<void>;
   /** Throws Changed if the target no longer looks like it did in that frame. */
   perform(step: Input, signal: AbortSignal, learned?: boolean, target?: Control, receipt?: AbortSignal): Promise<void>;
   /** Optional, scoped to the already selected window. No step means re-observe only. */

@@ -1,6 +1,7 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { z } from 'zod';
 import { AgentError, pidSchema, StepError, type App, type Targets } from './contract.js';
+import { diagnostics, nativeConsole, webRemote } from './terminal.js';
 import { Driver, LiveWindow, type WindowInfo } from './cua.js';
 import type { Surface, World } from './world.js';
 
@@ -60,8 +61,15 @@ export function namedApps(goal: string, windows: WindowInfo[]): App[] {
   const text = withoutQuotes(goal);
   const candidates = new Set([...families, ...windows.map(w => family(windowName(w))).filter(f => f.names[0])]);
   const unique = new Map(Array.from(candidates, f => [f.names[0], f]));
-  return Array.from(unique.values(), f => ({ app: f.names[0], index: Math.min(...f.names.map(name => position(text, name)).filter(i => i >= 0)) }))
-    .filter(entry => Number.isFinite(entry.index)).sort((a, b) => a.index - b.index).map(({ app }) => ({ app }));
+  const matches = Array.from(unique.values(), f => ({ app: f.names[0], index: Math.min(...f.names.map(name => position(text, name)).filter(i => i >= 0)) }))
+    .filter(entry => Number.isFinite(entry.index) && !(nativeConsole(entry.app) && webRemote(text)))
+    .sort((a, b) => a.index - b.index).map(({ app }) => ({ app }));
+  if (!webRemote(text) || !diagnostics(text)) return matches;
+  // A terminal mentioned inside a guest is not a request to open a local shell.
+  // Only infer a browser from a single existing, explicitly remote-looking title.
+  const remotes = windows.filter(w => /^(chrome|msedge|firefox|brave|mstsc|msrdc|opera|vivaldi)$/.test(windowName(w)) &&
+    (webRemote(w.title) || /^(mstsc|msrdc)$/.test(windowName(w))) && (!matches.length || matches.some(m => windowName(w) === m.app)));
+  return remotes.length === 1 && matches.length <= 1 ? [{ app: windowName(remotes[0]!), title: remotes[0]!.title }] : matches;
 }
 
 /** The window the user most likely means: the named document, otherwise the one in front. */
@@ -70,6 +78,11 @@ export function pickWindow({ app, title }: App, goal: string, windows: WindowInf
   const matched = windows.filter(w => names.includes(windowName(w)) && (!title || normalize(w.title).includes(normalize(title))));
   const exact = title && matched.find(w => normalize(w.title) === normalize(title));
   const mentioned = matched.filter(w => normalize(goal).includes(normalize(w.title)) && !names.includes(normalize(w.title)));
+  if (matched.length > 1 && diagnostics(goal, names[0])) {
+    if (exact && matched.filter(w => normalize(w.title) === normalize(exact.title)).length === 1) return exact;
+    if (mentioned.length === 1) return mentioned[0];
+    throw new AgentError('Several terminal windows match. Specify the window title of the connected session.');
+  }
   const front = matched.toSorted((a, b) => Number(a.minimized) - Number(b.minimized) || (b.z_index ?? 0) - (a.z_index ?? 0));
   return exact || (mentioned.length === 1 ? mentioned[0] : undefined) || front[0];
 }
@@ -111,11 +124,17 @@ export class Apps {
     const wanted = { app, title: options.title };
     const before = await this.driver.windows(signal);
     const key = family(app).names[0] ?? app;
+    if (webRemote(options.goal) && diagnostics(options.goal, key) && nativeConsole(key)) {
+      throw new AgentError('Select the browser or remote desktop window, not the local terminal.');
+    }
     const ready = options.fresh && before.find(w => w.window_id === this.ready.get(key));
     if (options.fresh) this.ready.delete(key);
     if (ready) return ready;
     const open = pickWindow(wanted, options.goal, before);
     if (open && !options.fresh) return open;
+    if (diagnostics(options.goal, key)) {
+      throw new AgentError('Select an already connected terminal or browser window by title. A new session was not opened.');
+    }
     if (!options.launch || options.title) throw new AgentError(`No open window matches ${app}${options.title ? ` with the title ${options.title}` : ''}.`);
     const pid = await this.launch(app, signal);
     const known = new Set(before.map(w => w.window_id));
@@ -176,22 +195,24 @@ export class WindowWorld implements World {
     }
   }
 
-  private async add({ app_name, pid, window_id: window, minimized }: WindowInfo, signal: AbortSignal) {
+  private async add({ app_name, pid, window_id: window, minimized, title }: WindowInfo, signal: AbortSignal) {
     if (minimized && this.options.wake) {
       this.options.wake(window);
       await delay(350, undefined, { signal });
     }
-    const alias = await this.connect(appName(app_name), { pid, window }, signal);
+    const alias = await this.connect(appName(app_name), { pid, window, title }, signal);
     return alias;
   }
 
-  private async connect(name: string, source: { pid: number; window?: number }, signal: AbortSignal) {
+  private async connect(name: string, source: { pid: number; window?: number; title?: string }, signal: AbortSignal) {
     for (const [alias, known] of this.sources) if (known.window !== undefined && known.window === source.window) return alias;
     const safe = name.replace(/[^a-zA-Z0-9_-]+/g, '_').slice(0, 26);
     const base = /^[a-zA-Z]/.test(safe) ? safe : 'app';
     let alias = base;
     for (let i = 2; this.views.has(alias); i++) alias = `${base}_${i}`;
-    const view = new LiveWindow({ ...source, foreground: this.options.foreground, driver: this.apps?.driver, auto: this.options.auto });
+    const terminal = !!this.apps && diagnostics(this.goal, name);
+    const view = new LiveWindow({ ...source, foreground: !terminal && this.options.foreground, driver: this.apps?.driver,
+      auto: this.options.auto || (terminal && this.options.foreground && this.options.launch) });
     await view.connect(signal);
     this.views.set(alias, view);
     this.sources.set(alias, { window: source.window, view });

@@ -32,18 +32,18 @@ export class Navigation {
   private known?: Route;
   private owners?: string[];
 
-  private constructor(private memory: Memory, private map: NavigationMap, private goal: string, private instructions: string) {
-    this.key = memory.key(map.scope, map.state, goal, instructions);
+  private constructor(private memory: Memory, private map: NavigationMap, private goal: string, private instructions: string, private form?: string[]) {
+    this.key = form ? memory.key('form-v1', map.scope, map.state, form, instructions) : memory.key(map.scope, map.state, goal, instructions);
     this.known = memory.lookup(this.key);
   }
 
-  static async start(surface: Surface, frame: Frame, goal: string, instructions: string, signal: AbortSignal) {
+  static async start(surface: Surface, frame: Frame, goal: string, instructions: string, signal: AbortSignal, form?: string[]) {
     if (!surface.navigation) return;
     const memory = Memory.enabled();
     if (!memory) return;
     try {
       const map = await surface.navigation(frame, signal);
-      if (map) return new Navigation(memory, map, goal, instructions);
+      if (map) return new Navigation(memory, map, goal, instructions, form);
     } catch (error) { memory.close(); throw error; }
     memory.close();
   }
@@ -51,10 +51,13 @@ export class Navigation {
   private state(map: NavigationMap) { return this.memory.key(map.state, this.instructions); }
   private id(item: Landmark) { return this.memory.key(item.id); }
 
+  /** The only learned part of a form is its navigation prefix, never the values. */
+  get atForm() { return !!this.form && !this.retired && this.known?.length === this.path.length && this.memory.current(); }
+
   /** A different request never auto-plays. The model must explicitly request
    * an endpoint named by the user. Prefer fewer hops, then more proven routes. */
   routeTo(label: string) {
-    if (this.retired || this.known || this.path.length || !label.trim() || !this.goal.includes(label) || !this.memory.current()) {
+    if (this.retired || this.form || this.known || this.path.length || !label.trim() || !this.goal.includes(label) || !this.memory.current()) {
       throw new StepError('No eligible route. Use the current view.');
     }
     const graph = this.memory.graph(this.map.app);
@@ -114,14 +117,14 @@ export class Navigation {
     return 'verified';
   }
 
-  cancel() {
-    if (!this.retired && this.known) this.memory.feedback(this.owners?.[this.path.length] ?? this.key, false);
+  cancel(failed = true) {
+    if (failed && !this.retired && this.known) this.memory.feedback(this.owners?.[this.path.length] ?? this.key, false);
     this.retired = true;
   }
 
-  finish(success: boolean) {
+  finish(success: boolean, verifiedForm = false) {
     try {
-      if (this.retired || !success || !this.path.length) return false;
+      if (this.retired || !success || !this.path.length || (this.form && !verifiedForm)) return false;
       if (this.known) {
         for (const key of new Set(this.owners ?? [this.key])) this.memory.feedback(key, this.path.length === this.known.length);
         return false;

@@ -9,6 +9,7 @@ import { doubleEscape, Hand } from '../hand.js';
 import type { Message } from '../model.js';
 import type { Preferences } from '../preferences.js';
 import { Session, type Result } from '../session.js';
+import { diagnostics } from '../terminal.js';
 import { Apps, namedApps, needsScreen, WindowWorld } from '../targets.js';
 import { desktopReachable, device, foreground, raise, refusesInput, windowAt, windowExists, windowRect, wake } from '../win32.js';
 import type { Stage, World } from '../world.js';
@@ -157,6 +158,12 @@ export class Conductor {
 
   private async arrive({ goal, apps: named, foreground: visible, backgroundOnly, plan, speaking }: Request, signal: AbortSignal): Promise<World> {
     const apps = new Apps(this.driver);
+    if (!speaking && diagnostics(goal, named?.[0]?.app)) {
+      const targets = named?.length ? named : namedApps(goal, await this.driver.windows(signal));
+      if (targets.length !== 1) throw new AgentError('Specify the connected terminal or browser and its window title.');
+      return WindowWorld.forApps(apps, goal, targets, { launch: false, wake,
+        auto: !plan && !backgroundOnly && { hand: this.hand, shield: this.body.shell.shield } }, signal);
+    }
     if (visible) {
       for (const wanted of named?.toReversed() ?? []) {
         const window = await apps.prepare(wanted, goal, !plan, signal);

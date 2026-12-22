@@ -1,13 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm, readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { withPanel } from './fixture.mjs';
 import { once } from 'node:events';
 import { WebSocketServer } from 'ws';
 import { invoke, withMcp } from './client.mjs';
-import { stream, told, withRouter } from './router.mjs';
+import { complete, stream, told, withRouter } from './router.mjs';
 
 const windows = { skip: process.platform !== 'win32', timeout: 60000 };
 const done = { done: 'checked', proof: 'visible result' };
@@ -80,9 +80,36 @@ test('only a whole, unambiguous tab instruction gets a local first action', wind
     ['normal','只說明怎麼切換到「Details」分頁。',false], ['duplicate','Select "Overview" tab',false],
   ]) await run(t,layout,goal,()=>done,(r,events,requests)=>{
     assert.equal(r.kind,'done');
-    assert.equal(requests.length,1);
+    assert.equal(requests.length,direct?0:1);
+    assert.equal(r.metrics.localCompletions,Number(direct));
     assert.deepEqual(events,direct?['tab Details']:[]);
     assert.equal(r.metrics.directSteps,Number(direct));
+  });
+});
+
+test('multiple exact tab switches verify locally and reject a partially matching request', windows, async t => {
+  for (const [goal, expected] of [['依序切換到「Overview」、「Details」分頁。', ['tab Overview','tab Details']],
+    ['依序切換到「Overview」、「Details」分頁，再列出結果', []]]) {
+    await run(t,'moved',goal,()=>done,(r,events,requests)=>{
+      assert.deepEqual(events,expected);
+      assert.equal(requests.length,expected.length?0:1);
+      assert.equal(r.metrics.directSteps,expected.length);
+    });
+  }
+});
+
+test('cursor moves already received together share one lease; no waiting for another delta', windows, async t => {
+  const home=await mkdtemp(join(tmpdir(),'sky-chords-'));
+  t.after(()=>rm(home,{recursive:true,force:true}));
+  await withPanel(async ({events})=>{
+    await withRouter((res,n)=>res.end(JSON.stringify(complete(n===1?[{key:'ctrl+home'},{key:'shift+end'}]:[done]))),async env=>{
+      const proc=await invoke(['run','--app','SkyPilotFixture','Select the first line'],{...env,SKYPILOT_HOME:home});
+      const r=JSON.parse(proc.output);
+      assert.equal(r.kind,'done',proc.output);
+      assert.equal(r.metrics.foregroundLoans,1);
+      assert.equal(r.metrics.batchedKeys,2);
+      assert.deepEqual(events.filter(e=>e.startsWith('move ')),['move Home','move End']);
+    });
   });
 });
 
@@ -110,6 +137,54 @@ test('a flow fills only a named field with a literal from this request, never a 
         assert.equal(r.metrics.flowSteps,2);
       } else assert.deepEqual(events,[]);
     });
+  }
+});
+
+test('a form can wait for a late field but never writes into a protected or occupied field', windows, async t=>{
+  const goal='Fill "City" with "Taipei" and "District" with "Beitou".';
+  const flow=[{select:'Overview'},{field:'City',text:'Taipei'},{field:'District',text:'Beitou'}];
+  for(const mode of ['Slow','Never','Password','Duplicate','Prefilled','Reject','Wrong']) {
+    const attempt = mode==='Wrong' ? [flow[0],flow[1],{field:'District',text:'Taipei'}] : flow;
+    await run(t,'profile'+mode,goal,n=>n===1?{flow:attempt}:{ask:'Unconfirmed'},(result,events,requests)=>{
+      assert.equal(result.kind,mode==='Slow'?'done':'blocked',JSON.stringify({result,events}));
+      assert.equal(result.metrics.foregroundLoans,0);
+      if(mode==='Slow') {
+        assert.deepEqual(events,['tab Overview','city Taipei','district Beitou']);
+        assert.equal(result.metrics.verifiedFields,2);
+        assert.ok(result.metrics.conditionWaits>=1);
+        assert.equal(requests.length,1);
+      }else if(mode==='Never')assert.deepEqual(events,['tab Overview','city Taipei']);
+      else if(mode==='Reject')assert.deepEqual(events,['tab Overview','city Tai']);
+      else assert.deepEqual(events,mode==='Wrong'?[]:['tab Overview']);
+    });
+  }
+});
+
+test('a remembered path reaches the same form for a new literal, then forget removes the shortcut', windows, async t=>{
+  const home=await mkdtemp(join(tmpdir(),'sky-form-'));
+  t.after(()=>rm(home,{recursive:true,force:true}));
+  const env={SKYPILOT_HOME:home};
+  assert.equal((await invoke(['memory','on'],env)).code,0);
+  for(const [i,text] of ['Alpha123','Beta456','Gamma789'].entries()) {
+    if(i===2) {
+      const disk=await readFile(join(home,'navigation.sqlite'));
+      assert.doesNotMatch(disk.toString(),/Alpha123|Beta456|Overview|City|disposable test/);
+      const row=JSON.parse((await invoke(['memory','list'],env)).output).routes[0];
+      assert.equal(row.steps,1);
+      assert.equal(row.uses,1);
+      assert.equal((await invoke(['memory','forget',String(row.id)],env)).code,0);
+    }
+    await withPanel(async ({events})=>{
+      await withRouter((res,n)=>stream(res,[n===1?{flow:[{select:'Overview'},{field:'City',text}]}:{ask:'Unexpected'}]),async (model,requests)=>{
+        const goal='在「City」欄位輸入「'+text+'」。';
+        const proc=await invoke(['run','--background','--app','SkyPilotFixture',goal],{...model,...env});
+        const r=JSON.parse(proc.output);
+        assert.equal(r.kind,'done',proc.output);
+        assert.deepEqual(events.slice(1),['tab Overview','city '+text]);
+        assert.equal(requests.length,i===1?0:1);
+        assert.equal(r.metrics.reusedSteps,i===1?1:0);
+      });
+    },'profile');
   }
 });
 

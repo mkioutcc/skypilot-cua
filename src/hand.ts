@@ -13,6 +13,8 @@ export interface Device {
   wheel(amount: number, horizontal: boolean): void;
   key(name: string, down: boolean): void;
   text(text: string): void;
+  modifiersHeld?(): boolean;
+  printable?(char: string): Chord | undefined;
   /** Milliseconds since the last input of any origin. */
   idle(): number;
   /** Whether any key or button went down since the last call. */
@@ -269,6 +271,30 @@ export class Hand {
       await delay(14, undefined, { signal });
     }
     await this.rest(signal);
+  }
+
+  /** A web RDP guest typically listens to KeyboardEvent.code, not VK_PACKET.
+   * Preflight the whole alphabet before the first key. Never paste or append Return. */
+  async terminalLine(text: string, signal: AbortSignal, unicode: boolean) {
+    this.checkKeyboard();
+    if (unicode) return this.type(text, signal);
+    const keys = Array.from(text, c => this.device.printable?.(c));
+    if (keys.some(k => !k)) throw new Changed('The active keyboard layout cannot safely type this command.');
+    for (const item of keys) {
+      signal.throwIfAborted();
+      this.checkKeyboard();
+      await this.holding(item!.hold, async () => {
+        this.down(item!.key);
+        this.up(item!.key);
+      });
+      await delay(this.pace === 'fast' ? 5 : this.pace === 'balanced' ? 12 : 28, undefined, { signal });
+    }
+    await this.arrived();
+  }
+
+  checkKeyboard() {
+    if (this.touched || this.device.modifiersHeld?.()) throw new Changed('Keyboard activity interrupted the command.');
+    this.checkFocus();
   }
 
   async type(text: string, signal: AbortSignal) {

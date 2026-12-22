@@ -15,6 +15,7 @@ const GetSystemMetrics = user32.func('int __stdcall GetSystemMetrics(int index)'
 const GetLastInputInfo = user32.func('bool __stdcall GetLastInputInfo(_Inout_ SkyLastInput *info)');
 const GetTickCount = kernel32.func('uint32 __stdcall GetTickCount()');
 const GetAsyncKeyState = user32.func('int16 __stdcall GetAsyncKeyState(int key)');
+const GetKeyState = user32.func('int16 __stdcall GetKeyState(int key)');
 const VkKeyScanW = user32.func('int16 __stdcall VkKeyScanW(uint16 character)');
 const MapVirtualKeyW = user32.func('uint32 __stdcall MapVirtualKeyW(uint32 code, uint32 type)');
 const WindowFromPoint = user32.func('intptr_t __stdcall WindowFromPoint(SkyPoint point)');
@@ -107,6 +108,15 @@ export const device: Device = {
   key(name, down) {
     const code = virtualKey(name);
     if (code) send(keyboard(code, Number(MapVirtualKeyW(code, 0)), (extended.has(code) ? 1 : 0) | (down ? 0 : 2)));
+  },
+  modifiersHeld() {
+    return [0x10,0x11,0x12,0x5b,0x5c].some(vk => (Number(GetAsyncKeyState(vk)) & 0x8000) !== 0);
+  },
+  printable(char) {
+    if (!/^[ -~]$/.test(char) || (Number(GetKeyState(0x14)) & 1)) return;
+    const key = Number(VkKeyScanW(char.charCodeAt(0)));
+    if (key < 0 || key >> 8 > 1 || (key & 0xff) !== virtualKey(char)) return;
+    return { key: char, hold: key >> 8 ? ['shift'] : [] };
   },
   text(text) {
     const inputs: Buffer[] = [];

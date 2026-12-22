@@ -1,11 +1,13 @@
 import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { createInterface } from 'node:readline';
 import { join } from 'node:path';
 import { z } from 'zod';
 import type { Frame } from './view.js';
 
 // Use the inbox WinRT OCR language packs. The script is constant: image bytes go only
 // to stdin, never to the command line, logs, clipboard or temporary files.
-const recognize = `
+const winrt = `
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Runtime.WindowsRuntime
 [void][Windows.Storage.Streams.InMemoryRandomAccessStream, Windows.Storage.Streams, ContentType=WindowsRuntime]
@@ -16,39 +18,124 @@ function WaitResult($op, $kind) {
   $task = $asTask.MakeGenericMethod($kind).Invoke($null, @($op))
   $task.GetAwaiter().GetResult()
 }
-$stream = New-Object Windows.Storage.Streams.InMemoryRandomAccessStream
-$out = [System.IO.WindowsRuntimeStreamExtensions]::AsStreamForWrite($stream)
-[Console]::OpenStandardInput().CopyTo($out)
+`;
+const decode = `
 $out.Flush()
 $stream.Seek(0)
 $decoder = WaitResult ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
 $bitmap = WaitResult ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
 $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()
 $result = WaitResult ($engine.RecognizeAsync($bitmap)) ([Windows.Media.Ocr.OcrResult])
-[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
-ConvertTo-Json -Compress -InputObject @($result.Lines | ForEach-Object { $_.Text })
 `;
 
-/** Optional independent readback, not a background screenshot loop. */
-export async function readLines(frame: Pick<Frame, 'data'>, signal: AbortSignal): Promise<string[]> {
-  if (!process.env.SystemRoot || process.platform !== 'win32' || frame.data.length > 16e6) return [];
+const visibleLine = String.raw`
+$ErrorActionPreference='Stop'
+Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
+$id=[long]$request.window
+$root=[Windows.Automation.AutomationElement]::FromHandle([intptr]$id)
+$filter=[Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::IsTextPatternAvailableProperty,$true)
+$docs=@($root.FindAll([Windows.Automation.TreeScope]::Descendants,$filter) | Where-Object { $_.Current.ControlType -eq [Windows.Automation.ControlType]::Document -and !$_.Current.IsOffscreen -and !$_.Current.IsPassword })
+if ($docs.Count -ne 1) { throw 'unavailable' }
+$pattern=$docs[0].GetCurrentPattern([Windows.Automation.TextPattern]::Pattern)
+$visible=$pattern.GetVisibleRanges()
+if ($visible.Count -ne 1) { throw 'unavailable' }
+$text=$visible[0].GetText(-1).TrimEnd()
+$line=($text -split '[\r\n]+')[-1].TrimEnd()
+if (!$line -or $line.Length -gt 320) { throw 'unavailable' }
+[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)
+return $line
+`;
+
+// One short-lived worker per terminal transaction. No network, files, clipboard,
+// shell interpolation or command data. The worker sees only a bound HWND or PNG.
+const reader = `
+$ErrorActionPreference='Stop'
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+function Visible-Line {
+${visibleLine}
+}
+function Image-Lines {
+${winrt}
+$stream = New-Object Windows.Storage.Streams.InMemoryRandomAccessStream
+$out = [System.IO.WindowsRuntimeStreamExtensions]::AsStreamForWrite($stream)
+try {
+  if ($request.full) {
+    $bytes=[Convert]::FromBase64String($request.image)
+    $out.Write($bytes,0,$bytes.Length)
+  } else {
+Add-Type -AssemblyName System.Drawing
+$inputBuffer = [IO.MemoryStream]::new([Convert]::FromBase64String($request.image))
+$source = [Drawing.Bitmap]::new($inputBuffer)
+if ($request.area) {
+  $r=$request.area
+  $rect=[Drawing.Rectangle]::new($r[0],$r[1],($r[2]-$r[0]),($r[3]-$r[1]))
+  $part=$source.Clone($rect,$source.PixelFormat)
+  $source.Dispose()
+  $source=$part
+}
+$size = [Math]::Min(2, [Math]::Floor([Windows.Media.Ocr.OcrEngine]::MaxImageDimension / [Math]::Max($source.Width, $source.Height)))
+if ($size -lt 1) { throw 'oversize' }
+$img = [Drawing.Bitmap]::new($source, $source.Width * $size, $source.Height * $size)
+$img.Save($out, [Drawing.Imaging.ImageFormat]::Png)
+  }
+${decode}
+if ($request.full) { return $result.Lines | ForEach-Object { $_.Text } }
+$last = @($result.Lines | ForEach-Object { $_.Text } | Select-Object -Last 1)
+[void][Windows.Globalization.Language, Windows.Globalization, ContentType=WindowsRuntime]
+$english = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage([Windows.Globalization.Language]::new('en-US'))
+if ($english) {
+  $alt = WaitResult ($english.RecognizeAsync($bitmap)) ([Windows.Media.Ocr.OcrResult])
+  $last += @($alt.Lines | ForEach-Object { $_.Text } | Select-Object -Last 1)
+}
+
+return $last
+} finally {
+  foreach ($item in @($bitmap,$img,$source,$inputBuffer,$out,$stream)) { if ($item -is [IDisposable]) { $item.Dispose() } }
+}
+}
+while ($null -ne ($data=[Console]::ReadLine())) {
+  try {
+    $request=ConvertFrom-Json -InputObject $data
+    $lines=if ($request.window) { Visible-Line } else { Image-Lines }
+    [Console]::WriteLine((ConvertTo-Json -Compress -InputObject @($lines)))
+  } catch { [Console]::WriteLine('[]') }
+}
+`;
+
+type Read = { window: number } | { image: string; full?: boolean; area?: number[] };
+
+export function lineReader(signal: AbortSignal) {
   signal.throwIfAborted();
+  if (!process.env.SystemRoot || process.platform !== 'win32') return;
   const exe = join(process.env.SystemRoot, 'System32/WindowsPowerShell/v1.0/powershell.exe');
-  const data = await new Promise<string>(resolve => {
-    const child = spawn(exe, ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', recognize], {
-      windowsHide: true, stdio: ['pipe','pipe','ignore'], signal, timeout: 2500,
-    });
-    let output = '';
-    child.stdout.setEncoding('utf8').on('data', chunk => {
-      output += chunk;
-      if (output.length > 65536) child.kill();
-    });
-    child.stdin.on('error', () => {});
-    child.on('error', () => resolve(''));
-    child.on('close', code => resolve(code === 0 ? output : ''));
-    child.stdin.end(Buffer.from(frame.data, 'base64'));
+  const child = spawn(exe, ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', reader], {
+    windowsHide: true, stdio: ['pipe','pipe','ignore'], signal, timeout: 24000,
   });
-  signal.throwIfAborted();
-  try { return z.array(z.string()).parse(JSON.parse(data)); }
-  catch { return []; }
+  const lines = createInterface({ input: child.stdout });
+  const close = () => { lines.close(); if (child.exitCode === null && !child.killed) child.kill(); };
+  child.on('error', close);
+  child.stdin.on('error', close);
+  return { close, async read(data: Read): Promise<string[]> {
+    signal.throwIfAborted();
+    if (child.killed || child.exitCode !== null || ('image' in data && data.image.length > 16e6)) return [];
+    try {
+      const deadline = AbortSignal.any([signal, AbortSignal.timeout(2500)]);
+      const response = once(lines, 'line', { signal: deadline });
+      child.stdin.write(JSON.stringify(data) + '\n');
+      const [raw] = await response;
+      if (typeof raw === 'string' && raw.length < 65536) return z.array(z.string()).parse(JSON.parse(raw));
+    } catch {
+      // Never consume a late reply as evidence for another frame.
+      close();
+      signal.throwIfAborted();
+    }
+    return [];
+  } };
+}
+
+export async function readLines(frame: Pick<Frame, 'data'>, signal: AbortSignal): Promise<string[]> {
+  const worker = lineReader(signal);
+  if (!worker) return [];
+  try { return await worker.read({ image: frame.data, full: true }); }
+  finally { worker.close(); }
 }

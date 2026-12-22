@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { StepError } from './contract.js';
-import { unique, type Control } from './controls.js';
+import { editOf, unique, type Control } from './controls.js';
+import { literalFields } from './workflow.js';
 import { readLines } from './ocr.js';
 import { identical, type Frame } from './view.js';
 
@@ -11,26 +12,19 @@ const condition = z.union([selection, fill]);
 const flow = z.strictObject({ flow: z.array(condition).min(1).max(6) });
 export type Condition = z.infer<typeof condition>;
 
-/** A strict, whole-request grammar, not fuzzy intent detection. Only window-local
- * tab selection can precede the first cloud call. No buttons, text or partial matches. */
-export function directTab(goal: string, frame: Frame): Condition | undefined {
-  const match = /^(?:switch to|select|open) (?:the )?"([^"\r\n]{1,80})" tab[.!]?$/i.exec(goal) ??
-    /^(?:切換到|切換至|選取|點選|開啟)「([^「」\r\n]{1,80})」(?:分頁|頁籤)[。！]?$/.exec(goal);
-  const label = match?.[1];
-  if (!label) return;
-  const item = unique(frame.controls, label);
-  if (item?.selectable && item.role === 'TabItem' && item.selected === false) return { select: label };
-}
-
 /** Plans are data. No loops, code, arbitrary button presses, key events or stored parameters. */
 export function parseFlow(value: unknown, goal: string) {
   if (!value || typeof value !== 'object' || !('flow' in value)) return;
   const parsed = flow.safeParse(value);
-  if (!parsed.success) throw new StepError('A flow can only select named tabs/tree items, then optionally fill one named field.');
+  if (!parsed.success) throw new StepError('Use at most six named selections and literal field values.');
   const items = parsed.data.flow;
-  for (const [index, item] of items.entries()) {
-    if ('text' in item && (index !== items.length - 1 || !goal.includes(item.text))) {
-      throw new StepError('Only a final field may take literal text from the request.');
+  const fields = items.filter(item => 'text' in item);
+  if (fields.length) {
+    const exact = literalFields(goal);
+    if (items.slice(-fields.length).some(item => !('field' in item)) || (exact ?
+        fields.length !== exact.length || fields.some((f, i) => f.field !== exact[i]?.field || f.text !== exact[i]?.text) :
+        fields.length !== 1 || !goal.includes(fields[0]!.text) || !goal.includes(fields[0]!.field))) {
+      throw new StepError('Finish with the exact fields and values in request order. Never add or change a value.');
     }
   }
   return items;
@@ -42,6 +36,7 @@ export function resolveCondition(step: Condition, frame: Frame) {
   if (!item || (!field && (!item.selectable || item.selected))) {
     throw new StepError('The next flow target is absent, ambiguous or already selected. Replan from the current screenshot.');
   }
+  if (field && !editOf(item)?.matches('')) throw new StepError('The field is not empty or cannot be verified. Do not overwrite it.');
   return field ? { type: step.text, at: { ref: item.ref } } : { click: { ref: item.ref } };
 }
 

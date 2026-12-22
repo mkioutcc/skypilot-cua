@@ -4,7 +4,7 @@ import { z } from 'zod';
 import type { ResponsesSocket } from './socket.js';
 import type { RequestEvent } from './timing.js';
 import type { ModelConfig } from './config.js';
-import { AgentError, StepError } from './contract.js';
+import { AgentError, groupKeys, StepError } from './contract.js';
 
 export type Message = { role: 'user' | 'assistant'; text: string };
 export type Request = { instructions: string; talk: Message[]; image: { data: string; mimeType: string } };
@@ -149,7 +149,7 @@ async function* texts(response: Response) {
 
 /** Yields each JSON object as soon as the model has finished writing it. */
 export async function* think(config: ModelConfig, request: Request, signal: AbortSignal,
-  report?: (event: RequestEvent) => void, socket?: ResponsesSocket): AsyncGenerator<unknown> {
+  report?: (event: RequestEvent) => void, socket?: ResponsesSocket, batchCursor = false): AsyncGenerator<unknown> {
   for (let attempt = 1; ; attempt++) {
     const scanner = new ObjectScanner();
     const deadline = AbortSignal.timeout(90000);
@@ -162,7 +162,8 @@ export async function* think(config: ModelConfig, request: Request, signal: Abor
       let started = false;
       for await (const text of texts(response)) {
         if (!started && text) { started = true; report?.('text'); }
-        for (const value of scanner.push(text)) for (const step of unwrap(value)) {
+        const steps = scanner.push(text).flatMap(unwrap);
+        for (const step of batchCursor ? groupKeys(steps) : steps) {
           count++;
           yield step;
         }

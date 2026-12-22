@@ -2,11 +2,13 @@ import { setTimeout as delay } from 'node:timers/promises';
 import type { ModelConfig } from './config.js';
 import { AgentError, brief, isGuidance, isInput, parseStep, StepError, type Input, type Step } from './contract.js';
 import { think, type Message } from './model.js';
-import { directTab, parseFlow, parseReadback, readNumber, resolveCondition, selected, type Condition, type Readback } from './flow.js';
-import { describe, ground, type Control } from './controls.js';
+import { parseFlow, parseReadback, readNumber, resolveCondition, selected, type Condition, type Readback } from './flow.js';
+import { describe, editOf, ground, unique, type Control } from './controls.js';
+import { exactTask, fieldChanged, fieldMatches, sameWindow } from './workflow.js';
 import { context, trimHistory } from './history.js';
 import { focusImage, type Lens } from './lens.js';
 import type { ResponsesSocket } from './socket.js';
+import { Diagnostics, diagnostics, directQuery, terminalRules, type Query } from './terminal.js';
 import { Timing } from './timing.js';
 import { Navigation } from './navigation.js';
 import { instructions } from './prompt.js';
@@ -45,11 +47,14 @@ export class Session {
   private dispatched = 0;
   private modelMs = 0;
   private navigation?: Navigation;
+  private diagnostics?: Diagnostics;
   private borrowing = false;
   private readonly stats = {
     focusedFrames: 0, lensMs: 0, foregroundLoans: 0, grounded: 0, captures: 0, reusedFrames: 0, decodeMs: 0,
     firstActionMs: null as number | null, observeMs: 0, inputMs: 0, uiaMs: 0,
     directSteps: 0, flowSteps: 0, verifiedNumbers: 0, readbackMs: 0,
+    terminalSubmissions: 0, terminalReady: 0, terminalWaitMs: 0, terminalReadback: '' as '' | 'uia' | 'ocr',
+    localCompletions: 0, verifiedFields: 0, conditionWaits: 0, eventWakeups: 0, batchedKeys: 0,
     learnedRoutes: 0, reusedSteps: 0, verifiedSelections: 0, unexpectedSelections: 0,
   };
 
@@ -74,7 +79,7 @@ export class Session {
   /** New wishes replace whatever the model is still writing. */
   steer(correction: string) {
     if (this.stopping.signal.aborted || this.phase === 'closing') throw new AgentError('This task has already ended.');
-    this.navigation?.cancel();
+    this.navigation?.cancel(false);
     this.corrections.push(correction);
     this.revise();
   }
@@ -131,7 +136,8 @@ export class Session {
     }
     this.socket?.close();
     this.enter('closing');
-    if (this.navigation?.finish(outcome.kind === 'done' && !!outcome.evidence && !this.corrections.length)) this.stats.learnedRoutes++;
+    if (this.navigation?.finish(outcome.kind === 'done' && !!outcome.evidence && !this.corrections.length,
+        !!this.stats.localCompletions && !!this.stats.verifiedFields)) this.stats.learnedRoutes++;
     for (const surface of world?.views.values() ?? []) {
       const counts = surface.counters?.();
       if (counts) {
@@ -167,11 +173,16 @@ export class Session {
 
   /** Never transfer uncertain input. After a no-op the model must see the new frame and
    * choose a different approach before it can borrow focus. */
-  private async act(surface: Surface, step: Input, signal: AbortSignal, receipt: AbortSignal, learned: boolean, previous: Input[], target?: Control) {
+  private async act(surface: Surface, step: Input, signal: AbortSignal, receipt: AbortSignal, learned: boolean, previous: Input[], target?: Control, fill = false) {
     this.enter('acting');
     const started = performance.now();
     this.stats.firstActionMs ??= Math.round(started - this.start);
     try {
+      if (fill) {
+        if (!surface.fill || !target || step.kind !== 'type') throw new StepError('No verified background field is available.');
+        await surface.fill(target, step.text, signal, receipt);
+        return false;
+      }
       const alternative = surface.assist && !target && !learned && previous.length && previous.every(input => input.kind !== step.kind);
       if (!alternative) {
         try {
@@ -184,6 +195,37 @@ export class Session {
       await this.assist(surface, signal, step);
       return true;
     } finally { this.stats.inputMs += Math.round(performance.now() - started); }
+  }
+
+  private async query(surface: Surface, session: Diagnostics, query: Query, signal: AbortSignal, sent: () => void) {
+    if (!surface.terminal) throw new NeedsDesktop('Use automatic mode with one named window to verify terminal input.');
+    session.begin(query, this.active);
+    this.enter('acting');
+    const start = performance.now();
+    const focus = (active: boolean) => {
+      this.borrowing = active;
+      if (active) {
+        this.stats.firstActionMs ??= Math.round(performance.now() - this.start);
+        this.stats.foregroundLoans++;
+      }
+      this.stage.foreground?.(active);
+    };
+    try {
+      const result = await surface.terminal(query, signal, () => {
+        this.stats.terminalSubmissions++;
+        this.dispatched++;
+        sent();
+      }, focus);
+      session.finish(result.ready);
+      this.stats.terminalWaitMs += result.waitMs;
+      this.stats.terminalReadback = result.source;
+      if (result.ready) this.stats.terminalReady++;
+      return result.ready ? 'Submitted once. The same prompt returned. Inspect the output, including any error; do not repeat.' :
+        'Submitted once. The prompt did not return reliably. Report partial output and uncertainty only. No more commands.';
+    } finally {
+      this.stats.inputMs += Math.round(performance.now() - start);
+      if (this.borrowing) focus(false);
+    }
   }
 
   private async look(world: World, signal: AbortSignal, settle = false) {
@@ -204,22 +246,57 @@ export class Session {
     const size = lens ?? frame;
     const image = lens?.image ?? frame;
     const now = `[View: ${this.active}, ${size.width}×${size.height}.${others.length ? ` Other views: ${others.join(', ')}.` : ''}]` +
-      (lens ? ' ' + lens.describe : '') + describe(frame.controls, this.words.text, lens?.preview) +
+      (lens ? ' ' + lens.describe : '') + (this.diagnostics ? '' : describe(frame.controls, this.words.text, lens?.preview)) +
       (this.navigation && !this.dispatched ? '\nFor a previously learned named tab/tree destination, {"navigate":"exact name from request"} may follow a verified local route.' : '');
     const talk = context(this.talk, this.words.final ? this.words.text : '', this.corrections, this.reports, now);
     if (!this.model) throw new AgentError('No model is set up.');
-    return think(this.model, { instructions: instructions(world, this.options.instructions, Boolean(frame.screen), !!frame.controls?.items.length), talk, image }, signal,
-      this.timing.record(this.turns, Buffer.byteLength(image.data, 'base64')), this.socket);
+    const rules = this.diagnostics ? terminalRules(this.options.instructions) :
+      instructions(world, this.options.instructions, Boolean(frame.screen), !!frame.controls?.items.length);
+    return think(this.model, { instructions: rules, talk, image }, signal,
+      this.timing.record(this.turns, Buffer.byteLength(image.data, 'base64')), this.socket,
+      this.options.execute && !this.diagnostics && world.kind === 'window' && !frame.screen);
+  }
+
+  /** Repaints are wakeups, never proof. Bound both the number of reads and the
+   * delay, since accessibility state can change without a visible repaint. */
+  private async until(world: World, first: Frame, test: (frame: Frame) => boolean,
+    revision: AbortSignal, signal: AbortSignal, pauses: number[]) {
+    let frame = first;
+    if (test(frame) || !first.controls) return frame;
+    this.stats.conditionWaits++;
+    const surface = this.surface(world);
+    const waiting = AbortSignal.any([revision, signal]);
+    for (const ms of pauses) {
+      if (revision.aborted) break;
+      try {
+        if (surface.waitForChange) {
+          if (await surface.waitForChange(ms, waiting)) this.stats.eventWakeups++;
+        } else await delay(ms, undefined, { signal: waiting });
+      } catch (error) { if (revision.aborted) break; throw error; }
+      if (revision.aborted) break;
+      frame = await this.look(world, signal);
+      if (!sameWindow(first, frame) || test(frame)) break;
+    }
+    return frame;
   }
 
   /** Pages keep loading while the model thinks. Resolves to true once the image it got is out of date and the view is calm again. */
-  private async outdated(world: World, seen: Frame, signal: AbortSignal) {
+  private async outdated(world: World, seen: Frame, signal: AbortSignal, lifetime: AbortSignal) {
     const surface = this.surface(world);
     let last = seen.grid;
+    let sampled = -Infinity;
     try {
       while (true) {
-        await delay(100, undefined, { signal });
-        const now = await surface.peek(signal);
+        if (surface.waitForChange && mostlySame(last, seen.grid)) {
+          if (!await surface.waitForChange(1000, signal)) continue;
+          const gap = 80 - (performance.now() - sampled);
+          if (gap > 0) await delay(gap, undefined, { signal });
+        } else await delay(100, undefined, { signal });
+        sampled = performance.now();
+        // Cancelling a packed MCP observation tears down the live watch on some
+        // drivers. Drain an in-flight read before acting; only a hard stop cancels it.
+        signal.throwIfAborted();
+        const now = await surface.peek(lifetime);
         if (!mostlySame(seen.grid, now) && mostlySame(last, now)) return !signal.aborted;
         last = now;
       }
@@ -238,6 +315,10 @@ export class Session {
     let unconfirmed: Input[] = [];
     let remaining: Condition[] = [];
     let missingSelection: Control | undefined;
+    let task: ReturnType<typeof exactTask>;
+    let fromMemory = false;
+    let selectedPage: Control | undefined;
+    const filled: Extract<Condition, { field: string }>[] = [];
     let confused = 0;
     let unsettled = 0;
     let chatty = 0;
@@ -245,18 +326,29 @@ export class Session {
     const plan: Input[] = [];
     const see = (settle = false) => this.look(world, signal, settle);
     let frame = await see();
+    if (diagnostics(this.words.text, frame.controls?.app ?? this.active)) this.diagnostics = new Diagnostics();
+    const literal = this.diagnostics && !this.options.instructions.trim() && this.words.final && !this.talk.length &&
+      !frame.screen && this.options.execute && world.views.size === 1 ? directQuery(this.words.text) : undefined;
     // No replay on plans, speech, follow-ups, cross-window tasks or a desktop overview.
-    if (world.kind === 'window' && world.views.size === 1 && !frame.screen && this.options.execute &&
+    if (!this.diagnostics && world.kind === 'window' && world.views.size === 1 && !frame.screen && this.options.execute &&
         this.words.final && !this.talk.length && !this.corrections.length) {
       const start = performance.now();
-      this.navigation = await Navigation.start(this.surface(world), frame, this.words.text, this.options.instructions, signal);
-      const direct = !this.options.instructions.trim() && directTab(this.words.text, frame);
-      if (direct && !this.corrections.length) remaining.push(direct);
+      if (!this.options.instructions.trim()) task = exactTask(this.words.text, frame);
+      this.navigation = await Navigation.start(this.surface(world), frame, this.words.text, this.options.instructions, signal,
+        task?.fields?.map(f => f.field));
+      if (task?.route && task.route.length <= this.options.maxTurns) remaining.push(...task.route);
       this.stats.uiaMs += Math.round(performance.now() - start);
     }
     while (true) {
       signal.throwIfAborted();
-      if (this.corrections.length) this.navigation?.cancel();
+      if (this.corrections.length !== delivered) {
+        this.navigation?.cancel(false);
+        remaining = [];
+        task = undefined;
+        fromMemory = false;
+        selectedPage = undefined;
+        filled.length = 0;
+      }
       const { text, final } = this.words;
       if (final) {
         if (!toldAll) this.tell('user', told ? `[The user finished speaking. Words may be misheard, so go by what makes sense. The complete request:]\n${text}` : text);
@@ -284,30 +376,56 @@ export class Session {
       const steps: Step[] = [];
       const continuation = remaining.shift();
       let reuse = !continuation && this.turns < this.options.maxTurns ? this.navigation?.next() : undefined;
-      const local = !!(reuse || continuation);
+      const direct = this.turns === 1 && !this.corrections.length ? literal : undefined;
+      const local = !!(direct || reuse || continuation);
       let condition = continuation;
       let expected: Control | undefined;
+      let writing: Control | undefined;
       let readback: Readback | undefined;
       let acted = 0;
       let assisted = false;
       let guided = false;
       let waited = false;
+      let submitted = false;
       let finish: Extract<Step, { kind: 'done' | 'ask' }> | undefined;
       let fact = '';
       const encoding = performance.now();
-      const lens = !local && final && this.turns === 1 && !this.corrections.length ? await focusImage(seen, text, this.surface(world), signal) : undefined;
+      if (!this.diagnostics && diagnostics([text, ...this.corrections].join(' '), frame.controls?.app ?? this.active)) {
+        this.diagnostics = new Diagnostics();
+        this.navigation?.cancel(false);
+      }
+      const lens = !this.diagnostics && !local && final && this.turns === 1 && !this.corrections.length ? await focusImage(seen, text, this.surface(world), signal) : undefined;
       if (revision.aborted) { this.turns--; frame = await see(); continue; }
       this.stats.lensMs += Math.round(performance.now() - encoding);
       if (lens) this.stats.focusedFrames++;
       this.enter(local ? 'acting' : 'thinking');
-      const watching = !local && final && renewed < 2 ? this.outdated(world, seen, AbortSignal.any([turn, begun.signal])).then(late => { if (late) stale.abort(); }) : undefined;
+      const watching = !local && final && renewed < 2 ? this.outdated(world, seen, AbortSignal.any([turn, begun.signal]), signal).then(late => { if (late) stale.abort(); }) : undefined;
       try {
-        const source = reuse ? [reuse] : continuation ? [{}] : this.reply(world, seen, turn, lens);
+        const source = direct ? [direct] : reuse ? [reuse] : continuation ? [{}] : this.reply(world, seen, turn, lens);
         for await (const raw of source) {
           if (!written.length) {
             begun.abort();
             await watching;
             turn.throwIfAborted();
+          }
+          const query = this.diagnostics?.parse(raw, this.active, [text, ...this.corrections].join(' '));
+          if (query && this.diagnostics) {
+            if (!final || written.length || world.views.size !== 1 || seen.screen) throw new StepError('Use a single named terminal with a final request.');
+            if (!this.options.execute) {
+              plan.push({ kind: 'type', text: query.terminal }, { kind: 'key', chord: { key: 'enter', hold: [] } });
+              break;
+            }
+            if (direct) this.stats.directSteps++;
+            else {
+              this.timing.mark('validStepMs');
+              this.timing.mark('firstInputMs');
+            }
+            written.push(brief({ terminal: query.terminal }));
+            fact = await this.query(this.surface(world), this.diagnostics, query, turn, () => {
+              submitted = true;
+              acted++;
+            });
+            break;
           }
           if (raw && typeof raw === 'object' && 'navigate' in raw) {
             if (!this.navigation || typeof raw.navigate !== 'string' || Object.keys(raw).length !== 1 || written.length) {
@@ -321,10 +439,23 @@ export class Session {
             if (written.length || !seen.controls || !final) throw new StepError('Start a flow only on a fresh view with controls.');
             [condition, ...remaining] = flow;
           }
+          if (!condition && !reuse) task = undefined;
+          if (condition && 'field' in condition) {
+            if (this.corrections.length) throw new StepError('Use the revised request, not a prior form workflow.');
+            if (fromMemory && !this.navigation?.atForm) throw new StepError('The saved form route was disabled.');
+            for (const f of remaining) {
+              if (!('field' in f)) continue;
+              const hits = seen.controls?.items.filter(c => c.role === 'Edit' && c.label === f.field) ?? [];
+              if (hits.length && (hits.length !== 1 || !editOf(hits[0])?.matches(''))) {
+                throw new StepError('The form contains an ambiguous or non-empty destination. Do not overwrite it.');
+              }
+            }
+          }
           const action = reuse ?? (condition ? resolveCondition(condition, seen) : lens ? lens.restore(raw) : raw);
           const resolved = ground(action, seen);
           if (resolved.item && (acted || plan.length)) throw new StepError('Observe the new frame before another reference.');
           const step = parseStep(resolved.raw, seen);
+          this.diagnostics?.allow(step);
           const read = parseReadback(raw, text);
           if (read && (step.kind !== 'click' || written.length || !final)) throw new StepError('Use readNumber on a single click.');
           if (!local) this.timing.mark('validStepMs');
@@ -348,14 +479,16 @@ export class Session {
               continue;
             }
             if (!local) this.timing.mark('firstInputMs');
-            assisted = await this.act(this.surface(world), step, turn, signal, !!reuse, acted ? [] : unconfirmed, resolved.item);
+            if (condition && 'field' in condition) writing = resolved.item;
+            assisted = await this.act(this.surface(world), step, turn, signal, !!reuse, acted ? [] : unconfirmed, resolved.item, !!writing);
+            if (step.kind === 'key' && step.following) this.stats.batchedKeys += step.following.length + 1;
             if (resolved.item) this.stats.grounded++;
             if (reuse) this.stats.reusedSteps++;
             this.dispatched++;
             acted++;
             if (condition) {
               this.stats.flowSteps++;
-              if (local && this.turns === 1) this.stats.directSteps++;
+              if (task?.route && local) this.stats.directSteps++;
             }
             if (step.kind === 'click' && resolved.item?.selectable && !resolved.item.selected) expected = resolved.item;
             readback = read;
@@ -390,7 +523,9 @@ export class Session {
         confused = 0;
       } catch (error) {
         remaining = [];
-        this.navigation?.cancel();
+        task = undefined;
+        fromMemory = false;
+        this.navigation?.cancel(!revision.aborted);
         signal.throwIfAborted();
         if (stale.signal.aborted) this.turns--;
         else if (revision.aborted) fact = acted ? 'New words from the user. Your remaining steps were not sent.' : '';
@@ -416,26 +551,40 @@ export class Session {
         this.navigation?.cancel();
         return { kind: 'blocked', reason: finish.text };
       }
-      const settle = acted > 0 || waited;
+      const settle = (acted > 0 && !writing && !submitted) || waited;
       frame = await see(settle);
-      if (revision.aborted || assisted || !final) remaining = [];
+      if (revision.aborted || assisted || !final || (condition && !sameWindow(seen, frame))) {
+        remaining = [];
+        task = undefined;
+      }
       if (acted || revision.aborted || finish?.kind === 'ask') missingSelection = undefined;
       if (expected && !revision.aborted) {
         // Some apps announce selection before the panel is drawn, others after it.
         // Observe only. Do not re-issue the click while waiting for independent evidence.
-        for (const pause of [50, 110, 220]) {
-          if (selected(expected, seen, frame) || revision.aborted || !frame.controls ||
-              frame.controls.title !== seen.controls?.title) break;
-          await delay(pause, undefined, { signal });
-          if (revision.aborted) break;
-          frame = await see();
+        if (sameWindow(seen, frame)) {
+          frame = await this.until(world, frame, f => !!selected(expected!, seen, f), revision, signal, [50, 110, 220, 420]);
         }
         if (selected(expected, seen, frame)) {
+          selectedPage = expected;
           fact = 'Selection verified. Check the content before reporting completion.';
         } else {
           remaining = [];
+          task = undefined;
           missingSelection = expected;
           fact = 'The expected selection was not confirmed. Remaining steps were not sent. Inspect this frame.';
+        }
+      }
+      if (writing && condition && 'field' in condition && !revision.aborted) {
+        const field = condition;
+        frame = await this.until(world, frame, f => fieldChanged(writing!, field, seen, f), revision, signal, [50, 120, 240]);
+        if (!revision.aborted && !fieldChanged(writing, field, seen, frame)) {
+          this.navigation?.cancel();
+          return { kind: 'blocked', reason: 'The field value could not be verified. No more text was sent.' };
+        }
+        if (!revision.aborted) {
+          if (!task?.fields) this.navigation?.cancel(false);
+          filled.push(field);
+          this.stats.verifiedFields++;
         }
       }
       if (readback && !revision.aborted && !assisted && final) {
@@ -450,21 +599,53 @@ export class Session {
         }
         fact = 'Automatic readback was inconclusive. Inspect the result here. Do not repeat the click.';
       }
-      if (this.navigation && !revision.aborted) {
+      if (this.navigation && !revision.aborted && !writing) {
         const start = performance.now();
         const selection = await this.navigation.verify(steps, this.surface(world), seen, frame, signal);
         this.stats.uiaMs += Math.round(performance.now() - start);
         if (selection === 'verified') {
           this.stats.verifiedSelections++;
+          if (reuse && this.navigation.atForm && task?.fields && !remaining.length) {
+            remaining.push(...task.fields);
+            fromMemory = true;
+          }
           fact = 'The navigation target is now selected. Verify the requested content in the new image before reporting success.';
         } else if (selection === 'unexpected') {
           this.stats.unexpectedSelections++;
+          remaining = [];
+          task = undefined;
           fact = 'Selection unconfirmed. Check the new image for an error or an unexpected view. Do not repeat the click.';
         }
+      }
+      const next = remaining[0];
+      if (next && !revision.aborted) {
+        const available = (f: Frame) => !!f.controls?.items.some(c => 'field' in next ?
+          c.role === 'Edit' && c.label === next.field : c.label === next.select);
+        const previous = frame;
+        frame = await this.until(world, frame, available, revision, signal, [60, 120, 240, 450, 650]);
+        if (!sameWindow(previous, frame) || !available(frame) || !filled.every(f => fieldMatches(frame, f)) ||
+            (selectedPage && !unique(frame.controls, selectedPage.label, selectedPage.role)?.selected)) {
+          remaining = [];
+          task = undefined;
+          this.navigation?.cancel(!revision.aborted);
+          fact = 'The expected page or field did not appear or changed. No remaining input was sent. Inspect the new view.';
+        }
+      }
+      if (task && !remaining.length && !revision.aborted && (task.route ? this.stats.directSteps === task.route.length :
+          task.fields?.length === filled.length) && task.matches(frame)) {
+        const confirmed = await see();
+        if (!revision.aborted && task.stable(frame, confirmed)) {
+          this.stats.localCompletions++;
+          this.tell('assistant', brief({ done: task.answer, proof: task.proof }));
+          return { kind: 'done', answer: task.answer, evidence: task.proof };
+        }
+        frame = confirmed;
+        task = undefined;
       }
       if (fact) this.tell('user', `[${fact}]`);
       if (revision.aborted || !final) { remaining = []; continue; }
       if (finish?.kind === 'done') {
+        if (this.diagnostics?.uncertain) return { kind: 'blocked', reason: 'Terminal result unconfirmed. Inspect the session before continuing.' };
         // A claim holds for the image the model saw, not for the effect of steps in the same reply.
         if (!acted && missingSelection && frame.controls?.items.some(item => item.role === missingSelection?.role &&
             item.label === missingSelection.label && item.selected === false)) {

@@ -43,6 +43,16 @@ test('with several windows the named document wins, otherwise the one in front',
   assert.equal(pick({ app: 'Excel', title: '週報' }, '', books), undefined);
 });
 
+test('web RDP diagnostics never pick the local terminal or guess between two production sessions', () => {
+  const sessions = [open(5, 'WindowsTerminal.exe', 'PowerShell'), open(8, 'chrome.exe', 'RDP — Production')];
+  const goal = '在網頁 RDP 終端確認正式站狀態';
+  assert.deepEqual(namedApps(goal, sessions), [{app:'chrome',title:'RDP — Production'}]);
+  sessions.push(open(9, 'chrome.exe', 'RDP — Staging'));
+  assert.deepEqual(namedApps(goal, sessions), []);
+  assert.throws(()=>pick('Chrome',goal,sessions),/Several terminal/);
+  assert.equal(pick({app:'Chrome',title:'Production'},goal,sessions),8);
+});
+
 test('only an explicit wish opens another window', () => {
   assert.equal(wantsNew('打開一個新的小畫家', 'Paint'), true);
   assert.equal(wantsNew('Open a new Paint window', 'mspaint'), true);

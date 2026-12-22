@@ -96,11 +96,28 @@ sealed class Trial : Form {
             tabs.TabPages.Add(mode == "moved" ? "Details" : "Overview");
             tabs.TabPages.Add(mode == "moved" ? "Overview" : "Details");
             if (mode == "duplicate") tabs.TabPages.Add("Overview");
-            if (mode == "form") {
-                var entry = new TextBox { AccessibleName = "City" };
+            if (mode == "form" || mode.StartsWith("profile")) {
+                var page = tabs.TabPages[1];
+                var entry = new TextBox { AccessibleName = "City", UseSystemPasswordChar = mode == "profilePassword" };
                 entry.SetBounds(75, 95, 260, 36);
+                if (mode == "profilePrefilled") entry.Text = "Existing";
+                if (mode == "profileReject") entry.MaxLength = 3;
                 entry.TextChanged += delegate { Console.WriteLine("city " + entry.Text); };
-                tabs.TabPages[1].Controls.Add(entry);
+                page.Controls.Add(entry);
+                if (mode.StartsWith("profile")) {
+                    var second = new TextBox { AccessibleName = mode == "profileDuplicate" ? "City" : "District" };
+                    second.SetBounds(75, 165, 260, 36);
+                    second.TextChanged += delegate { Console.WriteLine("district " + second.Text); };
+                    page.Controls.Add(second);
+                    page.Controls.Add(new Label { Text = "City", Left = 75, Top = 66 });
+                    page.Controls.Add(new Label { Text = "District", Left = 75, Top = 136 });
+                    if (mode == "profileSlow" || mode == "profileNever") {
+                        second.Visible = false;
+                        var show = new Timer { Interval = 620 };
+                        show.Tick += delegate { show.Stop(); second.Visible = true; };
+                        if (mode == "profileSlow") entry.TextChanged += delegate { show.Start(); };
+                    }
+                }
             }
             tabs.TabPages[mode == "moved" ? 1 : 2].Controls.Add(result);
             result.Text = "Verified  " + code;

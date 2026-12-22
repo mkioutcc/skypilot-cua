@@ -6,8 +6,10 @@ const bounds = z.object({ x: z.number(), y: z.number(), w: z.number(), h: z.numb
 const snapshot = z.object({
   pid: z.int(), window_id: z.int(), app_name: z.string().min(1).max(180), window_title: z.string(),
   elements_complete: z.literal(true), truncated: z.literal(false),
+  snapshot_id: z.string().optional(), ui_tree_revision: z.int().optional(),
   window_bounds: z.object({ x: z.number(), y: z.number(), width: z.number().positive(), height: z.number().positive() }),
   elements: z.array(z.object({ role: z.string(), label: z.string().nullish(), selected: z.boolean().nullish(),
+    element_token: z.string().optional(), value: z.unknown().optional(),
     enabled: z.boolean().optional(), actions: z.array(z.string()).optional(), frame: bounds.nullish(),
     is_password: z.boolean().optional(), password: z.boolean().optional(), offscreen: z.boolean().optional() })).max(250),
   observations: z.array(z.object({ role: z.string(), label: z.string().nullish() })).optional(),
@@ -18,6 +20,12 @@ export type Control = { ref: string; role: string; label: string; selected?: boo
 export type Controls = { app: string; title: string; width: number; height: number; items: Control[]; texts: string[] };
 export const center = (r: Rect): Point => [Math.floor(r.x + r.width / 2), Math.floor(r.y + r.height / 2)];
 export const contains = (r: Rect, [x, y]: Point) => x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height;
+
+// Never put UIA values or tokens in a frame's enumerable properties, history or memory.
+// The driver omits value on an empty Edit. Only its explicit non-password ValuePattern
+// is eligible. Every write uses a new, revision-bound snapshot (not the model's ref).
+const edits = new WeakMap<Control, { token: string; revision: number; matches: (value: string) => boolean }>();
+export function editOf(item?: Control) { return item && edits.get(item); }
 
 /** Convert physical UIA screen rectangles to the exact window image. Never include field values. */
 export function controls(raw: unknown, pid: number, window: number, view: number, frame: Frame): Controls | undefined {
@@ -39,7 +47,15 @@ export function controls(raw: unknown, pid: number, window: number, view: number
         px >= o.frame.x && px < o.frame.x + o.frame.w && py >= o.frame.y && py < o.frame.y + o.frame.h)) continue;
     const selectable = ['TabItem','TreeItem'].includes(e.role) && typeof e.selected === 'boolean' &&
       e.actions?.length === 1 && e.actions[0] === 'select';
-    items.push({ ref: `v${view}.${items.length + 1}`, role: e.role, label: e.label.trim(), rect, selected: e.selected ?? undefined, selectable });
+    const item = { ref: `v${view}.${items.length + 1}`, role: e.role, label: e.label.trim(), rect, selected: e.selected ?? undefined, selectable };
+    items.push(item);
+    if (e.role === 'Edit' && e.is_password === false && e.actions?.length === 1 && e.actions[0] === 'set_value' &&
+        tree.ui_tree_revision !== undefined && e.element_token && /^s[0-9a-f]{8}:[0-9]+$/.test(e.element_token) &&
+        e.element_token.split(':')[0] === tree.snapshot_id && (e.value === undefined || typeof e.value === 'string') &&
+        tree.elements.filter(o => o.role === 'Edit' && o.label?.trim() === item.label).length === 1) {
+      const current = e.value ?? '';
+      edits.set(item, { token: e.element_token, revision: tree.ui_tree_revision, matches: value => current === value });
+    }
   }
   // Static text is used only for local postconditions, never copied wholesale into a prompt.
   const texts = (tree.observations ?? []).flatMap(o => o.role === 'Text' && o.label && o.label.length < 256 ? [o.label.trim()] : []);

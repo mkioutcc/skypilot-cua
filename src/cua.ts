@@ -8,7 +8,7 @@ import { imageSize } from 'image-size';
 import { z } from 'zod';
 import { AgentError, pidSchema, type Input, type Point } from './contract.js';
 import { setTimeout as delay } from 'node:timers/promises';
-import { center, controls, sameControl, type Control } from './controls.js';
+import { center, controls, editOf, sameControl, unique, type Control } from './controls.js';
 import { navigationMap } from './navigation.js';
 import { version } from './version.js';
 import { identical, pngGrid, targetMoved, type Frame } from './view.js';
@@ -158,6 +158,7 @@ type LiveFrame = Frame & { view: number; window: number };
 export class LiveWindow implements Surface {
   private readonly client = new Client({ name: 'skypilot-cua', version });
   private dirty = false;
+  private readonly watchers = new Set<() => void>();
   private readonly totals = { captures: 0, reusedFrames: 0, accessibilityMs: 0, decodeMs: 0 };
   private responseMs = 80;
   private updates = 0;
@@ -169,10 +170,35 @@ export class LiveWindow implements Surface {
   private seen?: LiveFrame;
 
   readonly assist?: Surface['assist'];
+  readonly terminal?: Surface['terminal'];
+  private terminalTitle?: string;
 
-  constructor(private readonly options: { pid: number; window?: number; foreground?: boolean; driver?: Driver; auto?: boolean | Assistance }) {
+  constructor(private readonly options: { pid: number; window?: number; title?: string; foreground?: boolean; driver?: Driver; auto?: boolean | Assistance }) {
     const { pid, window, auto } = options;
     if (auto && window && process.platform === 'win32') {
+      this.terminal = async (query, signal, submitted, focus) => {
+        const { queryTerminal } = await import('./console.js');
+        const seen = this.seen;
+        if (!seen || seen.window !== window || !this.options.driver) throw new NeedsDesktop('Select one connected terminal window.');
+        const driver = this.options.driver;
+        this.terminalTitle ??= this.options.title ?? seen.controls?.title;
+        const bound = async () => {
+          const selected = (await driver.windows(signal, { pid })).find(w => w.pid === pid && w.window_id === window);
+          this.terminalTitle ??= selected?.title;
+          if (!selected || selected.minimized || selected.title !== this.terminalTitle) {
+            throw new NeedsDesktop('The terminal window changed. Check the active connection.');
+          }
+          return selected.app_name;
+        };
+        const app = await bound();
+        const capture = async () => {
+          const frame = await this.capture({}, signal);
+          if (frame.window !== window) throw new NeedsDesktop('Another window opened over the terminal.');
+          return frame;
+        };
+        return queryTerminal({ pid, window, seen, app, bound, controls: auto === true ? undefined : auto,
+          change: ms => this.waitForChange(ms, signal), capture, focus }, query, signal, submitted);
+      };
       this.assist = async (signal, step) => {
         const { borrow } = await import('./assist.js');
         if (step && this.seen?.window !== window) throw new Changed('The requested window changed.');
@@ -185,7 +211,11 @@ export class LiveWindow implements Surface {
       };
     }
     this.client.setNotificationHandler(ResourceUpdatedNotificationSchema, event => {
-      if (event.params.uri === preview.uri) { this.dirty = true; this.updates++; }
+      if (event.params.uri === preview.uri) {
+        this.dirty = true;
+        this.updates++;
+        for (const notify of this.watchers) notify();
+      }
     });
   }
 
@@ -254,7 +284,9 @@ export class LiveWindow implements Surface {
     // Don't pair a pre-update tree with a frame we are still waiting for.
     const parallel = !settle || answered;
     let [frame, tree] = await Promise.all([read(), parallel ? this.tree(signal) : undefined]);
-    if (!parallel || (answered && !identical(current.grid, frame.grid))) tree = await this.tree(signal);
+    if (!parallel || (answered && !identical(current.grid, frame.grid)) || (!current && !tree && this.totals.accessibilityMs >= 300)) {
+      tree = await this.tree(signal);
+    }
     frame.controls = this.project(frame, tree);
     if (frame === current) {
       const changedSelection = frame.controls?.items.some(c => c.selectable && c.selected &&
@@ -289,8 +321,53 @@ export class LiveWindow implements Surface {
     return this.seen === frame ? navigationMap(frame.controls) : undefined;
   }
 
+  waitForChange(ms: number, signal: AbortSignal) {
+    signal.throwIfAborted();
+    if (this.dirty) return Promise.resolve(true);
+    return new Promise<boolean>((resolve, reject) => {
+      const finish = (changed: boolean) => {
+        clearTimeout(timer);
+        signal.removeEventListener('abort', abort);
+        this.watchers.delete(notify);
+        if (signal.aborted) reject(signal.reason);
+        else resolve(changed);
+      };
+      const notify = () => finish(true);
+      const abort = () => finish(false);
+      const timer = setTimeout(() => finish(false), ms);
+      this.watchers.add(notify);
+      signal.addEventListener('abort', abort, { once: true });
+    });
+  }
+
   async peek(signal: AbortSignal) {
     return (this.current && !this.dirty ? this.current : await this.capture({}, signal)).grid;
+  }
+
+  async fill(target: Control, value: string, signal: AbortSignal, receipt: AbortSignal) {
+    const { driver, window } = this.options;
+    const seen = this.seen;
+    if (!driver || !window || !seen || seen.window !== window || !seen.controls?.items.includes(target) ||
+        !editOf(target)?.matches('')) throw new Changed('The field is not an empty, writable text control.');
+    const [frame, tree] = await Promise.all([this.capture({}, signal), this.tree(signal)]);
+    const map = this.project(frame, tree);
+    const current = unique(map, target.label, 'Edit');
+    const edit = editOf(current);
+    const at = center(target.rect);
+    if (!current || !edit?.matches('') || frame.window !== window || map?.title !== seen.controls.title ||
+        !sameControl(current, target) || center(current.rect).some((v, axis) => v !== at[axis]) ||
+        targetMoved(seen.grid, frame.grid, at)) throw new Changed('The empty field changed. No text was sent.');
+    signal.throwIfAborted();
+    this.dirty = true;
+    // From here the write may have reached the app. A rejection, timeout or absent
+    // readback is not permission to retry with mouse/keyboard or a different token.
+    const result = await driver.call('set_value', {
+      element_token: edit.token, ui_tree_revision: edit.revision, value, delivery_mode: 'background',
+    }, receipt, 2500);
+    const ack = z.object({ effect: z.literal('confirmed'), delivery: z.object({ mode: z.literal('background') }) });
+    if (result.isError || !ack.safeParse(result.structuredContent).success) {
+      throw new NeedsDesktop('The field write could not be confirmed. Check the current value before continuing.');
+    }
   }
 
   async perform(step: Input, signal: AbortSignal, learned = false, target?: Control, receipt = signal) {
@@ -327,7 +404,7 @@ export class LiveWindow implements Surface {
         this.receiptVersion = this.updates;
         this.responseMs = identical(now.grid, this.current.grid) ? Math.min(180, this.responseMs + 40) : Math.max(48, this.responseMs - 16);
       } catch (error) {
-        if (i && error instanceof Unsent) throw new Changed('Some input was already sent. Inspect the result.');
+        if (i && (error instanceof Unsent || error instanceof Changed)) throw new NeedsDesktop('Part of the input was sent. Check the result before continuing.');
         if (error instanceof Unsent && this.assist && !learned) this.refused.add(capability);
         throw error;
       }
@@ -343,6 +420,7 @@ export class LiveWindow implements Surface {
     try {
       result = await this.client.callTool({ name: 'computer', arguments: { image_only: true, ...args } }, undefined, { signal, timeout: 20000 });
     } catch {
+      this.dirty = true;
       signal.throwIfAborted();
       if (!sent && !this.options.foreground) throw new NeedsDesktop('The window is gone or cannot be seen in the background.');
       throw new AgentError(sent ? 'The driver stopped during a step. Check the app before retrying.' : 'The app window is gone or cannot be captured.');
@@ -354,11 +432,11 @@ export class LiveWindow implements Surface {
         if (!this.options.foreground) throw new NeedsDesktop('The window cannot be seen in the background.');
         throw new AgentError('No usable window image. Check that the window is open, not minimized and not protected.');
       }
-      if (JSON.stringify(result.content).includes('background_unavailable')) {
-        if (meta?.attempted === 0 && meta.completed === 0 && !meta.missing_receipt) throw new Unsent('The app refuses background input.');
-        throw new Changed('The driver could not confirm background delivery. Check before acting again.');
+      if (!meta || meta.attempted !== 0 || meta.completed !== 0 || meta.missing_receipt) {
+        throw new NeedsDesktop('The last input may have been delivered. Inspect the result before continuing.');
       }
-      throw new Changed(meta?.attempted === 0 ? 'The screen changed before the step.' : 'It is unclear whether the last step worked.');
+      if (JSON.stringify(result.content).includes('background_unavailable')) throw new Unsent('The app refuses background input.');
+      throw new Changed('The screen changed before the step.');
     }
     if (this.options.window !== undefined && this.seen === undefined && meta.window !== this.options.window) {
       throw new AgentError('The requested window is no longer available.');

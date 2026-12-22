@@ -102,6 +102,37 @@ function corners([x1, y1, x2, y2]: z.infer<typeof area>): { from: Point; to: Poi
   return { from: [x1, y1], to: [x2, y2] };
 }
 
+function cursorOnly({key, hold}: Chord) {
+  return hold.every(m => m === 'ctrl' || m === 'shift') &&
+    (['home','end','up','down','left','right','pageup','pagedown'].includes(key) ||
+      (key === 'a' && hold.length === 1 && hold[0] === 'ctrl'));
+}
+
+/** Only keys already decoded in the same delta can share a lease. Never wait for
+ * another token or join across typing, review, navigation or modifier commands. */
+export function* groupKeys(steps: unknown[]) {
+  let keys: string[] = [];
+  function* flush() {
+    if (keys.length) yield keys.length === 1 ? { key: keys[0] } : { keys };
+    keys = [];
+  }
+  for (const step of steps) {
+    if (step && typeof step === 'object' && Object.keys(step).length === 1 && 'key' in step &&
+        typeof step.key === 'string' && step.key.length <= 48) {
+      let chord: Chord | undefined;
+      try { chord = parseChord(step.key); } catch { /* parseStep will report the error in order. */ }
+      if (chord && cursorOnly(chord)) {
+        keys.push(step.key);
+        if (keys.length === 6) yield* flush();
+        continue;
+      }
+    }
+    yield* flush();
+    yield step;
+  }
+  yield* flush();
+}
+
 const verbs = {
   click: z.object({ click: point, hold }).transform(v => ({ kind: 'click' as const, at: v.click, hold: v.hold })),
   double_click: z.object({ double_click: point, hold }).transform(v => ({ kind: 'double_click' as const, at: v.double_click, hold: v.hold })),
@@ -115,9 +146,7 @@ const verbs = {
   // submit, clipboard, system shortcuts, app switching or unbounded key repeats.
   keys: z.strictObject({ keys: z.array(z.string().min(1).max(48)).min(2).max(6) }).transform(({ keys }) => {
     const chords = keys.map(parseChord);
-    if (chords.some(({ key, hold }) => hold.some(m => m !== 'ctrl' && m !== 'shift') ||
-        (!['home','end','up','down','left','right','pageup','pagedown'].includes(key) &&
-         !(key === 'a' && hold.length === 1 && hold[0] === 'ctrl')))) throw new StepError('Only cursor movements and text selection can share a lease.');
+    if (!chords.every(cursorOnly)) throw new StepError('Only cursor movements and text selection can share a lease.');
     return { kind: 'key' as const, chord: chords[0]!, following: chords.slice(1) };
   }),
   key: z.object({ key: z.string().min(1).max(60) }).transform(v => ({ kind: 'key' as const, chord: parseChord(v.key) })),
