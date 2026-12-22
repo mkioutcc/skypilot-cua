@@ -1,0 +1,29 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { loadModel } from '../dist/config.js';
+
+test('provider JSON cannot choose an unrelated process secret', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'skypilot-config-'));
+  const config = join(dir, 'provider.json');
+  const id = 'local-test';
+  const apiKeyEnv = 'UNRELATED_FIXTURE_KEY';
+  const previous = process.env.SKYPILOT_KEY_ENV;
+  delete process.env.SKYPILOT_KEY_ENV;
+  process.env[apiKeyEnv] = 'fixture-only';
+  try {
+    await writeFile(config, JSON.stringify({ providers: [{ id, baseUrl: 'https://invalid.example/v1', apiKeyEnv }] }));
+    const args = { config, provider: id, model: 'vision' };
+    await assert.rejects(loadModel(args), /--key-env/);
+    await assert.rejects(loadModel({ ...args, 'key-env': 'OTHER' }), /--key-env/);
+    const allowed = await loadModel({ ...args, 'key-env': apiKeyEnv });
+    assert.equal(allowed.apiKey, 'fixture-only');
+    assert.equal(allowed.url, 'https://invalid.example/v1/responses');
+  } finally {
+    if (previous !== undefined) process.env.SKYPILOT_KEY_ENV = previous;
+    delete process.env[apiKeyEnv];
+    await rm(dir, { recursive: true, force: true });
+  }
+});

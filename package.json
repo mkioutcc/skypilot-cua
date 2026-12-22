@@ -1,0 +1,36 @@
+{
+  "name": "skypilot-cua",
+  "version": "0.1.0",
+  "description": "A vision-only desktop agent for Cua Driver, exposed as a CLI and a stdio MCP server.",
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/mkioutcc/skypilot-cua.git"
+  },
+  "license": "UNLICENSED",
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "bin": {
+    "skypilot": "dist/cli.js"
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "npm run build && node --test test/*.test.mjs",
+    "test:live": "npm run build && node test/live.mjs",
+    "prepare": "npm run build"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.3",
+    "eventsource-parser": "^3.1.1",
+    "image-size": "^2.4.0",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typescript": "^7.1.2"
+  }
+}

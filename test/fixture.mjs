@@ -1,0 +1,37 @@
+import { execFileSync, spawn } from 'node:child_process';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { once } from 'node:events';
+import { createInterface } from 'node:readline';
+import { fileURLToPath } from 'node:url';
+
+export async function withPanel(use) {
+  if (process.platform !== 'win32') throw new Error('The live panel needs Windows.');
+  const dir = await mkdtemp(join(tmpdir(), 'skypilot-trial-'));
+  const exe = join(dir, 'Panel.exe');
+  let app;
+  try {
+    const csc = join(process.env.SystemRoot, 'Microsoft.NET', 'Framework64', 'v4.0.30319', 'csc.exe');
+    execFileSync(csc, ['/nologo', '/target:winexe', '/out:' + exe, fileURLToPath(new URL('Panel.cs', import.meta.url))], { windowsHide: true });
+    app = spawn(exe, [], { windowsHide: true, stdio: ['pipe', 'pipe', 'inherit'] });
+    const lines = createInterface({ input: app.stdout });
+    const events = [];
+    lines.on('line', line => events.push(line));
+    const [ready] = await once(lines, 'line', { signal: AbortSignal.timeout(10000) });
+    if (!ready.startsWith('ready ')) throw new Error('Test window did not initialize.');
+    const change = async () => {
+      const response = once(lines, 'line', { signal: AbortSignal.timeout(4000) });
+      app.stdin.write('change\n');
+      if ((await response)[0] !== 'changed') throw new Error('Fixture update not acknowledged.');
+    };
+    await use({ pid: app.pid, mint: Number(ready.split(' ')[1]), events, change });
+  } finally {
+    if (app?.pid && app.exitCode === null && !app.signalCode) {
+      const closed = once(app, 'close');
+      app.kill();
+      await closed;
+    }
+    await rm(dir, { recursive: true, force: true, maxRetries: 3 });
+  }
+}

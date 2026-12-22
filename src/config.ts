@@ -1,0 +1,61 @@
+import { readFile } from 'node:fs/promises';
+import { z } from 'zod';
+import { AgentError } from './contract.js';
+
+const provider = z.object({
+  baseUrl: z.string(),
+  apiKeyEnv: z.string().regex(/^[A-Za-z_][A-Za-z_0-9]*$/),
+  model: z.string().optional(),
+});
+const registry = z.object({ providers: z.array(z.unknown()) });
+const identity = z.object({ id: z.string() });
+
+export type ModelConfig = { url: string; model: string; apiKey: string; effort?: string };
+export type ModelOptions = { config?: string; provider?: string; model?: string; effort?: string; 'key-env'?: string };
+
+async function selectedProvider(path: string, id?: string) {
+  let data: unknown;
+  try {
+    data = JSON.parse(await readFile(path, 'utf8'));
+  } catch {
+    throw new AgentError('Cannot read model configuration as JSON. Check --config.');
+  }
+  if (id) {
+    const result = registry.safeParse(data);
+    const entries = result.data?.providers.filter(x => identity.safeParse(x).data?.id === id);
+    if (entries?.length !== 1) throw new AgentError('Expected one provider matching --provider.');
+    data = entries[0];
+  }
+  const selected = provider.safeParse(data);
+  if (!selected.success) throw new AgentError('Provider needs baseUrl and apiKeyEnv.');
+  return selected.data;
+}
+
+export async function loadModel(options: ModelOptions): Promise<ModelConfig> {
+  const env = process.env;
+  const path = options.config ?? env.SKYPILOT_CONFIG;
+  const id = options.provider ?? env.SKYPILOT_PROVIDER;
+  if (id && !path) throw new AgentError('Set --config when using --provider.');
+  const settings = path ? await selectedProvider(path, id) : {
+    baseUrl: env.SKYPILOT_BASE_URL ?? 'https://api.openai.com/v1',
+    apiKeyEnv: 'SKYPILOT_API_KEY', model: undefined,
+  };
+  const model = options.model ?? env.SKYPILOT_MODEL ?? settings.model;
+  if (!model?.trim() || model.length > 180) throw new AgentError('Choose a vision model with --model or SKYPILOT_MODEL.');
+  const authorizedKey = options['key-env'] ?? env.SKYPILOT_KEY_ENV ?? 'SKYPILOT_API_KEY';
+  if (path && settings.apiKeyEnv !== authorizedKey) {
+    throw new AgentError('Confirm the provider URL and authorize its key variable with --key-env NAME.');
+  }
+  const apiKey = env[settings.apiKeyEnv];
+  if (!apiKey?.trim()) throw new AgentError(`Set ${settings.apiKeyEnv} in the host environment.`);
+  if (!URL.canParse(settings.baseUrl)) throw new AgentError('Invalid baseUrl.');
+  const endpoint = new URL(settings.baseUrl);
+  const local = ['127.0.0.1', '[::1]', 'localhost'].includes(endpoint.hostname);
+  if (endpoint.username || endpoint.password || endpoint.search || endpoint.hash ||
+      !(endpoint.protocol === 'https:' || (local && endpoint.protocol === 'http:'))) {
+    throw new AgentError('Use HTTPS or loopback HTTP without credentials, query or fragment.');
+  }
+  endpoint.pathname = endpoint.pathname.replace(/\/+$/, '');
+  if (!endpoint.pathname.endsWith('/responses')) endpoint.pathname = endpoint.pathname.replace(/\/$/, '') + '/responses';
+  return { url: endpoint.href, model, apiKey, effort: options.effort ?? env.SKYPILOT_EFFORT };
+}
