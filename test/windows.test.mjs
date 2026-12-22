@@ -42,6 +42,9 @@ test('pinning a process forbids redirecting it from an MCP request', windows, as
       const redirected = await call('desktop_run', { goal: 'read', apps: [{ app: 'SkyPilotFixture' }] });
       assert.equal(redirected.isError, true);
       assert.match(redirected.content[0].text, /fixed targets/);
+      const changed = await call('desktop_run', { goal: 'draw', foreground: true });
+      assert.equal(changed.isError, true);
+      assert.match(changed.content[0].text, /fixed targets/);
       assert.equal(requests.length, 0);
     });
   });

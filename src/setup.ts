@@ -4,7 +4,7 @@ import { dirname, join } from 'node:path';
 import { AgentError } from './contract.js';
 import { detected, harnesses, register } from './harnesses.js';
 
-type Options = { harness?: string[]; 'dry-run'?: boolean; 'mcp-only'?: boolean; 'skill-only'?: boolean };
+type Options = { harness?: string[]; 'dry-run'?: boolean; 'mcp-only'?: boolean; 'skill-only'?: boolean; 'update-skill'?: boolean };
 type Change = { path: string; before: string | undefined; after: string };
 
 async function existing(path: string) {
@@ -66,8 +66,10 @@ export async function setup(options: Options) {
     if (skill) {
       const path = join(h.skills, 'skypilot', 'SKILL.md');
       const before = await existing(path);
-      if (before !== undefined && before !== skill) throw new AgentError(`Different Skill at ${path}. Kept the original.`);
-      if (before === undefined) changes.push({ path, before, after: skill });
+      if (before !== undefined && before !== skill && !options['update-skill']) {
+        throw new AgentError(`Different Skill at ${path}. Use --update-skill to replace it with the packaged version.`);
+      }
+      if (before !== skill) changes.push({ path, before, after: skill });
     }
   }
   console.log(`SkyPilot • ${selected.map(h => h.id).join(', ')}`);

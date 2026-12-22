@@ -8,7 +8,7 @@ export const pidSchema = z.int().positive().max(0xffffffff);
 export type Target = { alias: string; pid: number; window?: number };
 export type Targets = [Target, ...Target[]];
 export const appSchema = z.strictObject({
-  app: z.string().trim().min(1).max(120).describe('Name of an open app the user requested, e.g. Notepad or Excel.'),
+  app: z.string().trim().min(1).max(120).describe('Name of a requested app, e.g. mspaint, Notepad or Excel.'),
   title: z.string().trim().min(1).max(240).optional().describe('Optional title fragment from the user, for multiple windows.'),
 });
 export type App = z.infer<typeof appSchema>;
@@ -38,8 +38,9 @@ const action = z.union([
 ]);
 export type Action = z.infer<typeof action>;
 const message = z.string().trim().min(1).max(2000);
+export const maxActions = 12;
 const decision = z.discriminatedUnion('kind', [
-  z.strictObject({ kind: z.literal('act'), actions: z.array(action).min(1).max(6) }),
+  z.strictObject({ kind: z.literal('act'), actions: z.array(action).min(1).max(maxActions) }),
   z.strictObject({ kind: z.literal('wait') }),
   z.strictObject({ kind: z.literal('switch'), target: aliasSchema, note: z.string().max(800).optional() }),
   z.strictObject({ kind: z.literal('done'), answer: message, evidence: message }),
@@ -72,7 +73,16 @@ export function parseDecision(text: string, frame: Frame): Decision {
     throw new AgentError('Model did not return a single JSON decision. Nothing dispatched.');
   }
   const parsed = decision.safeParse(raw);
-  if (!parsed.success) throw new AgentError('Invalid decision or unsupported action. Nothing dispatched.');
+  if (!parsed.success) {
+    const issue = parsed.error.issues[0];
+    if (issue?.code === 'too_big' && issue.path[0] === 'actions' && issue.path.length === 1) {
+      const count = z.object({ actions: z.array(z.unknown()) }).parse(raw).actions.length;
+      throw new AgentError(`Model returned ${count} actions; the batch limit is ${maxActions}. Nothing dispatched.`);
+    }
+    const index = issue?.path[1];
+    const where = typeof index === 'number' ? ` at actions[${index}]` : '';
+    throw new AgentError(`Invalid decision or unsupported action${where}. Nothing dispatched.`);
+  }
   const value = parsed.data;
   if (value.kind === 'act') for (const step of value.actions) checkBounds(step, frame);
   return value;

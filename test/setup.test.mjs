@@ -101,4 +101,10 @@ test('independent MCP and Skill installation, OpenCode legacy layout and explici
   assert.equal((await setup('--harness', 'pi', '--skill-only')).code, 0);
   assert.match(await get('.pi/agent/skills/skypilot/SKILL.md'), /name: skypilot/);
   assert.ok(!existsSync(join(home, '.pi/agent/mcp.json')));
+  const path = '.pi/agent/skills/skypilot/SKILL.md';
+  await put(path, 'custom');
+  assert.notEqual((await setup('--harness', 'pi', '--skill-only')).code, 0);
+  assert.equal(await get(path), 'custom');
+  assert.equal((await setup('--harness', 'pi', '--skill-only', '--update-skill')).code, 0);
+  assert.match(await get(path), /Windows Paint/);
 });

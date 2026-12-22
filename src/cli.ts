@@ -19,7 +19,7 @@ const help = `SkyPilot ${version} • vision-only desktop agent
   skypilot status | stop               Inspect or interrupt the current task
 
 Setup:   --harness pi,claude,codex,droid,cursor,opencode,antigravity
-         --dry-run (preview only), --mcp-only or --skill-only
+         --dry-run (preview only), --mcp-only or --skill-only, --update-skill
 Targets: name an open app in your goal or use --app NAME [--title TEXT].
          --pid N or --target name=PID pins a process (plan only unless --execute).
 Model:   --model ID [--config FILE [--provider ID] [--key-env NAME]] [--effort low]
@@ -27,7 +27,8 @@ Model:   --model ID [--config FILE [--provider ID] [--key-env NAME]] [--effort l
 Limits:  --max-turns 12 (2-60), --timeout 120 (seconds, 5-600)
 
 Automatic targets allow input by default. --plan disables input, not image sharing.
-Input stays in the background. Use Ctrl+C or skypilot stop to interrupt.
+Input stays in the background unless you specify --foreground (real mouse and focus).
+Use Ctrl+C or skypilot stop to interrupt.
 During interactive runs, type a correction and press Enter to steer.`;
 
 function parseTargets(pid?: string, targets?: string[]): Targets {
@@ -58,9 +59,9 @@ function argumentsFromHost() {
   try {
     return parseArgs({ allowPositionals: true, options: {
       help: { type: 'boolean', short: 'h' }, version: { type: 'boolean', short: 'v' },
-      execute: { type: 'boolean' }, plan: { type: 'boolean' }, app: { type: 'string' }, title: { type: 'string' },
+      foreground: { type: 'boolean' }, execute: { type: 'boolean' }, plan: { type: 'boolean' }, app: { type: 'string' }, title: { type: 'string' },
       harness: { type: 'string', multiple: true }, 'dry-run': { type: 'boolean' },
-      'mcp-only': { type: 'boolean' }, 'skill-only': { type: 'boolean' },
+      'mcp-only': { type: 'boolean' }, 'skill-only': { type: 'boolean' }, 'update-skill': { type: 'boolean' },
       pid: { type: 'string' }, target: { type: 'string', multiple: true },
       'key-env': { type: 'string' }, model: { type: 'string' }, config: { type: 'string' }, provider: { type: 'string' }, effort: { type: 'string' },
       'max-turns': { type: 'string', default: '12' }, timeout: { type: 'string', default: '120' },
@@ -103,7 +104,7 @@ async function main() {
   const app = values.app !== undefined ? appSchema.safeParse({ app: values.app, title: values.title }) : undefined;
   if (app && !app.success) throw new AgentError('Expected an application name and nonempty title filter.');
   const settings: Settings = {
-    targets, model: await loadModel(values), execute: !values.plan && (!targets || Boolean(values.execute)),
+    targets, model: await loadModel(values), foreground: values.foreground ?? false, execute: !values.plan && (!targets || Boolean(values.execute)),
     maxTurns: limit(values['max-turns'], 2, 60), timeoutMs: 1000 * limit(values.timeout, 5, 600),
   };
   if (command === 'mcp') return serve(settings, shutdown.signal);

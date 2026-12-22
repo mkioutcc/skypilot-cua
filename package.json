@@ -1,6 +1,6 @@
 {
   "name": "skypilot-cua",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "A vision-only desktop agent for Cua Driver, exposed as a CLI and a stdio MCP server.",
   "type": "module",
   "repository": {

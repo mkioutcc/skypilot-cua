@@ -8,6 +8,7 @@ export type Settings = {
   model: ModelConfig;
   targets?: Targets;
   execute: boolean;
+  foreground: boolean;
   maxTurns: number;
   timeoutMs: number;
 };
@@ -61,12 +62,12 @@ export class Run {
     const signal = AbortSignal.any([caller, timeout, this.stopRequest.signal]);
     let outcome: Outcome;
     try {
-      const targets = this.settings.targets ?? await resolveTargets(goal, apps, signal);
+      const targets = this.settings.targets ?? await resolveTargets(goal, apps, signal, this.settings.execute);
       this.active = targets[0].alias;
       for (const target of targets) {
         const win = new LiveWindow(signal, target.window);
         this.windows.set(target.alias, win);
-        await win.connect(target.pid);
+        await win.connect(target.pid, this.settings.foreground && this.settings.execute);
       }
       outcome = await this.loop(goal, signal);
       signal.throwIfAborted();
@@ -154,6 +155,9 @@ export class Run {
           if (lastInput.data === frame.data) {
             this.phase = 'observing';
             frame = await win.observe(true);
+            if (!this.settings.foreground && actions.some(a => 'drag' in a) && lastInput.data === frame.data) {
+              return { kind: 'blocked', reason: 'Background drag produced no visible change. Inspect the canvas before retrying. Foreground mode uses the real pointer.' };
+            }
           }
           continue;
         }

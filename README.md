@@ -17,7 +17,7 @@ npm install -g ".\$package"
 skypilot --version
 ```
 
-套件來源是 GitHub，尚未發布到 npm 官網。已經安裝 0.2.0 以上且能執行 `skypilot --version`，可以直接進行下一步。
+套件來源是 GitHub，尚未發布到 npm 官網。已經安裝 0.2.1 以上且能執行 `skypilot --version`，可以直接進行下一步。
 
 ## 2. 設定模型
 
@@ -45,7 +45,9 @@ skypilot setup
 
 這個指令會自動偵測已安裝的工具，加入 `skypilot` MCP 伺服器，並安裝 [SkyPilot Skill](skills/skypilot/SKILL.md)。MCP 負責執行任務，Skill 讓聊天工具知道何時委派、如何中止和回報。它不會把金鑰寫進設定檔。
 
-**完全關閉再開啟你的聊天工具或 IDE**，讓它載入 MCP、Skill 和新的環境變數。若 Pi 已經讀到環境變數，用 `/reload` 重新載入即可，再用 `/mcp` 確認 `skypilot` 已連線並有 4 個工具。
+Pi 使用者可以輸入 `/reload`，再用 `/mcp` 確認 `skypilot` 已連線並有 4 個工具。如果 Pi 在設定環境變數之前已啟動，SkyPilot 在 Windows 會從帳戶設定讀取完整的模型、端點與金鑰組合。其他工具請重新啟動以載入 MCP 和 Skill。
+
+從舊版升級時，若已安裝的 Skill 不同，請先確認沒有要保留的自訂內容，再執行 `skypilot setup --harness pi --update-skill`。
 
 要限制安裝範圍才需要這些選項：
 
@@ -72,11 +74,25 @@ skypilot run --app Notepad '輸入「你好，SkyPilot」，再讀回文字，�
 
 操作會使用模型額度。想先看預計動作而不點擊或輸入，可加上 `--plan`。這仍會將畫面送給模型。
 
+### 用小畫家畫圖
+
+Windows 版小畫家有時不接受背景拖曳。要操作畫布，可以在 Pi 中直接說：
+
+> 用 SkyPilot 前景操作，打開一個新的小畫家，畫一個黑色三角形，確認畫布有出現三條邊，不要儲存。
+
+這次任務可能移動實體滑鼠、切換焦點，畫面也可能包含遮住小畫家的視窗。操作期間請保持畫布可見、暫時不要移動滑鼠。只說「打開小畫家」會優先使用現有可見視窗。其他程式仍需先開啟。
+
+命令列也可以指定這次使用前景模式：
+
+```powershell
+skypilot run --foreground --app mspaint '打開一個新的小畫家，畫一個三角形，不要儲存。'
+```
+
 ## 操作中與停止
 
 - 在另一個 PowerShell 視窗輸入 `skypilot status` 查看進度，或 `skypilot stop` 中止。已經送出的動作無法撤銷。
 - 從命令列執行任務時，可直接輸入新的指示按 Enter，或按 Ctrl+C 停止。
-- 同一台電腦的同一帳號一次執行一個 SkyPilot 任務。一個任務最多可操作四個已開啟的視窗。使用背景輸入，不會自行切換到前景模式。
+- 同一台電腦的同一帳號一次執行一個 SkyPilot 任務。一個任務最多可操作四個已開啟的視窗。預設使用背景輸入，不會自行切換到前景模式。
 
 ## 常見問題
 

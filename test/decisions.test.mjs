@@ -19,7 +19,19 @@ test('only accepts integer pixels inside the current frame and bounded batches',
     { key: 'win+r' }, { insert: 'abc\r\n' }, { insert: 'hi', ...click }, { run_script: 'no' },
   ]) assert.throws(() => plan([click, invalid]));
   assert.throws(() => plan([]));
-  assert.throws(() => plan(Array(7).fill(click)));
+  assert.throws(() => plan(Array(13).fill(click)), /13.*12/);
+});
+
+test('accepts a seven-step Paint batch and checks every action up to the live driver limit', () => {
+  const batch = [
+    { click: { point: [308, 61] } }, { drag: [388, 275, 310, 163] }, { drag: [310, 163, 437, 241] },
+    { drag: [594, 241, 720, 163] }, { drag: [720, 163, 640, 275] }, { click: { point: [339, 61] } }, { drag: [365, 227, 664, 452] },
+  ];
+  const parse = actions => parseDecision(JSON.stringify({ kind: 'act', actions }), { width: 1024, height: 576 });
+  assert.deepEqual(parse(batch).actions, batch);
+  assert.equal(parse(Array(12).fill(click)).actions.length, 12);
+  assert.throws(() => parse([...batch, { drag: [1, 2, 1024, 576] }]), /outside/);
+  assert.throws(() => parse([...batch, { drag: [1, 2] }]), /actions\[7\]/);
 });
 
 test('requires a single completed decision, and evidence for a success claim', () => {

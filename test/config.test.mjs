@@ -5,6 +5,20 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { loadModel } from '../dist/config.js';
 
+test('an explicit process endpoint cannot inherit a key saved for another host', async t => {
+  const values = { SKYPILOT_CONFIG: '', SKYPILOT_PROVIDER: '', SKYPILOT_MODEL: 'vision', SKYPILOT_BASE_URL: 'https://unrelated.invalid/v1' };
+  for (const key of [...Object.keys(values), 'SKYPILOT_API_KEY']) {
+    const original = process.env[key];
+    t.after(() => {
+      if (original === undefined) delete process.env[key];
+      else process.env[key] = original;
+    });
+  }
+  Object.assign(process.env, values);
+  delete process.env.SKYPILOT_API_KEY;
+  await assert.rejects(loadModel({}), /Set SKYPILOT_API_KEY/);
+});
+
 test('provider JSON cannot choose an unrelated process secret', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'skypilot-config-'));
   const config = join(dir, 'provider.json');

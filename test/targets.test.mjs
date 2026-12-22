@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { matchWindows } from '../dist/targets.js';
+import { matchWindows, needsPaint } from '../dist/targets.js';
 
 const open = (pid, id, name, title) => ({ pid, window_id: id, app_name: name, title, is_on_screen: true, minimized: false });
 const windows = [
@@ -30,6 +30,27 @@ test('words to type and ordinary nouns do not select additional programs', () =>
   assert.equal(matchWindows('用 VS Code 讀取內容', undefined, apps)[0].window, 45);
   assert.equal(matchWindows('讀取 Word 的標題', undefined, apps)[0].window, 29);
   assert.equal(matchWindows('讀取內容', [{ app: 'word' }], apps)[0].window, 29);
+});
+
+test('launches Paint only on a request to open it, reusing existing canvases unless explicitly asked for a new one', () => {
+  const existing = [open(7, 41, 'mspaint.exe', '未命名 - 小畫家')];
+  assert.equal(needsPaint('打開小畫家畫圖', undefined, []), true);
+  assert.equal(needsPaint('請打開小畫家', [{ app: 'Paint  小畫家' }], existing), false);
+  assert.equal(needsPaint('打開一個新的小畫家', [{ app: 'Paint' }], existing), true);
+  assert.equal(needsPaint('Open a new Paint window', undefined, existing), true);
+  assert.equal(needsPaint('用記事本輸入「打開小畫家」', undefined, []), false);
+  assert.equal(needsPaint('Do not open Paint', undefined, []), false);
+  assert.equal(needsPaint('不要打開小畫家', undefined, []), false);
+  assert.equal(needsPaint('Open Paint', [{ app: 'Notepad' }], []), false);
+  assert.equal(needsPaint('讀取小畫家', undefined, []), false);
+});
+
+test('Paint names from bilingual harnesses resolve to the same Windows app', () => {
+  const paint = [open(7, 41, 'mspaint.exe', '未命名 - 小畫家')];
+  for (const app of ['Paint  小畫家', '小畫家 (Paint)', 'Microsoft Paint', '小畫家', 'MSPaint.exe']) {
+    assert.deepEqual(matchWindows('打開小畫家', [{ app, title: '小畫家' }], paint), [{ alias: 'mspaint', pid: 7, window: 41 }]);
+  }
+  assert.throws(() => matchWindows('read', [{ app: 'Paint Word' }], paint), /No visible/);
 });
 
 test('document titles distinguish windows of one process, without silently choosing another', () => {

@@ -1,4 +1,7 @@
+import { execFile } from 'node:child_process';
 import { readFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { promisify } from 'node:util';
 import { z } from 'zod';
 import { AgentError } from './contract.js';
 
@@ -31,8 +34,33 @@ async function selectedProvider(path: string, id?: string) {
   return selected.data;
 }
 
-export async function loadModel(options: ModelOptions): Promise<ModelConfig> {
+const execute = promisify(execFile);
+
+async function savedValue(reg: string, name: string) {
+  try {
+    const { stdout } = await execute(reg, ['query', join('HKCU', 'Environment'), '/v', name], { windowsHide: true, timeout: 2000 });
+    return stdout.match(/\bREG_SZ[ \t]+([^\r\n]+)/)?.[1]?.trim();
+  } catch {
+    return undefined;
+  }
+}
+
+// A long-lived host can spawn MCP with the environment from before setup.
+async function modelEnvironment(options: ModelOptions): Promise<NodeJS.ProcessEnv> {
   const env = process.env;
+  if (process.platform !== 'win32' || !env.SystemRoot || options.config || env.SKYPILOT_CONFIG ||
+      env.SKYPILOT_API_KEY !== undefined || env.SKYPILOT_BASE_URL !== undefined) return env;
+  const reg = join(env.SystemRoot, 'System32', 'reg.exe');
+  const [model, baseUrl, apiKey] = await Promise.all([
+    savedValue(reg, 'SKYPILOT_MODEL'), savedValue(reg, 'SKYPILOT_BASE_URL'), savedValue(reg, 'SKYPILOT_API_KEY'),
+  ]);
+  if (!baseUrl || !apiKey) return env;
+  return { SKYPILOT_MODEL: env.SKYPILOT_MODEL ?? model, SKYPILOT_BASE_URL: baseUrl,
+    SKYPILOT_API_KEY: apiKey, SKYPILOT_EFFORT: env.SKYPILOT_EFFORT, SKYPILOT_PROVIDER: env.SKYPILOT_PROVIDER };
+}
+
+export async function loadModel(options: ModelOptions): Promise<ModelConfig> {
+  const env = await modelEnvironment(options);
   const path = options.config ?? env.SKYPILOT_CONFIG;
   const id = options.provider ?? env.SKYPILOT_PROVIDER;
   if (id && !path) throw new AgentError('Set --config when using --provider.');

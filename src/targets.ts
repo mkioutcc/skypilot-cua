@@ -1,8 +1,9 @@
 import { AgentError, type App, type Target, type Targets } from './contract.js';
-import { listWindows, type WindowInfo } from './cua.js';
+import { launchPaint, listWindows, type WindowInfo } from './cua.js';
 
 const aliases = new Map([
   ['記事本', 'notepad'], ['记事本', 'notepad'], ['小畫家', 'mspaint'], ['paint', 'mspaint'],
+  ['microsoft paint', 'mspaint'], ['ms paint', 'mspaint'],
   ['小算盤', 'calculatorapp'], ['計算機', 'calculatorapp'], ['calculator', 'calculatorapp'],
   ['word', 'winword'], ['powerpoint', 'powerpnt'], ['edge', 'msedge'], ['google chrome', 'chrome'],
   ['visual studio code', 'code'], ['vs code', 'code'], ['vscode', 'code'], ['檔案總管', 'explorer'],
@@ -13,12 +14,20 @@ function normalize(text: string) {
 }
 
 function appName(text: string) {
-  return normalize(text).replace(/\.(exe|app)$/u, '');
+  return normalize(text).replace(/\.(exe|app)$/u, '').replace(/\s+/gu, ' ');
+}
+
+function canonicalApp(app: string) {
+  const raw = appName(app);
+  const known = aliases.get(raw);
+  if (known) return known;
+  const parts = raw.split(/[\s()（）/·-]+/u).filter(Boolean);
+  const [first, ...rest] = parts.map(part => aliases.get(part) ?? part);
+  return first && rest.every(part => part === first) ? first : raw;
 }
 
 function names(app: string) {
-  const raw = appName(app);
-  const canonical = aliases.get(raw) ?? raw;
+  const canonical = canonicalApp(app);
   return [canonical, ...Array.from(aliases).filter(([, name]) => name === canonical).map(([alias]) => alias)];
 }
 
@@ -36,8 +45,12 @@ function position(goal: string, name: string) {
   return -1;
 }
 
+function withoutQuotes(goal: string) {
+  return goal.normalize('NFKC').replace(/「[^」]*」|『[^』]*』|“[^”]*”|"[^"]*"|(?<![a-z])'[^']*'/giu, '「」');
+}
+
 function infer(goal: string, windows: WindowInfo[]): App[] {
-  const text = goal.normalize('NFKC').replace(/「[^」]*」|『[^』]*』|“[^”]*”|"[^"]*"|(?<![a-z])'[^']*'/giu, '「」');
+  const text = withoutQuotes(goal);
   const candidates = Array.from(new Set(windows.map(w => appName(w.app_name)).filter(Boolean)));
   return candidates.map(app => ({ app, index: Math.min(...names(app).map(name => position(text, name)).filter(i => i >= 0)) }))
     .filter(entry => Number.isFinite(entry.index)).sort((a, b) => a.index - b.index).map(({ app }) => ({ app }));
@@ -68,8 +81,21 @@ export function matchWindows(goal: string, requested: App[] | undefined, windows
   return [first, ...others];
 }
 
-export async function resolveTargets(goal: string, apps: App[] | undefined, signal: AbortSignal) {
+export function needsPaint(goal: string, apps: App[] | undefined, windows: WindowInfo[]) {
+  if (apps && !apps.some(a => canonicalApp(a.app) === 'mspaint')) return false;
+  const request = withoutQuotes(goal);
+  const open = /(?:^|[。;,\s]|請|幫我)(?:打開|開啟|啟動|open|launch|start)\s*(?:一個|a\s+)?(新的?|new\s+)?\s*(?:Windows\s*)?(?:小畫家|(?:ms|microsoft)?\s*paint\b)/iu.exec(request);
+  if (!open || /(?:不要|不用|勿|別|do not|don't)\s*$/iu.test(request.slice(0, open.index).trimEnd())) return false;
+  return Boolean(open[1]) || !windows.some(w => canonicalApp(w.app_name) === 'mspaint');
+}
+
+export async function resolveTargets(goal: string, apps: App[] | undefined, signal: AbortSignal, execute: boolean) {
   const only = apps?.length === 1 ? apps[0] : undefined;
-  const filter = only && !aliases.has(appName(only.app)) ? appName(only.app) : undefined;
-  return matchWindows(goal, apps, await listWindows(signal, filter));
+  const filter = only && canonicalApp(only.app) === appName(only.app) ? appName(only.app) : undefined;
+  let windows = await listWindows(signal, filter);
+  if (execute && process.platform === 'win32' && needsPaint(goal, apps, windows)) {
+    const fresh = await launchPaint(signal, windows);
+    windows = [...windows.filter(w => canonicalApp(w.app_name) !== 'mspaint'), ...fresh];
+  }
+  return matchWindows(goal, apps, windows);
 }

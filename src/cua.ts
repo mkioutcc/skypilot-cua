@@ -1,5 +1,6 @@
 import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
+import { setTimeout as delay } from 'node:timers/promises';
 import { delimiter, isAbsolute, join, resolve } from 'node:path';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
@@ -33,13 +34,13 @@ function driverPath() {
   return found;
 }
 
-function driverTransport(pid?: number) {
+function driverTransport(pid?: number, foreground = false) {
   const env: Record<string, string> = {};
   for (const [key, value] of Object.entries(process.env)) {
     if (value && key.startsWith('CUA_DRIVER_')) env[key] = value;
   }
   return new StdioClientTransport({
-    command: driverPath(), args: ['mcp', '--direct', ...(pid ? ['--pid', String(pid)] : ['--legacy-mcp'])],
+    command: driverPath(), args: ['mcp', '--direct', ...(pid ? ['--pid', String(pid)] : ['--legacy-mcp']), ...(foreground ? ['--foreground'] : [])],
     env, cwd: homedir(), stderr: 'ignore', maxBufferSize: 32 * 1024 * 1024,
   });
 }
@@ -50,21 +51,46 @@ const listing = z.object({ windows: z.array(z.object({
 })) });
 export type WindowInfo = z.infer<typeof listing>['windows'][number];
 
-export async function listWindows(signal: AbortSignal, app?: string): Promise<WindowInfo[]> {
+async function withCatalog<T>(signal: AbortSignal, use: (client: Client) => Promise<T>) {
   signal.throwIfAborted();
   const client = new Client({ name: 'skypilot-cua', version });
-  const options = { signal, timeout: 5000 };
   try {
-    await client.connect(driverTransport(), options);
-    const result = await client.callTool({ name: 'list_windows', arguments: { on_screen_only: true, app } }, undefined, options);
-    if (result.isError) throw new AgentError('Window discovery was refused.');
-    return listing.parse(result.structuredContent).windows.filter(w => w.is_on_screen && !w.minimized && w.title.trim());
+    await client.connect(driverTransport(), { signal, timeout: 5000 });
+    return await use(client);
   } catch (err) {
     if (err instanceof AgentError) throw err;
-    throw new AgentError('Cannot list available windows. Check Cua Driver.');
+    throw new AgentError('Cannot access application windows. Check Cua Driver.');
   } finally {
     await client.close();
   }
+}
+
+async function visibleWindows(client: Client, signal: AbortSignal, filter: { app?: string; pid?: number }) {
+  const result = await client.callTool({ name: 'list_windows', arguments: { on_screen_only: true, ...filter } }, undefined, { signal, timeout: 5000 });
+  if (result.isError) throw new AgentError('Window discovery was refused.');
+  return listing.parse(result.structuredContent).windows.filter(w => w.is_on_screen && !w.minimized && w.title.trim());
+}
+
+export function listWindows(signal: AbortSignal, app?: string) {
+  return withCatalog(signal, client => visibleWindows(client, signal, { app }));
+}
+
+export function launchPaint(signal: AbortSignal, previous: WindowInfo[]) {
+  return withCatalog(signal, async client => {
+    const result = await client.callTool({
+      name: 'launch_app', arguments: { aumid: 'Microsoft.Paint_8wekyb3d8bbwe!App' },
+    }, undefined, { signal, timeout: 10000 });
+    const launched = z.object({ pid: pidSchema }).safeParse(result.structuredContent);
+    if (result.isError || !launched.success) throw new AgentError('Cua could not open Windows Paint. Check its installation.');
+    const deadline = Date.now() + 5000;
+    do {
+      const windows = await visibleWindows(client, signal, { pid: launched.data.pid });
+      const fresh = windows.filter(w => !previous.some(old => old.pid === w.pid && old.window_id === w.window_id));
+      if (fresh.length) return fresh;
+      await delay(150, undefined, { signal });
+    } while (Date.now() < deadline);
+    throw new AgentError('No new Paint window appeared. Existing canvases were not modified.');
+  });
 }
 
 export class LiveWindow {
@@ -84,10 +110,10 @@ export class LiveWindow {
     });
   }
 
-  async connect(pid: number) {
+  async connect(pid: number, foreground = false) {
     this.signal.throwIfAborted();
     const options = { signal: this.signal, timeout: 5000 };
-    const transport = driverTransport(pid);
+    const transport = driverTransport(pid, foreground);
     try {
       await this.client.connect(transport, options);
       const { tools } = await this.client.listTools({}, options);
