@@ -27,10 +27,11 @@ export class Bar {
   private ready = false;
   private readonly queue: ToBar[] = [];
   corner: Preferences['corner'];
+  compact = true;
 
   constructor(corner: Preferences['corner'], private readonly moved: (corner: Preferences['corner']) => void) {
     this.corner = corner;
-    this.window = private_(new BrowserWindow({ ...quiet, ...Bar.size, title: 'SkyPilot', webPreferences }));
+    this.window = private_(new BrowserWindow({ ...quiet, ...Bar.size, type: 'toolbar', title: 'SkyPilot', webPreferences }));
     this.window.setIgnoreMouseEvents(true, { forward: true });
     void this.window.loadFile(page('bar'));
   }
@@ -52,8 +53,11 @@ export class Bar {
     return { x: Math.round(x + (corner === 'left' ? 0 : corner === 'right' ? free : free / 2)), y };
   }
 
-  show(focus: boolean) {
-    if (!this.window.isVisible()) {
+  /** Without a wish for compact it keeps its current form. */
+  show(focus: boolean, compact = this.compact) {
+    this.compact = compact;
+    // Called by the user, it comes to the screen they are on.
+    if (focus || !this.window.isVisible()) {
       const display = screen.getDisplayNearestPoint(screen.getCursorScreenPoint());
       this.window.setBounds({ ...this.home(this.corner, display), ...Bar.size });
     }
@@ -62,7 +66,11 @@ export class Bar {
       this.window.focus();
     } else this.window.showInactive();
     this.window.moveTop();
-    this.send({ type: 'shown', focus });
+    this.tell(focus);
+  }
+
+  private tell(focus: boolean) {
+    this.send({ type: 'shown', focus, compact: this.compact, corner: this.corner });
   }
 
   hide() {
@@ -107,6 +115,7 @@ export class Bar {
     this.corner = share < 0.34 ? 'left' : share > 0.66 ? 'right' : 'center';
     this.moved(this.corner);
     this.window.setBounds({ ...this.home(this.corner, display), ...Bar.size });
+    this.tell(false);
   }
 }
 

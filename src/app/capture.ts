@@ -1,5 +1,5 @@
 /** Runs in a hidden window. Keeps the newest frame of each screen and notices when it stops changing. */
-type Live = { track: MediaStreamTrack; latest?: VideoFrame; small: OffscreenCanvas; width: number; height: number; light: Uint8Array; changedAt: number };
+type Live = { track: MediaStreamTrack; latest?: VideoFrame; small: OffscreenCanvas; width: number; height: number; light: Uint8Array; before: Uint8Array; changedAt: number };
 const live = new Map<string, Live>();
 const cell = 8;
 const pause = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
@@ -23,6 +23,9 @@ function measure(screen: Live, frame: VideoFrame) {
   if (changed > 12) screen.changedAt = performance.now();
 }
 
+/** Whether anything moved since the last step began. */
+const answered = ({ light, before }: Live) => light.some((value, i) => Math.abs(value - (before[i] ?? 0)) > 3);
+
 async function follow(screen: Live) {
   const reader = new MediaStreamTrackProcessor({ track: screen.track }).readable.getReader();
   while (true) {
@@ -43,7 +46,7 @@ const api = {
     const scale = Math.min(1, longest / Math.max(width, height));
     const image = { width: Math.round(width * scale), height: Math.round(height * scale) };
     const small = new OffscreenCanvas(Math.ceil(image.width / cell), Math.ceil(image.height / cell));
-    const screen: Live = { track, small, ...image, light: new Uint8Array(small.width * small.height), changedAt: performance.now() };
+    const screen: Live = { track, small, ...image, light: new Uint8Array(small.width * small.height), before: new Uint8Array(), changedAt: performance.now() };
     track.addEventListener('ended', () => live.delete(name));
     live.set(name, screen);
     void follow(screen).catch(() => {}).finally(() => { if (live.get(name) === screen) live.delete(name); });
@@ -55,7 +58,12 @@ const api = {
     while (!screen.latest && performance.now() - begin < 4000) await pause(20);
     if (settle) {
       await pause(110);
-      while (performance.now() - screen.changedAt < 160 && performance.now() - begin < 1500) await pause(20);
+      while (performance.now() - begin < 1500) {
+        const calm = performance.now() - screen.changedAt >= 160;
+        // Many apps answer only after a moment. Without any answer yet they get longer.
+        if (calm && (answered(screen) || performance.now() - begin > 700)) break;
+        await pause(20);
+      }
     }
     if (!screen.latest) throw new Error('No screen image yet.');
     const canvas = new OffscreenCanvas(screen.width, screen.height);
@@ -64,12 +72,14 @@ const api = {
     context.imageSmoothingQuality = 'high';
     context.drawImage(screen.latest, 0, 0, screen.width, screen.height);
     const { light, small } = screen;
+    screen.before = light;
     const blob = await canvas.convertToBlob({ type: 'image/jpeg', quality: 0.86 });
     return { width: screen.width, height: screen.height, columns: small.width, rows: small.height, light, jpeg: new Uint8Array(await blob.arrayBuffer()) };
   },
   grid(name: string) {
     const screen = live.get(name);
     if (!screen) throw new Error('Screen not captured.');
+    screen.before = screen.light;
     return { columns: screen.small.width, rows: screen.small.height, light: screen.light };
   },
   stop() {

@@ -9,7 +9,7 @@ import { doubleEscape, Hand } from '../hand.js';
 import type { Message } from '../model.js';
 import type { Preferences } from '../preferences.js';
 import { Session, type Result } from '../session.js';
-import { Apps, WindowWorld } from '../targets.js';
+import { Apps, namedApps, needsScreen, WindowWorld } from '../targets.js';
 import { desktopReachable, device, foreground, raise, refusesInput, windowAt, windowExists, windowRect } from '../win32.js';
 import type { Stage, World } from '../world.js';
 import { LiveEye } from './eye.js';
@@ -70,6 +70,12 @@ export class Conductor {
     return windowExists(this.userWindow) ? this.userWindow : 0;
   }
 
+  returnFocus() {
+    if (!this.ours(foreground())) return;
+    const window = this.lastUserWindow();
+    if (!window || !raise(window)) this.setup.bar.window.blur();
+  }
+
   private shell(): Shell {
     return {
       reachable: desktopReachable, windowAt, foreground, refusesInput, area: windowRect, raise,
@@ -81,8 +87,7 @@ export class Conductor {
       },
       shield: work => this.setup.bar.shield(async () => {
         if (this.ours(foreground())) {
-          const window = this.lastUserWindow();
-          if (!window || !raise(window)) this.setup.bar.window.blur();
+          this.returnFocus();
           await delay(40);
         }
         const follow = setInterval(() => this.setup.overlay.agent(device.cursor()), 16);
@@ -118,7 +123,7 @@ export class Conductor {
       review: async (text, signal) => {
         const ms = 4000;
         const approved = new Promise<void>(resolve => { this.approve = resolve; });
-        bar.show(false);
+        if (!bar.visible) bar.show(false);
         bar.send({ type: 'review', text, ms });
         try {
           await Promise.race([approved, delay(ms, undefined, { signal })]);
@@ -131,7 +136,10 @@ export class Conductor {
     };
   }
 
-  private async arrive({ goal, apps = [], foreground: visible, plan }: Request, signal: AbortSignal): Promise<World> {
+  private async arrive({ goal, apps: named, foreground: visible, plan, speaking }: Request, signal: AbortSignal): Promise<World> {
+    // A request for a certain app leaves the mouse to the user. Half a spoken sentence is not certain yet.
+    const quiet = !named && !speaking && this.setup.preferences().background && !needsScreen(goal);
+    const apps = named ?? (quiet ? namedApps(goal, await this.driver.windows(signal)).slice(0, 4) : []);
     const body = { ...this.body, apps: new Apps(this.driver) };
     const front = async (window: { pid: number; window?: number }, inner: AbortSignal) => {
       if (window.window && !raise(window.window)) await this.driver.call('bring_to_front', { pid: window.pid, window_id: window.window }, inner);
@@ -200,7 +208,7 @@ export class Conductor {
     if (this.session) return { kind: 'busy', reason: 'SkyPilot is working on another task. Try again when it has finished.' };
     const { bar } = this.setup;
     const wasVisible = bar.visible;
-    bar.show(false);
+    if (!wasVisible) bar.show(false, true);
     const result = await this.run({ goal, apps, foreground: visible, plan, from }, [], gone);
     this.report(result);
     if (!wasVisible) setTimeout(() => { if (!this.busy && !bar.window.isFocused()) bar.hide(); }, 9000);

@@ -11,12 +11,15 @@ const go = find('go', HTMLButtonElement);
 const lines = find('lines', HTMLOListElement);
 const review = find('review', HTMLElement);
 const clear = find('clear', HTMLButtonElement);
+const unfold = find('unfold', HTMLButtonElement);
 let text = texts(navigator.language);
 let busy = false;
 let mood: Mood = 'idle';
 let microphone = '';
 let sound: { stop(): void } | undefined;
 let live: HTMLLIElement | undefined;
+let compact = true;
+let fading: ReturnType<typeof setTimeout> | undefined;
 
 const open = (id: string, on: boolean) => find(id, HTMLElement).classList.toggle('open', on);
 
@@ -33,9 +36,32 @@ function line(kind: string, words: string) {
   item.className = kind;
   item.textContent = words;
   lines.append(item);
-  open('feed', true);
+  peek(kind);
   item.scrollIntoView({ block: 'end' });
   return item;
+}
+
+/** The compact row shows the newest message for a moment. Questions and problems stay until the user reacts. */
+function peek(kind = '') {
+  clearTimeout(fading);
+  open('feed', !compact || Boolean(kind));
+  if (compact && kind && kind !== 'question' && kind !== 'problem' && kind !== 'you live') fading = setTimeout(fade, 7000);
+}
+function fade() {
+  if (!compact) return;
+  if (card.matches(':hover')) fading = setTimeout(fade, 1500);
+  else open('feed', false);
+}
+
+function shape(next: boolean) {
+  compact = next;
+  card.classList.toggle('compact', compact);
+  peek();
+  if (!compact) {
+    open('feed', lines.childElementCount > 0);
+    lines.lastElementChild?.scrollIntoView({ block: 'end' });
+  }
+  showMood();
 }
 
 function showMood(task?: string, from?: string) {
@@ -45,7 +71,9 @@ function showMood(task?: string, from?: string) {
   find('mood', HTMLElement).textContent = busy ? `${origin}${text[mood]}` : sound ? text.listening : '';
   find('hint', HTMLElement).textContent = busy ? text.stopHint : '';
   open('status', mood !== 'reviewing' && (busy || Boolean(sound)));
-  input.placeholder = busy ? text.placeholderBusy : text.placeholder;
+  // The narrow row has space for a few words only.
+  const brief = busy ? text[mood].split(/[，.]/)[0] ?? '' : sound ? text.listening : text.idle;
+  input.placeholder = compact ? brief : busy ? text.placeholderBusy : text.placeholder;
   if (from && task && lines.lastElementChild?.textContent !== task) line('you', task);
   arm();
 }
@@ -71,6 +99,8 @@ function hello(message: Extract<ToBar, { type: 'hello' }>) {
   find('input-label', HTMLElement).textContent = text.placeholder;
   find('settings', HTMLElement).textContent = text.settings;
   find('hide', HTMLElement).textContent = text.hide;
+  unfold.title = text.unfold;
+  unfold.setAttribute('aria-label', text.unfold);
   find('review-title', HTMLElement).textContent = text.reviewing;
   find('review-cancel', HTMLElement).textContent = text.cancel;
   find('review-go', HTMLElement).textContent = text.goNow;
@@ -137,6 +167,7 @@ async function showMic(mic: Microphone) {
   if (mic.state === 'downloading' || mic.state === 'starting') {
     open('status', true);
     find('mood', HTMLElement).textContent = mic.state === 'starting' ? text.starting : fill(text.downloading, { share: Math.floor(mic.share * 100) });
+    if (compact) input.placeholder = find('mood', HTMLElement).textContent;
   }
 }
 
@@ -160,6 +191,7 @@ sky.on((message: ToBar) => {
       if (message.final) {
         live.classList.remove('live');
         live = undefined;
+        peek('you');
       }
       return;
     case 'mic': void showMic(message.mic); return;
@@ -169,7 +201,8 @@ sky.on((message: ToBar) => {
     case 'look': return paint(message.look);
     case 'toggle-mic': micButton.click(); return;
     case 'shown':
-      document.body.classList.remove('away');
+      card.dataset.corner = message.corner;
+      shape(message.compact);
       if (message.focus) input.focus();
   }
 });
@@ -195,7 +228,8 @@ input.addEventListener('keydown', event => {
     form.requestSubmit();
   } else if (event.key === 'Escape' && !busy) {
     if (input.value) input.value = '';
-    else leave();
+    else if (compact) sky.send({ type: 'leave' });
+    else sky.send({ type: 'fold', compact: true });
     arm();
   }
 });
@@ -205,13 +239,11 @@ addEventListener('keydown', event => {
     micButton.click();
   }
 });
-function leave() {
-  document.body.classList.add('away');
-  setTimeout(() => sky.send({ type: 'hide' }), 180);
-}
 micButton.addEventListener('click', () => sky.send({ type: 'mic', on: micState === 'off' || micState === 'failed' }));
 find('settings', HTMLElement).addEventListener('click', () => sky.send({ type: 'settings' }));
-find('hide', HTMLElement).addEventListener('click', leave);
+find('hide', HTMLElement).addEventListener('click', () => sky.send({ type: 'fold', compact: true }));
+unfold.addEventListener('click', () => sky.send({ type: 'fold', compact: false }));
+lines.addEventListener('click', () => { if (compact && !getSelection()?.toString()) sky.send({ type: 'fold', compact: false }); });
 clear.addEventListener('click', () => sky.send({ type: 'clear' }));
 find('review-cancel', HTMLElement).addEventListener('click', () => sky.send({ type: 'review', go: false }));
 find('review-go', HTMLElement).addEventListener('click', () => sky.send({ type: 'review', go: true }));

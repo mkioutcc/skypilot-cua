@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { Apps, namedApps, pickWindow, wantsNew } from '../dist/targets.js';
+import { Apps, namedApps, needsScreen, pickWindow, wantsNew } from '../dist/targets.js';
 
 const open = (id, name, title, z = id, minimized = false) => ({ pid: id * 10, window_id: id, app_name: name, title, is_on_screen: true, minimized, z_index: z });
 const windows = [
@@ -86,4 +86,9 @@ test('a window the user already had is never handed out as a new one', async () 
   const fresh = await apps.show('Paint', { goal: '', fresh: true, launch: true }, never);
   assert.notEqual(fresh.window_id, 900);
   assert.equal(rows.length, 2);
+});
+
+test('only pointing out, drawing and dragging need the visible screen', () => {
+  for (const goal of ['記事本的字型在哪裡改？', '在小畫家畫一隻貓', '把 Excel 的圖表拖到右邊', 'Show me where Excel sorts', 'How do I sort in Excel?']) assert.equal(needsScreen(goal), true, goal);
+  for (const goal of ['打開小畫家', '在記事本輸入「怎麼畫貓」', '讀出 Excel 的合計', 'Type hello in Notepad', '用小算盤算 128 × 46']) assert.equal(needsScreen(goal), false, goal);
 });

@@ -8,7 +8,7 @@ import { imageSize } from 'image-size';
 import { z } from 'zod';
 import { AgentError, pidSchema, type Input, type Point } from './contract.js';
 import { version } from './version.js';
-import { pngGrid, targetMoved, type Frame } from './view.js';
+import { identical, pngGrid, targetMoved, type Frame } from './view.js';
 import { Changed, NeedsDesktop, type Surface } from './world.js';
 
 export const installHelp = 'Install Cua Driver from https://cua.ai/docs or set SKYPILOT_DRIVER.';
@@ -180,10 +180,16 @@ export class LiveWindow implements Surface {
   async observe(signal: AbortSignal, settle = false) {
     if (!this.current && this.options.window !== undefined) this.seen = await this.capture({ window: this.options.window }, signal);
     else {
-      this.seen = await this.capture(settle ? { wait_for: 'change', wait_ms: 500 } : {}, signal);
+      // Many apps answer only after a moment. Once something moved, a short calm is enough.
+      const answered = this.current && this.seen && !identical(this.seen.grid, this.current.grid);
+      this.seen = await this.capture(settle ? { wait_for: 'change', wait_ms: answered ? 160 : 700 } : {}, signal);
       for (let i = 0; settle && this.dirty && i < 4; i++) this.seen = await this.capture({ wait_for: 'change', wait_ms: 200 }, signal);
     }
     return this.seen;
+  }
+
+  async peek(signal: AbortSignal) {
+    return (this.current && !this.dirty ? this.current : await this.capture({}, signal)).grid;
   }
 
   async perform(step: Input, signal: AbortSignal) {

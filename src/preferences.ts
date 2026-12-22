@@ -19,6 +19,10 @@ const schema = z.object({
   microphone: z.string().max(400).catch(''),
   startWithWindows: z.boolean().catch(false),
   welcomed: z.boolean().catch(false),
+  /** The user removed the bar from the screen. Otherwise it always stays there. */
+  hidden: z.boolean().catch(false),
+  /** Works behind other windows when a request names an app, so the user keeps the mouse. */
+  background: z.boolean().catch(true),
   /** Overrides the environment. The key is encrypted for this Windows account. */
   model: z.object({ name: z.string().max(180).catch(''), baseUrl: z.string().max(500).catch(''), key: z.string().max(8000).catch('') })
     .catch({ name: '', baseUrl: '', key: '' }),

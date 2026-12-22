@@ -32,7 +32,8 @@ process.on('uncaughtException', log);
 process.on('unhandledRejection', log);
 
 const fromBar = z.discriminatedUnion('type', [
-  z.object({ type: z.enum(['ready', 'stop', 'hide', 'settings', 'clear']) }),
+  z.object({ type: z.enum(['ready', 'stop', 'leave', 'settings', 'clear']) }),
+  z.object({ type: z.literal('fold'), compact: z.boolean() }),
   z.object({ type: z.literal('submit'), text: z.string().trim().min(1).max(8000) }),
   z.object({ type: z.literal('review'), go: z.boolean() }),
   z.object({ type: z.literal('mic'), on: z.boolean() }),
@@ -87,14 +88,18 @@ async function begin(background: boolean) {
 
   const show = () => {
     conductor.lastUserWindow();
-    bar.show(true);
+    if (preferences.hidden) update({ hidden: false });
+    bar.show(true, false);
   };
-  /** The same shortcut starts and ends a session. */
-  const toggle = () => {
-    if (!bar.visible) return show();
-    conductor.stop();
+  /** Gives the keyboard back to the app the user came from. Work and microphone go on. */
+  const fold = () => {
+    bar.show(false, true);
+    conductor.returnFocus();
+  };
+  const toggle = () => bar.visible && !bar.compact && bar.window.isFocused() ? fold() : show();
+  const remove = () => {
+    update({ hidden: true });
     voice.stop();
-    overlay.erase();
     bar.hide();
   };
   const bindShortcut = () => {
@@ -128,7 +133,7 @@ async function begin(background: boolean) {
   };
 
   const state = async (): Promise<SettingsState> => {
-    const { model: own, welcomed: _welcomed, ...rest } = preferences;
+    const { model: own, welcomed: _welcomed, hidden: _hidden, ...rest } = preferences;
     const inherited = await loadModel({}).then(m => ({ name: m.model, host: new URL(m.url).host }), () => undefined);
     return { ...rest, locale, version, model: { name: own.name, baseUrl: own.baseUrl, hasKey: Boolean(own.key), inherited } };
   };
@@ -185,7 +190,8 @@ async function begin(background: boolean) {
           void conductor.request(message.text).catch(log);
           break;
         case 'stop': conductor.stop(); break;
-        case 'hide': voice.stop(); bar.hide(); break;
+        case 'fold': if (message.compact) fold(); else show(); break;
+        case 'leave': conductor.returnFocus(); break;
         case 'settings': openSettings(); break;
         case 'clear': overlay.erase(); break;
         case 'review': conductor.answerReview(message.go); break;
@@ -216,14 +222,14 @@ async function begin(background: boolean) {
   bar.window.on('close', event => {
     if (quitting) return;
     event.preventDefault();
-    bar.hide();
+    remove();
   });
   const tray = new Tray(nativeImage.createFromPath(asset('tray.png')));
   tray.setToolTip('SkyPilot');
   tray.on('click', show);
   tray.setContextMenu(Menu.buildFromTemplate([
     { label: text.open, click: show }, { label: text.settings, click: openSettings }, { type: 'separator' },
-    { label: text.stop, click: () => conductor.stop() }, { label: text.clear, click: () => overlay.erase() }, { type: 'separator' },
+    { label: text.stop, click: () => conductor.stop() }, { label: text.clear, click: () => overlay.erase() }, { label: text.remove, click: remove }, { type: 'separator' },
     { label: text.quit, click: () => app.quit() },
   ]));
   powerMonitor.on('suspend', () => conductor.stop());
@@ -249,6 +255,7 @@ async function begin(background: boolean) {
   const link = join(app.getPath('appData'), 'Microsoft/Windows/Start Menu/Programs/SkyPilot.lnk');
   if (!process.env.SKYPILOT_HOME) shell.writeShortcutLink(link, 'create', { target: process.execPath, args: `"${main}"`, icon: asset('icon.ico'), iconIndex: 0, appUserModelId: 'cc.mkiout.skypilot', description: 'SkyPilot' });
   if (!background) show();
+  else if (!preferences.hidden) bar.show(false, true);
 }
 
 begin(process.argv.includes('--background')).catch(async error => {

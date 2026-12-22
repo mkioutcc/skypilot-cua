@@ -13,8 +13,10 @@ class Fake {
     this.opened = [];
     this.light = 0;
     this.closed = false;
+    const grid = () => ({ columns: 10, rows: 10, light: new Uint8Array(100).fill(this.light) });
     const surface = {
-      observe: async () => ({ width: 800, height: 600, data: 'AA==', mimeType: 'image/png', grid: { columns: 10, rows: 10, light: new Uint8Array(100).fill(this.light) } }),
+      observe: async () => ({ width: 800, height: 600, data: 'AA==', mimeType: 'image/png', grid: grid() }),
+      peek: async () => grid(),
       perform: async (step, signal) => {
         await perform?.(step, signal, this);
         this.sent.push(step);
@@ -138,7 +140,7 @@ test('input without any visible effect ends as blocked instead of looping', asyn
   world.effect = false;
   const { result, requests } = await play([[{ click: [5, 5] }]], world);
   assert.equal(result.kind, 'blocked');
-  assert.match(told(requests[1]), /no visible change/);
+  assert.match(told(requests[1]), /looks the same as before/);
   assert.equal(world.sent.length, 4);
 });
 
@@ -195,4 +197,33 @@ test('planning only returns the steps and sends nothing', async () => {
   assert.equal(result.kind, 'planned');
   assert.deepEqual(result.actions.map(a => a.kind), ['click', 'type']);
   assert.deepEqual(sent(world), []);
+});
+
+test('a page that finishes loading while the model thinks is looked at again before anything is sent', async () => {
+  const world = new Fake();
+  const { result, requests } = await play([
+    async res => { await delay(900); if (!res.destroyed) await stream(res, [{ click: [1, 1] }]).catch(() => {}); },
+    [{ done: 'loaded', proof: 'p' }],
+  ], world, { during: async () => { await delay(150); world.light = 90; } });
+  assert.equal(result.kind, 'done');
+  assert.equal(result.answer, 'loaded');
+  assert.deepEqual(sent(world), [], 'A step planned on the old picture must not run.');
+  assert.equal(requests.length, 2);
+  assert.equal(result.metrics.turns, 1);
+  assert.ok(result.metrics.elapsedMs < 850, 'The old answer is not awaited.');
+});
+
+test('a view that never rests does not keep the model from answering', async () => {
+  const world = new Fake();
+  const film = setInterval(() => { world.light = (world.light + 40) % 240; }, 60);
+  const { result, requests } = await play([res => delay(500).then(() => stream(res, [{ done: 'ok', proof: 'p' }]))], world);
+  clearInterval(film);
+  assert.equal(result.kind, 'done');
+  assert.ok(requests.length <= 5, String(requests.length));
+});
+
+test('after acting, the model is told that its steps were sent', async () => {
+  const world = new Fake();
+  const { requests } = await play([[{ click: [5, 5] }, { type: 'hi' }], [{ done: 'ok', proof: 'p' }]], world);
+  assert.match(told(requests[1]), /Sent: 2 steps, and the view changed.*do not send them again/);
 });

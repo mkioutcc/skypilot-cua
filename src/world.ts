@@ -1,5 +1,5 @@
 import type { Guidance, Input } from './contract.js';
-import type { Frame } from './view.js';
+import type { Frame, Grid } from './view.js';
 
 /** The view no longer matches what the model saw, so the step was not sent. */
 export class Changed extends Error {}
@@ -11,6 +11,8 @@ export class NeedsDesktop extends Error {}
 export interface Surface {
   /** What it returns is what the model plans on until the next call. */
   observe(signal: AbortSignal, settle?: boolean): Promise<Frame>;
+  /** How the view looks right now, without a new image for the model. */
+  peek(signal: AbortSignal): Promise<Grid>;
   /** Throws Changed if the target no longer looks like it did in that frame. */
   perform(step: Input, signal: AbortSignal): Promise<void>;
 }

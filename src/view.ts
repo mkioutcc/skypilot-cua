@@ -9,7 +9,7 @@ export type Frame = Size & { data: string; mimeType: string; grid: Grid; screen?
 export const cell = 8;
 const visible = 9;
 
-export function changedCells(a: Grid, b: Grid, around?: { at: Point; reach: number }) {
+export function changedCells(a: Grid, b: Grid, around?: { at: Point; reach: number }, least = visible) {
   if (a.columns !== b.columns || a.rows !== b.rows) return a.columns * a.rows;
   const column = around ? Math.floor(around.at[0] / cell) : 0;
   const row = around ? Math.floor(around.at[1] / cell) : 0;
@@ -20,7 +20,7 @@ export function changedCells(a: Grid, b: Grid, around?: { at: Point; reach: numb
   let changed = 0;
   for (let y = top; y <= bottom; y++) {
     for (let i = y * a.columns + left, end = y * a.columns + right; i <= end; i++) {
-      if (Math.abs((a.light[i] ?? 0) - (b.light[i] ?? 0)) > visible) changed++;
+      if (Math.abs((a.light[i] ?? 0) - (b.light[i] ?? 0)) > least) changed++;
     }
   }
   return changed;
@@ -28,6 +28,9 @@ export function changedCells(a: Grid, b: Grid, around?: { at: Point; reach: numb
 
 /** A blinking caret or a spinner next to the target does not invalidate a plan. A moved control does. */
 export const targetMoved = (seen: Grid, now: Grid, at: Point) => changedCells(seen, now, { at, reach: 3 }) > 9;
+
+/** Notices even a word that only changes its color. */
+export const identical = (a: Grid, b: Grid) => !changedCells(a, b, undefined, 3);
 
 /** Clock, caret and small animations stay below this share of the view. */
 export const mostlySame = (a: Grid, b: Grid) => changedCells(a, b) <= a.columns * a.rows * 0.02;

@@ -8,6 +8,7 @@ import { homedir, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { installedApp } from '../dist/host.js';
+import { device, ownWindow } from './screen.mjs';
 import { withPanel } from './fixture.mjs';
 import { invoke, withMcp } from './client.mjs';
 import { stream, told, withRouter } from './router.mjs';
@@ -53,7 +54,7 @@ async function withApp(reply, use, { switches = [], settings = {}, model = true 
       await until(async () => (await invoke(['status'], own)).output.includes('idle'), 'the app');
       const views = await inspector(port);
       await until(async () => await views.bar(`document.getElementById('hide').textContent`), 'the bar');
-      await use({ env: own, requests, dir, ...views });
+      await use({ env: { ...own, pid: app.pid }, requests, dir, ...views });
       await invoke(['app', '--quit'], own);
       await until(async () => app.exitCode !== null, 'a clean exit', 8000);
       assert.equal(existsSync(join(dir, 'app.log')), false, 'The app logged a problem.');
@@ -83,7 +84,8 @@ test('an agent question is answered with marks at the right place on the visible
       assert.equal(marks.length, 1);
       assert.equal(marks[0].label, '在這裡');
       assert.ok(Math.abs(marks[0].x) < 3 && Math.abs(marks[0].y) < 3, JSON.stringify(marks));
-      const feed = await bar(`document.getElementById('lines').innerText`);
+      await bar(`document.getElementById('unfold').click()`);
+      const feed = await until(async () => { const all = await bar(`document.getElementById('lines').innerText`); return all.includes('深色模式') && all; }, 'the conversation');
       assert.match(feed, /深色模式在哪裡開？[\s\S]*按這個開關。[\s\S]*已標出位置。/);
       await evaluate('overlay', `document.querySelector('.mark .close')?.click()`);
       await until(async () => (await labels()).join() === '第二個標記', 'only the first mark to go');
@@ -134,6 +136,32 @@ test('typed requests, stop, and a missing model all answer in the bar', options,
     await bar(type('你好'));
     await until(async () => (await bar(feed)).includes('還沒有設定模型'), 'the setup hint');
   }, { model: false });
+});
+
+test('collapsed, the bar stays above everything and still takes requests; a named app is used without the mouse', options, async () => {
+  await withPanel(async ({ mint, events }) => {
+    await withApp((res, n) => stream(res, n === 1 ? [{ click: [mint + 130, 250] }] : [{ done: '按好了。', proof: 'Verified' }]), async ({ env, bar }) => {
+      const feed = `getComputedStyle(document.getElementById('feed')).visibility`;
+      const compact = `document.getElementById('card').classList.contains('compact')`;
+      const onScreen = async () => ownWindow(env.pid);
+      assert.equal(await bar(compact), true, 'Started in the background it shows the small row.');
+      assert.deepEqual(await onScreen(), { visible: true, topmost: true });
+      await bar(`document.getElementById('unfold').click()`);
+      await until(async () => !(await bar(compact)), 'the conversation');
+      await bar(`document.getElementById('hide').click()`);
+      await until(async () => await bar(compact), 'the small row');
+      assert.deepEqual(await onScreen(), { visible: true, topmost: true });
+      const cursor = device.cursor();
+      await bar(`(() => { const i = document.getElementById('input'); i.value = '在 SkyPilotFixture 按 MINT'; i.dispatchEvent(new Event('input')); document.getElementById('form').requestSubmit(); })()`);
+      await until(async () => (await bar(`document.getElementById('lines').innerText`)).includes('按好了。'), 'the answer');
+      assert.equal(await bar(feed), 'visible', 'The answer shows below the row.');
+      assert.equal(events.filter(e => e.startsWith('click MINT')).length, 1);
+      assert.ok(!events.includes('activated'), 'The app stays in the background.');
+      assert.deepEqual(device.cursor(), cursor, 'The mouse stays with the user.');
+      await until(async () => await bar(feed) === 'hidden', 'the answer to fade', 12000);
+      assert.deepEqual(await onScreen(), { visible: true, topmost: true });
+    });
+  });
 });
 
 test('a first-time user sets up the model in the settings and the next request uses everything chosen there', options, async () => {

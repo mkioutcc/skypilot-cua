@@ -79,6 +79,9 @@ export const wantsNew = (goal: string, app: string) => {
   return family(app).names.some(name => new RegExp(`(?:新的?|new)\\s*(?:視窗的?|window of)?\\s*(?:microsoft\\s*)?${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`, 'iu').test(text));
 };
 
+/** Pointing something out, drawing and dragging happen on the screen the user sees. */
+export const needsScreen = (goal: string) => /哪裡|哪里|哪個|怎麼|怎么|如何|指給|指出|圈|標出|教我|畫|画|拖|簽名|\b(?:where|how|show me|point|circle|draw|drag|sketch|paint)\b/iu.test(withoutQuotes(goal).replace(/小畫家|画图/gu, ''));
+
 /** The apps of one task. */
 export class Apps {
   /** Windows started for this task before the model saw anything. */

@@ -6,7 +6,7 @@ const zh = {
   model: '模型', modelName: '模型名稱', baseUrl: 'API 網址', key: 'API 金鑰', keySaved: '已加密儲存。留空表示不變更。', keyInherit: '留空則使用 Windows 環境變數。金鑰只會加密存在這台電腦。',
   inherited: '目前使用環境變數：{name}（{host}）', none: '尚未設定模型。', save: '儲存', forget: '移除金鑰', test: '測試連線', testing: '測試中…', works: '連線正常，回應 {detail}',
   modelSpeed: '模型速度', default: '預設', fastest: '最快', fastestNote: '「最快」會要求優先處理並減少思考，費用通常較高。',
-  work: '操作', actionSpeed: '動作速度', deliberate: '從容', balanced: '平衡', fast: '快速', instructions: '自訂指示', instructionsHint: '例如：寄信一律用 Outlook。',
+  work: '操作', actionSpeed: '動作速度', deliberate: '從容', balanced: '平衡', fast: '快速', quiet: '指定程式時在背景操作', quietNote: '你可以繼續用滑鼠做別的事。圈點、繪圖、拖曳，或背景操作沒有反應時，仍會使用滑鼠。', instructions: '自訂指示', instructionsHint: '例如：寄信一律用 Outlook。',
   open: '開啟與停止', shortcut: '快捷鍵', press: '請按下新的組合鍵…', startWithWindows: '登入 Windows 時在背景啟動',
   voice: '語音', microphone: '麥克風', systemMic: '系統預設', voiceNote: '語音在這台電腦上辨識，聲音不會上傳。首次使用需下載約 237 MB。',
   notes: '螢幕註記', background: '背景', text: '文字', sample: '看這裡', saved: '已儲存', version: '版本 {version}',
@@ -15,7 +15,7 @@ const en: typeof zh = {
   model: 'Model', modelName: 'Model name', baseUrl: 'API address', key: 'API key', keySaved: 'Stored encrypted. Leave empty to keep it.', keyInherit: 'Leave empty to use the Windows environment variables. The key is only stored encrypted on this computer.',
   inherited: 'From environment variables: {name} ({host})', none: 'No model is set up yet.', save: 'Save', forget: 'Remove key', test: 'Test connection', testing: 'Testing…', works: 'Connected, answered in {detail}',
   modelSpeed: 'Model speed', default: 'Default', fastest: 'Fastest', fastestNote: 'Fastest asks for priority processing and less thinking. It usually costs more.',
-  work: 'Actions', actionSpeed: 'Action speed', deliberate: 'Deliberate', balanced: 'Balanced', fast: 'Fast', instructions: 'Custom instructions', instructionsHint: 'For example: Always use Outlook for email.',
+  work: 'Actions', actionSpeed: 'Action speed', deliberate: 'Deliberate', balanced: 'Balanced', fast: 'Fast', quiet: 'Work in the background when I name an app', quietNote: 'You keep the mouse. Pointing things out, drawing, dragging, and apps that ignore background input still use it.', instructions: 'Custom instructions', instructionsHint: 'For example: Always use Outlook for email.',
   open: 'Open and stop', shortcut: 'Keyboard shortcut', press: 'Press the new shortcut…', startWithWindows: 'Start in the background when you sign in',
   voice: 'Voice', microphone: 'Microphone', systemMic: 'System default', voiceNote: 'Speech is recognized on this computer and never uploaded. The first use downloads about 237 MB.',
   notes: 'Notes on the screen', background: 'Background', text: 'Text', sample: 'Look here', saved: 'Saved', version: 'Version {version}',
@@ -156,9 +156,12 @@ function render() {
   void microphones(select);
   const start = el('input', { type: 'checkbox', checked: state.startWithWindows });
   start.addEventListener('change', () => void save({ startWithWindows: start.checked }));
+  const background = el('input', { type: 'checkbox', checked: state.background });
+  background.addEventListener('change', () => void save({ background: background.checked }));
   find('form', HTMLElement).replaceChildren(
     modelSection(),
-    section(t.work, choices(t.actionSpeed, 'pace', [['deliberate', t.deliberate], ['balanced', t.balanced], ['fast', t.fast]], state.pace, pace => void save({ pace })), field(t.instructions, instructions)),
+    section(t.work, choices(t.actionSpeed, 'pace', [['deliberate', t.deliberate], ['balanced', t.balanced], ['fast', t.fast]], state.pace, pace => void save({ pace })),
+      el('div', { class: 'field' }, el('label', { class: 'switch' }, t.quiet, background), el('small', {}, t.quietNote)), field(t.instructions, instructions)),
     section(t.open, shortcutField(), el('label', { class: 'switch' }, t.startWithWindows, start)),
     section(t.voice, field(t.microphone, select, t.voiceNote)),
     noteSection(),

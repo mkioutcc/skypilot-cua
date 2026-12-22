@@ -9,9 +9,24 @@ html, body { background: transparent; overflow: hidden; height: 100%; user-selec
 main {
   margin: 12px auto 0; inline-size: 440px; background: var(--card); border-radius: 22px; outline: 1px solid var(--line); outline-offset: -1px;
   box-shadow: 0 10px 28px rgb(0 0 0 / .34), 0 2px 6px rgb(0 0 0 / .28); overflow: clip;
-  transition: opacity var(--quick) var(--ease), translate 260ms var(--ease);
-  body.away & { opacity: 0; translate: 0 -16px; }
-  @media (prefers-reduced-motion: reduce) { body.away & { translate: none; } }
+  transition: inline-size 260ms var(--ease), margin 260ms var(--ease);
+  &[data-corner=left] { margin-inline-start: 20px; }
+  &[data-corner=right] { margin-inline-start: calc(460px - 440px); }
+  @media (prefers-reduced-motion: reduce) { transition: none; }
+}
+/* Collapsed, only the input row stays. It widens while the user types. */
+#unfold { display: none; }
+.compact {
+  inline-size: 288px;
+  &[data-corner=right] { margin-inline-start: calc(460px - 288px); }
+  &:focus-within, &:has(#feed.open, #review.open) { inline-size: 440px; &[data-corner=right] { margin-inline-start: 20px; } }
+  form { padding: 5px 7px; gap: 3px; }
+  #tools, #status { display: none; }
+  #unfold { display: grid; }
+  li:not(:last-child) { display: none; }
+  li { cursor: pointer; max-block-size: 4.5lh; overflow: hidden; }
+  &[data-busy=false] .primary:not(.armed) { display: none; }
+  textarea { max-block-size: 80px; }
 }
 form { display: flex; align-items: end; gap: 6px; padding: 8px; }
 button { font: inherit; color: inherit; border: 0; background: none; border-radius: 10px; cursor: pointer; }

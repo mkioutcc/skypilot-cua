@@ -3,7 +3,7 @@ import type { ModelConfig } from './config.js';
 import { AgentError, brief, isGuidance, isInput, parseStep, StepError, type Input, type Step } from './contract.js';
 import { think, type Message } from './model.js';
 import { instructions } from './prompt.js';
-import { changedCells, mostlySame, type Frame } from './view.js';
+import { identical, mostlySame, type Frame } from './view.js';
 import { Changed, NeedsDesktop, type Phase, type Stage, type Surface, type World } from './world.js';
 
 export type Limits = { maxTurns: number; timeoutMs: number };
@@ -132,6 +132,22 @@ export class Session {
     return think(this.model, { instructions: instructions(world, this.options.instructions), talk, image: frame }, signal);
   }
 
+  /** Pages keep loading while the model thinks. Resolves to true once the image it got is out of date and the view is calm again. */
+  private async outdated(world: World, seen: Frame, signal: AbortSignal) {
+    const surface = this.surface(world);
+    let last = seen.grid;
+    try {
+      while (true) {
+        await delay(100, undefined, { signal });
+        const now = await surface.peek(signal);
+        if (!mostlySame(seen.grid, now) && mostlySame(last, now)) return !signal.aborted;
+        last = now;
+      }
+    } catch {
+      return false;
+    }
+  }
+
   private async loop(start: World, signal: AbortSignal, moved: (world: World) => void): Promise<Outcome> {
     let world = start;
     this.active = world.views.keys().next().value ?? '';
@@ -143,6 +159,7 @@ export class Session {
     let confused = 0;
     let unsettled = 0;
     let chatty = 0;
+    let renewed = 0;
     const plan: Input[] = [];
     const toDesktop = async (why: string) => {
       if (!world.toDesktop) return false;
@@ -173,7 +190,9 @@ export class Session {
       if (this.turns >= this.options.maxTurns) return { kind: 'blocked', reason: 'Turn budget exhausted. The task may be incomplete.' };
       this.turns++;
       const revision = this.revision.signal;
-      const turn = AbortSignal.any([signal, revision]);
+      const stale = new AbortController();
+      const begun = new AbortController();
+      const turn = AbortSignal.any([signal, revision, stale.signal]);
       const seen = frame;
       const written: string[] = [];
       let acted = 0;
@@ -183,8 +202,14 @@ export class Session {
       let fact = '';
       let escalate = '';
       this.enter('thinking');
+      const watching = final && renewed < 2 ? this.outdated(world, seen, AbortSignal.any([turn, begun.signal])).then(late => { if (late) stale.abort(); }) : undefined;
       try {
         for await (const raw of this.reply(world, seen, turn)) {
+          if (!written.length) {
+            begun.abort();
+            await watching;
+            turn.throwIfAborted();
+          }
           const step = parseStep(raw, seen);
           written.push(brief(raw));
           turn.throwIfAborted();
@@ -233,7 +258,8 @@ export class Session {
         confused = 0;
       } catch (error) {
         signal.throwIfAborted();
-        if (revision.aborted) fact = acted ? 'New words from the user. Your remaining steps were not sent.' : '';
+        if (stale.signal.aborted) this.turns--;
+        else if (revision.aborted) fact = acted ? 'New words from the user. Your remaining steps were not sent.' : '';
         else if (error instanceof Changed) fact = `${error.message} That step and the ones after it were not sent.`;
         else if (error instanceof NeedsDesktop) escalate = error.message;
         else if (error instanceof StepError) {
@@ -241,8 +267,16 @@ export class Session {
           fact = `${error.message}${acted ? ' The steps before it were sent.' : ' Nothing was sent.'}`;
         } else throw error;
       } finally {
+        begun.abort();
+        await watching;
         if (written.length) this.tell('assistant', written.join('\n'));
       }
+      if (stale.signal.aborted) {
+        renewed++;
+        frame = await this.look(world, signal);
+        continue;
+      }
+      renewed = 0;
       if (plan.length) return { kind: 'planned', actions: plan };
       if (escalate) {
         if (await toDesktop(escalate)) continue;
@@ -259,11 +293,15 @@ export class Session {
         this.tell('user', '[Check the new image. If it shows the result, write done again with that proof.]');
         continue;
       }
-      if (acted && !changedCells(seen.grid, frame.grid)) {
+      if (acted && identical(seen.grid, frame.grid)) {
         if (++still >= 2 && await toDesktop('Input in the background had no visible effect.')) continue;
         if (still >= 4) return { kind: 'blocked', reason: 'Input had no visible effect. The app may be busy, protected or run as administrator.' };
-        this.tell('user', '[Your steps caused no visible change.]');
-      } else if (acted) still = 0;
+        this.tell('user', `[Sent: ${acted} ${acted === 1 ? 'step' : 'steps'}. The view looks the same as before. If it already shows the result, write done. Otherwise try another way. Never repeat a step that sends, pays or deletes.]`);
+      } else if (acted) {
+        still = 0;
+        // Without this, a dialog that closed after Save looks to the model as if nothing had happened yet.
+        if (!fact) this.tell('user', `[Sent: ${acted} ${acted === 1 ? 'step' : 'steps'}, and the view changed. They took effect, do not send them again. Go on from the new image, or write done.]`);
+      }
       if (guided && !acted && !waited && !fact) {
         if (++chatty > 1) return { kind: 'done', answer: said.join('\n'), evidence: '' };
         this.tell('user', '[Your marks and reply are on the screen. Write done if that answers the request, otherwise go on.]');

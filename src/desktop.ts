@@ -44,6 +44,10 @@ class ScreenView implements Surface {
     return this.seen;
   }
 
+  peek() {
+    return this.body.eye.grid(this.screen);
+  }
+
   async perform(step: Input, signal: AbortSignal) {
     const { seen, screen: { area }, body: { eye, hand, shell } } = this;
     if (!seen) throw new Changed('No view yet.');
@@ -56,7 +60,9 @@ class ScreenView implements Surface {
     const target = step.kind === 'drag' ? step.path[0] : 'at' in step ? step.at : undefined;
     // Earlier strokes of the same drawing legitimately change the picture around the next one.
     const continues = step.kind === 'drag' && this.strokes;
-    if (target && !continues && targetMoved(seen.grid, await eye.grid(this.screen), target)) throw new Changed('The screen changed at the target.');
+    // Also tells the eye what the screen looked like before this step.
+    const now = await eye.grid(this.screen);
+    if (target && !continues && targetMoved(seen.grid, now, target)) throw new Changed('The screen changed at the target.');
     await shell.shield(async () => {
       if (shell.refusesInput(target ? shell.windowAt(place(target)) : shell.foreground())) {
         throw new StepError('That window runs as administrator, so Windows blocks input to it. Tell the user if there is no other way.');

@@ -15,13 +15,14 @@ export type ToBar =
   | { type: 'mic'; mic: Microphone }
   | { type: 'marks'; count: number }
   | { type: 'look'; look: Look }
-  | { type: 'shown'; focus: boolean }
+  /** compact keeps only the input row, which stays above every app. */
+  | { type: 'shown'; focus: boolean; compact: boolean; corner: Preferences['corner'] }
   | { type: 'toggle-mic' };
 
 export type FromBar =
   | { type: 'ready' }
   | { type: 'submit'; text: string }
-  | { type: 'stop' } | { type: 'hide' } | { type: 'settings' } | { type: 'clear' }
+  | { type: 'stop' } | { type: 'fold'; compact: boolean } | { type: 'leave' } | { type: 'settings' } | { type: 'clear' }
   | { type: 'review'; go: boolean }
   | { type: 'mic'; on: boolean }
   | { type: 'mic-failed'; reason: 'denied' | 'missing' }
@@ -41,13 +42,13 @@ export type ToOverlay =
   | { type: 'agent'; at?: Point };
 export type FromOverlay = { type: 'ready' } | { type: 'erase'; id: number } | { type: 'touch'; on: boolean };
 
-export type SettingsState = Omit<Preferences, 'model' | 'welcomed'> & {
+export type SettingsState = Omit<Preferences, 'model' | 'welcomed' | 'hidden'> & {
   locale: string; version: string;
   model: { name: string; baseUrl: string; hasKey: boolean; inherited?: { name: string; host: string } };
 };
 export type ToMain =
   | { type: 'load' }
-  | { type: 'save'; values: Partial<Omit<Preferences, 'model' | 'welcomed'>> }
+  | { type: 'save'; values: Partial<Omit<Preferences, 'model' | 'welcomed' | 'hidden'>> }
   | { type: 'model'; name: string; baseUrl: string; key?: string }
   | { type: 'test' };
 export type Reply = { ok: true; state?: SettingsState; detail?: string } | { ok: false; detail: string };
