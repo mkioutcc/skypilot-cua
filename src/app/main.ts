@@ -38,6 +38,9 @@ const fromBar = z.discriminatedUnion('type', [
   z.object({ type: z.literal('review'), go: z.boolean() }),
   z.object({ type: z.literal('mic'), on: z.boolean() }),
   z.object({ type: z.literal('mic-failed'), reason: z.enum(['denied', 'missing']) }),
+  z.object({ type: z.literal('standby'), generation: z.int() }),
+  z.object({ type: z.literal('mode'), foreground: z.boolean() }),
+  z.object({ type: z.literal('pin'), pinned: z.boolean() }),
   z.object({ type: z.literal('through'), through: z.boolean() }),
   z.object({ type: z.literal('drag'), x: z.int(), y: z.int() }),
   z.object({ type: z.literal('dock'), corner: z.enum(['left', 'center', 'right']).optional() }),
@@ -82,8 +85,12 @@ async function begin(background: boolean) {
       bar.send({ type: 'look', look: preferences.note });
     },
   });
+  let listening = false;
   const voice = new Voice(/^zh-(tw|hk|mo|hant)/i.test(locale), {
-    state: mic => bar.send({ type: 'mic', mic }),
+    state: mic => {
+      listening = mic.state !== 'off' && mic.state !== 'failed';
+      bar.send({ type: 'mic', mic });
+    },
     words: (words, final) => conductor.hear(words, final),
   });
 
@@ -101,6 +108,7 @@ async function begin(background: boolean) {
   const remove = () => {
     update({ hidden: true });
     voice.stop();
+    conductor.nextForeground = undefined;
     bar.hide();
   };
   const bindShortcut = () => {
@@ -179,7 +187,7 @@ async function begin(background: boolean) {
     }
   };
 
-  const hello = () => bar.send({ type: 'hello', locale, shortcut: preferences.shortcut, look: preferences.note, microphone: preferences.microphone, welcome: !preferences.welcomed });
+  const hello = () => bar.send({ type: 'hello', locale, shortcut: preferences.shortcut, look: preferences.note, microphone: preferences.microphone, welcome: !preferences.welcomed, autoHide: preferences.autoHide, background: preferences.background });
 
   ipcMain.on('sky', (event, raw: unknown) => {
     if (event.sender === bar.window.webContents) {
@@ -198,6 +206,18 @@ async function begin(background: boolean) {
         case 'review': conductor.answerReview(message.go); break;
         case 'mic': if (message.on) void voice.start().catch(log); else voice.stop(); break;
         case 'mic-failed': voice.fail(message.reason); break;
+        case 'standby':
+          if (bar.generation === message.generation && !conductor.busy && !listening && preferences.autoHide) {
+            conductor.nextForeground = undefined;
+            bar.hide();
+            overlay.erase();
+          }
+          break;
+        case 'pin':
+          update({ autoHide: !message.pinned, hidden: false });
+          hello();
+          break;
+        case 'mode': if (!conductor.busy) conductor.nextForeground = message.foreground; break;
         case 'through': bar.letThrough(message.through); break;
         case 'drag': bar.drag(message.x, message.y); break;
         case 'dock': bar.dock(message.corner); break;
@@ -260,12 +280,14 @@ async function begin(background: boolean) {
   const link = join(app.getPath('appData'), 'Microsoft/Windows/Start Menu/Programs/SkyPilot.lnk');
   if (!process.env.SKYPILOT_HOME) shell.writeShortcutLink(link, 'create', { target: process.execPath, args: `"${main}"`, icon: asset('icon.ico'), iconIndex: 0, appUserModelId: 'cc.mkiout.skypilot', description: 'SkyPilot' });
   if (!background) show();
-  else if (!preferences.hidden) bar.show(false, true);
+  else if (!preferences.hidden && !preferences.autoHide) bar.show(false, true);
 }
 
-begin(process.argv.includes('--background')).catch(async error => {
-  // Another SkyPilot already runs. The command line asks it to show itself.
+const background = process.argv.includes('--background');
+begin(background).catch(async error => {
+  // A second startup at sign-in must not bring the running copy to the front.
   const { ask } = await import('../control.js');
-  await ask({ op: 'show' }).catch(() => log(error));
+  const running = await ask(background ? { op: 'status' } : { op: 'show' }).catch(() => undefined);
+  if (!running) log(error);
   app.exit();
 });

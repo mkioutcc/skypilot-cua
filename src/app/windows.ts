@@ -23,6 +23,7 @@ export class Bar {
   static readonly size = { width: 480, height: 460 };
   private shielded = 0;
   private through = true;
+  generation = 0;
   private ready = false;
   private readonly queue: ToBar[] = [];
   corner: Preferences['corner'];
@@ -31,7 +32,7 @@ export class Bar {
   constructor(corner: Preferences['corner'], private readonly moved: (corner: Preferences['corner']) => void) {
     this.corner = corner;
     this.window = private_(new BrowserWindow({ ...quiet, ...Bar.size, type: 'toolbar', title: 'SkyPilot', webPreferences }));
-    this.window.setIgnoreMouseEvents(true, { forward: true });
+    this.window.setIgnoreMouseEvents(true);
     void this.window.loadFile(page('bar'));
   }
 
@@ -65,15 +66,19 @@ export class Bar {
       this.window.focus();
     } else this.window.showInactive();
     this.window.moveTop();
+    this.apply();
     this.tell(focus);
   }
 
   private tell(focus: boolean) {
-    this.send({ type: 'shown', focus, compact: this.compact, corner: this.corner });
+    this.send({ type: 'shown', focus, compact: this.compact, corner: this.corner, generation: ++this.generation });
   }
 
   hide() {
+    this.through = true;
+    this.window.setIgnoreMouseEvents(true);
     this.window.hide();
+    this.send({ type: 'hidden' });
   }
 
   get visible() {
@@ -81,6 +86,7 @@ export class Bar {
   }
 
   private apply() {
+    if (!this.visible) return;
     if (this.shielded || this.through) this.window.setIgnoreMouseEvents(true, { forward: !this.shielded });
     else this.window.setIgnoreMouseEvents(false);
   }

@@ -89,9 +89,9 @@ test('a window the user already had is never handed out as a new one', async () 
   assert.equal(rows.length, 2);
 });
 
-test('only pointing out, drawing and dragging need the visible screen', () => {
-  for (const goal of ['記事本的字型在哪裡改？', '在小畫家畫一隻貓', '把 Excel 的圖表拖到右邊', 'Show me where Excel sorts', 'How do I sort in Excel?']) assert.equal(needsScreen(goal), true, goal);
-  for (const goal of ['打開小畫家', '在記事本輸入「怎麼畫貓」', '讀出 Excel 的合計', 'Type hello in Notepad', '用小算盤算 128 × 46']) assert.equal(needsScreen(goal), false, goal);
+test('location questions use the screen, other tasks stay in the named app', () => {
+  for (const goal of ['記事本的字型在哪裡改？', '圈出左側的工具', 'Show me where Excel sorts', 'How do I sort in Excel?']) assert.equal(needsScreen(goal), true, goal);
+  for (const goal of ['打開小畫家', '在小畫家畫一隻貓', '讀取 Excel 畫面', '把 Excel 的圖表拖到右邊', '在記事本輸入「怎麼畫貓」', '讀出 Excel 的合計', 'Type hello in Notepad', '用小算盤算 128 × 46']) assert.equal(needsScreen(goal), false, goal);
 });
 
 test('a program that is only mentioned is not mistaken for the app to operate', () => {

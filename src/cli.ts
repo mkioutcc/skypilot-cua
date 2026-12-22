@@ -28,7 +28,8 @@ Model:   SKYPILOT_MODEL, SKYPILOT_BASE_URL and SKYPILOT_API_KEY
          or --model ID [--config FILE [--provider ID] [--key-env NAME]] [--effort low]
 Limits:  --max-turns 60 (2-200), --timeout 900 (seconds, 5-3600)
 
---plan shows the next steps without input. --foreground uses the real pointer from the start.
+--plan shows the next steps without input. Tasks stay in the background unless you specify
+--foreground, which uses the real pointer and keyboard.
 Stop a task with Ctrl+C, skypilot stop, or Esc twice while the desktop app runs.
 While a task runs, type a correction and press Enter to steer.`;
 
@@ -75,7 +76,10 @@ function argumentsFromHost() {
 async function app(options: { background?: boolean; quit?: boolean }) {
   if (options.quit) return console.log(await ask({ op: 'quit' }) ? 'SkyPilot closed.' : 'SkyPilot is not running.');
   if (process.platform !== 'win32') throw new AgentError('The desktop app supports Windows only for now. skypilot run and skypilot mcp work here.');
-  if (await reachable()) return void await ask({ op: 'show' });
+  if (await reachable()) {
+    if (!options.background) await ask({ op: 'show' });
+    return;
+  }
   const executable = await ensureApp();
   if (!executable || !await startApp(executable, options.background ? ['--background'] : [])) throw new AgentError('The desktop app did not start. Run skypilot doctor.');
 }

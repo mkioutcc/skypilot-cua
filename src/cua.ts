@@ -124,7 +124,7 @@ function typing(text: string, at?: Point): Action[] {
   return at && actions[0] && !('type' in actions[0]) ? [{ click: { point: at } }, ...actions] : actions;
 }
 
-function translate(step: Input, canMove: boolean): Action[] {
+function translate(step: Input): Action[] {
   if ('hold' in step && step.hold.length) throw new NeedsDesktop('Holding a key while clicking needs the visible desktop.');
   switch (step.kind) {
     case 'click': case 'double_click': case 'right_click': return [{ [step.kind]: { point: step.at } }];
@@ -139,8 +139,6 @@ function translate(step: Input, canMove: boolean): Action[] {
       return [{ key }];
     }
     case 'drag': {
-      // Many canvases ignore posted mouse messages and still report success.
-      if (canMove) throw new NeedsDesktop('Dragging and drawing need the real pointer.');
       return step.path.slice(1).map((to, i) => ({ drag: [...step.path[i] ?? to, ...to] }));
     }
   }
@@ -155,7 +153,7 @@ export class LiveWindow implements Surface {
   private current?: LiveFrame;
   private seen?: LiveFrame;
 
-  constructor(private readonly options: { pid: number; window?: number; foreground?: boolean; canMove?: boolean }) {
+  constructor(private readonly options: { pid: number; window?: number; foreground?: boolean }) {
     this.client.setNotificationHandler(ResourceUpdatedNotificationSchema, event => {
       if (event.params.uri === preview.uri) this.dirty = true;
     });
@@ -197,7 +195,7 @@ export class LiveWindow implements Surface {
   }
 
   async perform(step: Input, signal: AbortSignal) {
-    const actions = translate(step, this.options.canMove ?? false);
+    const actions = translate(step);
     const seen = this.seen;
     if (!seen) throw new Changed('No view yet.');
     for (let i = 0; i < actions.length; i += 12) {
@@ -218,14 +216,14 @@ export class LiveWindow implements Surface {
       result = await this.client.callTool({ name: 'computer', arguments: { image_only: true, ...args } }, undefined, { signal, timeout: 20000 });
     } catch {
       signal.throwIfAborted();
-      if (!sent && this.options.canMove) throw new NeedsDesktop('The window is gone or cannot be seen in the background.');
+      if (!sent && !this.options.foreground) throw new NeedsDesktop('The window is gone or cannot be seen in the background.');
       throw new AgentError(sent ? 'The driver stopped during a step. Check the app before retrying.' : 'The app window is gone or cannot be captured.');
     }
     const meta = live.safeParse(result._meta?.['ai.cua/live']).data;
     if (result.isError || !meta || meta.completed !== sent || meta.missing_receipt) {
       this.current = undefined;
       if (!sent) {
-        if (this.options.canMove) throw new NeedsDesktop('The window cannot be seen in the background.');
+        if (!this.options.foreground) throw new NeedsDesktop('The window cannot be seen in the background.');
         throw new AgentError('No usable window image. Check that the window is open, not minimized and not protected.');
       }
       if (JSON.stringify(result.content).includes('background_unavailable')) throw new NeedsDesktop('The app refuses background input.');

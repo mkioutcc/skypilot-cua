@@ -6,8 +6,8 @@ export type Mood = 'idle' | 'listening' | 'thinking' | 'acting' | 'paused' | 're
 export type Microphone = { state: 'off' } | { state: 'starting' } | { state: 'on' } | { state: 'downloading'; share: number } | { state: 'failed'; reason: 'denied' | 'missing' | 'download' | 'engine' };
 
 export type ToBar =
-  | { type: 'hello'; locale: string; shortcut: string; look: Look; microphone: string; welcome: boolean }
-  | { type: 'mood'; mood: Mood; busy: boolean; task?: string; from?: string }
+  | { type: 'hello'; locale: string; shortcut: string; look: Look; microphone: string; welcome: boolean; autoHide: boolean; background: boolean }
+  | { type: 'mood'; mood: Mood; busy: boolean; task?: string; from?: string; foreground?: boolean }
   | { type: 'say'; kind: 'reply' | 'answer' | 'question' | 'problem' | 'notice'; text: string }
   | { type: 'review'; text: string; ms: number }
   | { type: 'reviewed' }
@@ -16,7 +16,8 @@ export type ToBar =
   | { type: 'marks'; count: number }
   | { type: 'look'; look: Look }
   /** compact keeps only the input row, which stays above every app. */
-  | { type: 'shown'; focus: boolean; compact: boolean; corner: Preferences['corner'] }
+  | { type: 'shown'; focus: boolean; compact: boolean; corner: Preferences['corner']; generation: number }
+  | { type: 'hidden' }
   | { type: 'toggle-mic' };
 
 export type FromBar =
@@ -26,6 +27,9 @@ export type FromBar =
   | { type: 'review'; go: boolean }
   | { type: 'mic'; on: boolean }
   | { type: 'mic-failed'; reason: 'denied' | 'missing' }
+  | { type: 'standby'; generation: number }
+  | { type: 'pin'; pinned: boolean }
+  | { type: 'mode'; foreground: boolean }
   | { type: 'through'; through: boolean }
   | { type: 'drag'; x: number; y: number }
   | { type: 'dock'; corner?: Preferences['corner'] };

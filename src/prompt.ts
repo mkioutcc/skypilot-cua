@@ -37,9 +37,12 @@ const desktop = `
 You see a whole screen. Windows may overlap: click a visible part or use open to bring an app to the front. Other screens are listed as views, {"switch":"screen2"} shows one.`;
 
 const windowed = `
-You see one app window at a time. It may be behind other windows while the user keeps working. {"switch":"name"} shows another listed view.`;
+You see one app window at a time. It may be behind other windows while the user keeps working. Prefer app controls to system shortcuts. Describe locations in words; do not draw marks on a background window. {"switch":"name"} shows another listed view.`;
 
-export function instructions(world: World, custom: string) {
+const overview = `
+You can only read and annotate this screen. To operate an app, write {"open":"app name"} first, including for an app already visible. You will get a separate background view of it. Do not send input to this screen.`;
+
+export function instructions(world: World, custom: string, screen = false) {
   const own = custom.trim();
-  return steps + (world.kind === 'desktop' ? desktop : windowed) + (own ? `\n\nThe user's standing preferences:\n${own}` : '');
+  return steps + (world.kind === 'desktop' ? desktop : screen ? overview : windowed) + (own ? `\n\nThe user's standing preferences:\n${own}` : '');
 }

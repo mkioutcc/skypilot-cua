@@ -21,7 +21,7 @@ export async function serve(settings: Settings, shutdown: AbortSignal, patience:
   const server = new McpServer({ name: 'skypilot-cua', version });
   const scope = settings.targets
     ? `Only these windows: ${settings.targets.map(t => t.alias).join(', ')}. Omit apps.`
-    : 'Name the apps in task order if the user named any. Closed apps are opened. Without apps SkyPilot works on the visible desktop.';
+    : 'Name the apps in task order if the user named any. A screen overview is read-only; background input targets app windows. Closed apps are opened.';
 
   /** Long tasks outlive the client's tool timeout, so hand back control in time. */
   const settled = async (current: Job) => {
@@ -38,7 +38,7 @@ export async function serve(settings: Settings, shutdown: AbortSignal, patience:
     inputSchema: z.strictObject({
       goal: goalSchema,
       apps: z.array(appSchema).min(1).max(4).optional(),
-      foreground: z.boolean().optional().describe('True to work visibly with the real pointer from the start, e.g. for drawing. By default SkyPilot works in the background and switches only when that is not enough.'),
+      foreground: z.boolean().optional().describe('Only set true when the user requests foreground control with the real mouse and keyboard. Otherwise the task stays in the background and reports unsupported input without switching modes.'),
     }),
     annotations: { readOnlyHint: !settings.execute, destructiveHint: settings.execute, openWorldHint: true },
   }, async ({ goal, apps, foreground }, extra) => {

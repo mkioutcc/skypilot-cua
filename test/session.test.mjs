@@ -141,19 +141,23 @@ test('invalid steps get feedback and another try, but not forever', async () => 
   assert.equal(broken.requests.length, 4);
 });
 
-test('background work moves to the visible desktop when it is not enough', async () => {
-  for (const cause of ['refused', 'ineffective']) {
-    const desktop = new Fake('desktop');
-    const world = new Fake('window', step => { if (cause === 'refused' && step.kind === 'drag') throw new NeedsDesktop('Drawing needs the real pointer.'); });
-    if (cause === 'ineffective') world.effect = false;
-    world.toDesktop = async view => { assert.equal(view, 'notepad'); return desktop; };
-    const replies = cause === 'refused' ? [[{ drag: [[1, 1], [9, 9]] }]] : [[{ click: [1, 1] }], [{ click: [1, 1] }]];
-    const { result, requests } = await play([...replies, [{ drag: [[1, 1], [5, 9], [9, 9]] }], [{ done: 'drawn' }]], world);
-    assert.equal(result.kind, 'done', cause);
-    assert.deepEqual(sent(desktop), ['drag']);
-    assert.match(told(requests[replies.length]), /whole screen/);
-    assert.equal(desktop.closed, true);
-  }
+test('a refused background step never gets replayed on the visible desktop', async () => {
+  const world = new Fake('window', () => { throw new NeedsDesktop('The app refuses background input.'); });
+  const { result, requests } = await play([[{ click: [50, 20] }, { key: 'enter' }], [{ done: 'not actually done' }]], world);
+  assert.equal(result.kind, 'blocked');
+  assert.match(result.reason, /foreground/i);
+  assert.equal(result.metrics.dispatched, 0);
+  assert.equal(requests.length, 1);
+  assert.equal(world.closed, true);
+});
+
+test('an unresponsive background window stops without touching the real desktop', async () => {
+  const world = new Fake('window');
+  world.effect = false;
+  const { result } = await play([[{ click: [5, 5] }]], world);
+  assert.equal(result.kind, 'blocked');
+  assert.match(result.reason, /foreground/i);
+  assert.equal(result.metrics.dispatched, 2);
 });
 
 test('input without any visible effect ends as blocked instead of looping', async () => {
@@ -259,22 +263,17 @@ test('a question written together with steps waits until the model has seen thei
   assert.equal(stuck.reason, 'Which one?');
 });
 
-test('a window that can no longer be seen in the background continues on the visible desktop', async () => {
+test('a missing background image blocks even when a previous step has already run', async () => {
   for (const lostAt of [1, 2]) {
-    const desktop = new Fake();
     const world = new Fake('window');
     const surface = world.views.get('notepad');
     const { observe } = surface;
     let looks = 0;
     surface.observe = async () => { if (++looks >= lostAt) throw new NeedsDesktop('The window cannot be seen in the background.'); return observe(); };
-    world.toDesktop = async () => desktop;
-    const { result, requests } = await play([[{ click: [5, 5] }], [{ done: 'ok', proof: 'p' }], [{ done: 'ok', proof: 'p' }]], world);
-    assert.equal(result.kind, 'done', JSON.stringify(result));
-    assert.match(JSON.stringify(requests), /cannot be seen in the background.*whole screen/);
+    const { result } = await play([[{ click: [5, 5] }], [{ done: 'x' }]], world);
+    assert.equal(result.kind, 'blocked');
+    assert.match(result.reason, /cannot be seen.*foreground/i);
+    assert.equal(result.metrics.dispatched, lostAt - 1);
+    assert.equal(world.closed, true);
   }
-  const alone = new Fake('window');
-  alone.views.get('notepad').observe = async () => { throw new NeedsDesktop('The window cannot be seen in the background.'); };
-  const { result } = await play([[{ done: 'x', proof: 'p' }]], alone);
-  assert.equal(result.kind, 'failed');
-  assert.match(result.reason, /cannot be seen/);
 });

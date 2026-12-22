@@ -8,6 +8,8 @@ const input = find('input', HTMLTextAreaElement);
 const orb = find('orb', HTMLButtonElement);
 const micButton = find('mic', HTMLButtonElement);
 const go = find('go', HTMLButtonElement);
+const mode = find('mode', HTMLButtonElement);
+const pin = find('pin', HTMLButtonElement);
 const lines = find('lines', HTMLOListElement);
 const review = find('review', HTMLElement);
 const clear = find('clear', HTMLButtonElement);
@@ -19,9 +21,40 @@ let microphone = '';
 let sound: { stop(): void } | undefined;
 let live: HTMLLIElement | undefined;
 let compact = true;
+let generation = 0;
+let autoHide = true;
+let defaultForeground = false;
+let nextForeground: boolean | undefined;
+let activeForeground = false;
+let caller = '';
+let idle: ReturnType<typeof setTimeout> | undefined;
 let fading: ReturnType<typeof setTimeout> | undefined;
 
 const open = (id: string, on: boolean) => find(id, HTMLElement).classList.toggle('open', on);
+
+function activity() {
+  clearTimeout(idle);
+  card.classList.remove('departing');
+  if (!generation || !autoHide || busy || input.value || grip || (micState !== 'off' && micState !== 'failed')) return;
+  idle = setTimeout(() => {
+    card.classList.add('departing');
+    idle = setTimeout(() => sky.send({ type: 'standby', generation }), 190);
+  }, 10000);
+}
+
+function label(button: HTMLButtonElement, name: string) {
+  button.title = name;
+  button.setAttribute('aria-label', name);
+}
+
+function showMode() {
+  const foreground = busy ? activeForeground : nextForeground ?? defaultForeground;
+  card.dataset.mode = foreground ? 'foreground' : 'background';
+  mode.setAttribute('aria-pressed', String(foreground));
+  mode.disabled = busy;
+  find('mode-name', HTMLElement).textContent = foreground ? text.front : text.back;
+  label(mode, busy ? (foreground ? text.usingMouse : text.keepMouse) : foreground ? text.toBack : text.toFront);
+}
 
 /** Only the previous exchange stays, so the card covers little of the screen. */
 function tidy() {
@@ -36,16 +69,17 @@ function line(kind: string, words: string) {
   item.className = kind;
   item.textContent = words;
   lines.append(item);
-  peek(kind);
-  item.scrollIntoView({ block: 'end' });
+  if (!(compact && kind === 'you' && caller)) peek(kind);
+  lines.scrollTop = lines.scrollHeight;
+  activity();
   return item;
 }
 
-/** The compact row shows the newest message for a moment. Questions and problems stay until the user reacts. */
+/** Pinned bars fade the reply independently. In standby mode the whole panel leaves together. */
 function peek(kind = '') {
   clearTimeout(fading);
   open('feed', !compact || Boolean(kind));
-  if (compact && kind && kind !== 'question' && kind !== 'problem' && kind !== 'you live') fading = setTimeout(fade, 7000, performance.now() + 20000);
+  if (compact && !autoHide && kind && kind !== 'question' && kind !== 'problem' && kind !== 'you live') fading = setTimeout(fade, 7000, performance.now() + 20000);
 }
 /** Waits while the pointer rests on the text, but not forever: Windows may never report that it left. */
 function fade(latest: number) {
@@ -65,30 +99,30 @@ function shape(next: boolean) {
   showMood();
 }
 
-function showMood(task?: string, from?: string) {
+function showMood() {
   card.dataset.mood = mood === 'idle' && sound ? 'listening' : mood;
   card.dataset.busy = String(busy);
-  const origin = from ? `${fill(text.from, { name: from })} · ` : '';
+  const origin = caller ? `${fill(text.from, { name: caller })} · ` : '';
   find('mood', HTMLElement).textContent = busy ? `${origin}${text[mood]}` : sound ? text.listening : '';
   find('hint', HTMLElement).textContent = busy ? text.stopHint : '';
   open('status', mood !== 'reviewing' && (busy || Boolean(sound)));
   // The narrow row has space for a few words only.
   const brief = busy ? text[mood].split(/[，.]/)[0] ?? '' : sound ? text.listening : text.idle;
-  input.placeholder = compact ? brief : busy ? text.placeholderBusy : text.placeholder;
-  if (from && task && lines.lastElementChild?.textContent !== task) line('you', task);
+  input.placeholder = compact ? (caller && caller.length <= 8 ? caller + ' · ' : '') + brief : busy ? text.placeholderBusy : text.placeholder;
+  showMode();
   arm();
+  activity();
 }
 
 function arm() {
   const written = Boolean(input.value.trim());
   go.classList.toggle('armed', written);
-  const label = !written && busy ? text.stop : text.send;
-  go.title = label;
-  go.setAttribute('aria-label', label);
+  go.disabled = !written && !busy;
+  label(go, !written && busy ? text.stop : text.send);
 }
 
 function paint(look: Look) {
-  document.documentElement.style.setProperty('--note', look.background);
+  document.documentElement.style.setProperty('--note', look.background === '#17181c' ? 'transparent' : look.background);
   document.documentElement.style.setProperty('--note-text', look.text);
 }
 
@@ -98,18 +132,21 @@ function hello(message: Extract<ToBar, { type: 'hello' }>) {
   microphone = message.microphone;
   paint(message.look);
   find('input-label', HTMLElement).textContent = text.placeholder;
-  orb.title = text.move;
-  orb.setAttribute('aria-label', text.move);
-  find('settings', HTMLElement).textContent = text.settings;
-  find('hide', HTMLElement).textContent = text.hide;
-  unfold.title = text.unfold;
-  unfold.setAttribute('aria-label', text.unfold);
+  autoHide = message.autoHide;
+  defaultForeground = !message.background;
+  pin.setAttribute('aria-pressed', String(!autoHide));
+  label(pin, autoHide ? text.pin : text.unpin);
+  label(orb, text.move);
+  label(find('settings', HTMLButtonElement), text.settings);
+  find('settings-label', HTMLElement).textContent = text.settings;
+  label(find('hide', HTMLButtonElement), text.hide);
+  label(unfold, text.unfold);
   find('review-title', HTMLElement).textContent = text.reviewing;
   find('review-cancel', HTMLElement).textContent = text.cancel;
   find('review-go', HTMLElement).textContent = text.goNow;
   clear.textContent = text.clear;
   if (message.welcome && !lines.childElementCount) line('reply', fill(text.welcome, { shortcut: message.shortcut }));
-  labelMic(false);
+  labelMic(micState === 'on');
   showMood();
 }
 
@@ -184,8 +221,16 @@ sky.on((message: ToBar) => {
   switch (message.type) {
     case 'hello': return hello(message);
     case 'mood':
+      if (!busy && message.busy) {
+        caller = message.from ?? '';
+        if (caller && message.task) line('you', message.task);
+        else nextForeground = undefined;
+        if (compact) peek();
+      }
       ({ mood, busy } = message);
-      return showMood(message.task, message.from);
+      activeForeground = Boolean(message.foreground);
+      if (!busy) caller = '';
+      return showMood();
     case 'say': line(message.kind, message.kind === 'problem' || message.kind === 'question' ? explain(text, message.text) : message.text); return;
     case 'words':
       live ??= line('you live', message.text);
@@ -203,11 +248,31 @@ sky.on((message: ToBar) => {
     case 'marks': clear.hidden = message.count === 0; return;
     case 'look': return paint(message.look);
     case 'toggle-mic': micButton.click(); return;
+    case 'hidden':
+      clearTimeout(idle);
+      generation = 0;
+      nextForeground = undefined;
+      through = true;
+      input.blur();
+      return;
     case 'shown':
+      if (!generation) card.classList.add('arriving');
+      generation = message.generation;
       card.dataset.corner = message.corner;
       shape(message.compact);
       if (message.focus) input.focus();
   }
+});
+
+card.addEventListener('animationend', event => {
+  if (event.animationName === 'arrive') card.classList.remove('arriving');
+});
+for (const name of ['input', 'focusin', 'keydown', 'pointerdown', 'wheel', 'pointermove']) card.addEventListener(name, activity);
+pin.addEventListener('click', () => sky.send({ type: 'pin', pinned: autoHide }));
+mode.addEventListener('click', () => {
+  nextForeground = !(nextForeground ?? defaultForeground);
+  sky.send({ type: 'mode', foreground: nextForeground });
+  showMode();
 });
 
 form.addEventListener('submit', event => {
@@ -234,6 +299,7 @@ input.addEventListener('keydown', event => {
     else if (compact) sky.send({ type: 'leave' });
     else sky.send({ type: 'fold', compact: true });
     arm();
+    activity();
   }
 });
 addEventListener('keydown', event => {
@@ -264,11 +330,12 @@ let grip: { start: PointerEvent; moving: boolean } | undefined;
 card.addEventListener('pointerdown', event => {
   const target = event.target;
   if (grip || !event.isPrimary || event.button !== 0 || !(target instanceof Element)) return;
-  if (!target.closest('#form, #status, #tools') || target.closest('button:not(#orb)')) return;
+  if (target.closest('#feed, #review, button:not(#orb)')) return;
   if (target === input && input.value) return;
   event.preventDefault();
   card.setPointerCapture(event.pointerId);
   grip = { start: event, moving: false };
+  activity();
 });
 addEventListener('pointermove', event => {
   if (!grip || grip.start.pointerId !== event.pointerId) return;
@@ -292,6 +359,7 @@ function release(event: PointerEvent) {
   } else if (event.type === 'pointerup' && start.target === input && (event.target === card || event.target === input)) {
     input.focus();
   }
+  activity();
   pass(!card.matches(':hover'));
 }
 addEventListener('pointerup', release);

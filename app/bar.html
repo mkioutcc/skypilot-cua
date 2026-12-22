@@ -4,34 +4,41 @@
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' file:; style-src 'self' file:; img-src 'self' file: data:; connect-src 'self' file:">
 <title>SkyPilot</title>
 <link rel="stylesheet" href="bar.css">
-<main id="card" data-mood="idle">
-  <form id="form">
-    <button type="button" id="orb" class="orb" aria-keyshortcuts="ArrowLeft ArrowRight"><span></span></button>
-    <label for="input" class="hidden" id="input-label"></label>
-    <textarea id="input" rows="1" spellcheck="false" autocomplete="off"></textarea>
-    <button type="button" id="mic" class="icon" aria-pressed="false">
-      <svg viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v3"/><path class="slash" d="M4 4l16 16"/></svg>
+<main id="card" data-mood="idle" class="compact">
+  <header id="tools">
+    <button type="button" id="orb" aria-keyshortcuts="ArrowLeft ArrowRight"><svg class="wing" viewBox="0 0 36 36" fill="none" aria-hidden="true"><defs><linearGradient id="crest" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#fff"/><stop offset=".55" stop-color="#b0f4ff"/><stop offset="1" stop-color="#58a3ff"/></linearGradient><linearGradient id="wake" x1="1" y1="0" x2="0" y2="1"><stop stop-color="#4ce9fc"/><stop offset=".5" stop-color="#699eff"/><stop offset="1" stop-color="#9f8bff"/></linearGradient></defs><path fill="url(#wake)" d="M3.2 22.3C7 21.4 11 18 15 15l17-9.8-9.1 21.4c-1.1 2.4-3.7 4-6.6 4.2l-6.3.3 9.8-12C15.3 22.5 8 25 3.2 22.3Z"/><path fill="url(#crest)" d="M2.8 18.9C13.4 16.1 15.4 4.5 32.5 4.7L18 16.3c-4.7 3.8-10 5-15.2 2.6Z"/><path fill="#e7faff" d="m3.2 26.2 9.9-1.7-4.8 5.6z"/></svg></button>
+    <strong>SkyPilot</strong>
+    <button type="button" id="mode" aria-pressed="false">
+      <svg class="layers" viewBox="0 0 24 24" aria-hidden="true"><path d="m3 8 9-5 9 5-9 5zM3 12l9 5 9-5M3 16l9 5 9-5"/></svg>
+      <svg class="pointer" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 3l16 8-7 2-3 8z"/></svg>
+      <span id="mode-name"></span>
     </button>
-    <button type="button" id="unfold" class="icon"><svg viewBox="0 0 24 24"><path d="M7 10l5 5 5-5"/></svg></button>
-    <button type="submit" id="go" class="icon primary">
-      <svg class="send" viewBox="0 0 24 24"><path d="M12 19V5M6 11l6-6 6 6"/></svg>
-      <svg class="halt" viewBox="0 0 24 24"><rect x="7" y="7" width="10" height="10" rx="2.5"/></svg>
-    </button>
-  </form>
+    <button type="button" id="pin" class="icon" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9.5 14.5-6 6m8-17 9 9-4.2.6-3.9 5.1-6.6-6.6 5.1-3.9z"/></svg></button>
+    <button type="button" id="settings" class="icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9.7 3 .6-1h3.4l1 2.4 1.9.8 2.5-1 2.4 3-1.4 2 .4 2 2 1.5-1 3.5-2.5.3-1.3 1.6.2 2.6-3.2 1.5-1.8-1.8h-2L9 22.2l-3.2-1.6.3-2.5-1.3-1.6-2.6-.4-.8-3.4 2.1-1.5.4-2-1.4-2 2.4-3 2.5 1 1.9-.8z"/><circle cx="12" cy="12" r="3.6"/></svg><span class="hidden" id="settings-label"></span></button>
+    <button type="button" id="hide" class="icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 15 6-6 6 6"/></svg></button>
+  </header>
   <div id="status" class="fold"><div>
-    <p><span id="mood" role="status"></span><span id="hint"></span></p>
+    <p><i aria-hidden="true"><b></b><b></b><b></b><b></b></i><span id="mood" role="status"></span><span id="hint"></span></p>
   </div></div>
+  <section id="feed" class="fold" aria-live="polite"><div><ol id="lines"></ol></div></section>
   <section id="review" class="fold" aria-live="assertive"><div>
     <p><strong id="review-title"></strong><span id="review-text"></span></p>
     <div class="meter"><i id="review-meter"></i></div>
-    <div class="row"><button type="button" id="review-cancel"></button><button type="button" id="review-go" class="accent"></button></div>
+    <div class="row"><button type="button" id="review-cancel"></button><button type="button" id="review-go"></button></div>
   </div></section>
-  <section id="feed" class="fold" aria-live="polite"><div><ol id="lines"></ol></div></section>
-  <footer id="tools">
-    <button type="button" id="clear" hidden></button>
-    <button type="button" id="settings"></button>
-    <button type="button" id="hide"></button>
-  </footer>
+  <form id="form">
+    <label for="input" class="hidden" id="input-label"></label>
+    <textarea id="input" rows="1" spellcheck="false" autocomplete="off"></textarea>
+    <button type="button" id="mic" class="icon" aria-pressed="false">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v3"/><path class="slash" d="M4 4l16 16"/></svg>
+    </button>
+    <button type="button" id="unfold" class="icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></button>
+    <button type="submit" id="go" class="icon">
+      <svg class="send" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5M5.5 11.5 12 5l6.5 6.5"/></svg>
+      <svg class="halt" viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="3"/></svg>
+    </button>
+  </form>
+  <button type="button" id="clear" hidden></button>
 </main>
 <script type="module" src="../dist/app/bar.js"></script>
 </html>

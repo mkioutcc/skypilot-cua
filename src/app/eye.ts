@@ -17,7 +17,6 @@ export const physicalArea = (display: Display): Rect => screen.dipToScreenRect(n
 export class LiveEye implements Eye {
   private window?: Promise<BrowserWindow>;
   private wanted = '';
-  private rest?: NodeJS.Timeout;
 
   constructor(private readonly preferred: () => number) {}
 
@@ -37,7 +36,6 @@ export class LiveEye implements Eye {
   }
 
   private async renderer() {
-    clearTimeout(this.rest);
     this.window ??= (async () => {
       const window = new BrowserWindow({ show: false, width: 200, height: 120, skipTaskbar: true, webPreferences: { backgroundThrottling: false } });
       window.on('closed', () => { this.window = undefined; });
@@ -87,11 +85,9 @@ export class LiveEye implements Eye {
     return await this.call('grid', target.name);
   }
 
-  /** Stops capturing. A short delay keeps follow-up requests fast. */
-  release(delay: number) {
-    clearTimeout(this.rest);
-    this.rest = setTimeout(() => void (async () => {
-      (await this.window?.catch(() => undefined))?.destroy();
-    })(), delay);
+  /** End all display streams before the next task can start. */
+  async release() {
+    const window = await this.window?.catch(() => undefined);
+    if (window && !window.isDestroyed()) window.destroy();
   }
 }

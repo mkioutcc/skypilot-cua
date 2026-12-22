@@ -1,7 +1,7 @@
 import { shell as system } from 'electron';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { ModelConfig } from '../config.js';
-import { AgentError, type App, type Mark } from '../contract.js';
+import { AgentError, StepError, type App, type Mark } from '../contract.js';
 import type { Delegated } from '../control.js';
 import { Driver } from '../cua.js';
 import { DesktopWorld, type Body, type Shell } from '../desktop.js';
@@ -18,7 +18,7 @@ import type { Text } from './text.js';
 import type { Bar, Overlay } from './windows.js';
 
 type Setup = { bar: Bar; overlay: Overlay; text: Text; preferences: () => Preferences; model: () => Promise<ModelConfig>; restyle: (look: { background?: string; text?: string }) => void };
-type Request = { goal: string; apps?: App[]; foreground?: boolean; plan?: boolean; speaking?: boolean; from?: string };
+type Request = { goal: string; apps?: App[]; foreground: boolean; plan?: boolean; speaking?: boolean; from?: string };
 
 const stopWords = /^(停|停止|停下來?|先停|不要動|取消|stop|cancel|abort)[。.!！]?$/iu;
 const noise = /^(嗯+|啊+|呃+|喔+|哦+|欸+|誒+|um+|uh+|hm+|ah+|oh+)[。.!！]?$/iu;
@@ -38,7 +38,8 @@ export class Conductor {
   private moodBefore: Mood = 'idle';
   private userWindow = 0;
   private approve?: () => void;
-  private task?: { text: string; from?: string };
+  private task?: Request;
+  nextForeground?: boolean;
   private halo?: NodeJS.Timeout;
   private oldMarks = false;
 
@@ -56,7 +57,7 @@ export class Conductor {
   }
 
   status() {
-    return this.session?.status() ?? { phase: 'idle' };
+    return this.session ? { ...this.session.status(), mode: this.task?.foreground ? 'foreground' : 'background' } : { phase: 'idle' };
   }
 
   private ours(window: number) {
@@ -107,7 +108,7 @@ export class Conductor {
 
   private feel(mood: Mood) {
     this.mood = mood;
-    this.setup.bar.send({ type: 'mood', mood, busy: this.busy, task: this.task?.text, from: this.task?.from });
+    this.setup.bar.send({ type: 'mood', mood, busy: this.busy, task: this.task?.goal, from: this.task?.from, foreground: this.task?.foreground });
   }
 
   /** Marks explain one answer. They stay for follow-up questions and go once the next request does something. */
@@ -151,30 +152,37 @@ export class Conductor {
   }
 
   private async arrive({ goal, apps: named, foreground: visible, plan, speaking }: Request, signal: AbortSignal): Promise<World> {
-    // A request for a certain app leaves the mouse to the user. Half a spoken sentence is not certain yet.
-    const quiet = !named && !speaking && this.setup.preferences().background && !needsScreen(goal);
-    const apps = named ?? (quiet ? namedApps(goal, await this.driver.windows(signal)).slice(0, 4) : []);
-    const body = { ...this.body, apps: new Apps(this.driver) };
-    const front = async (window: { pid: number; window?: number }, inner: AbortSignal) => {
-      if (window.window && !raise(window.window)) await this.driver.call('bring_to_front', { pid: window.pid, window_id: window.window }, inner);
-      await delay(150, undefined, { signal: inner });
-      return new DesktopWorld(body, goal);
-    };
-    if (!apps.length) return new DesktopWorld(body, goal);
-    if (!visible) return await WindowWorld.forApps(body.apps, goal, apps, { launch: !plan, desktop: front, wake }, signal);
-    let world: World | undefined;
-    for (const wanted of apps.toReversed()) {
-      const window = await body.apps.prepare(wanted, goal, !plan, signal);
-      world = await front({ pid: window.pid, window: window.window_id }, signal);
+    const apps = new Apps(this.driver);
+    if (visible) {
+      for (const wanted of named?.toReversed() ?? []) {
+        const window = await apps.prepare(wanted, goal, !plan, signal);
+        if (!raise(window.window_id)) await this.driver.call('bring_to_front', { pid: window.pid, window_id: window.window_id }, signal);
+        await delay(150, undefined, { signal });
+      }
+      return new DesktopWorld({ ...this.body, apps }, goal);
     }
-    return world ?? new DesktopWorld(body, goal);
+
+    const requested = named ?? (speaking || needsScreen(goal) ? [] : namedApps(goal, await this.driver.windows(signal)).slice(0, 4));
+    const world = await WindowWorld.forApps(apps, goal, requested, { launch: !plan, wake }, signal);
+    // An overview can answer questions and locate apps, but has no access to Hand.
+    if (!requested.length) {
+      for (const screen of this.eye.screens()) world.views.set(screen.name, {
+        observe: async (inner, settle) => {
+          if (!desktopReachable()) throw new AgentError('The screen is locked or shows an administrator prompt.');
+          return await this.eye.shoot(screen, Boolean(settle), inner);
+        },
+        peek: () => this.eye.grid(screen),
+        perform: async () => { throw new StepError('This screen is read-only. Use open with the app name to control its window in the background.'); },
+      });
+    }
+    return world;
   }
 
   private async run(request: Request, talk: Message[], gone: AbortSignal): Promise<Result> {
     const { instructions, pace } = this.setup.preferences();
     this.lastUserWindow();
     this.hand.pace = pace;
-    this.task = { text: request.goal, from: request.from };
+    this.task = request;
     this.oldMarks = true;
     const session = new Session(
       { model: this.setup.model, execute: !request.plan, instructions, maxTurns: 120, timeoutMs: 30 * 60000 }, request.goal,
@@ -186,11 +194,11 @@ export class Conductor {
       return await session.run(gone, signal => this.arrive(request, signal));
     } finally {
       clearInterval(watch);
-      this.hand.release();
+      if (request.foreground) this.hand.release();
+      await this.eye.release();
       this.session = undefined;
       this.spoken = undefined;
       this.task = undefined;
-      this.eye.release(45000);
       this.feel('idle');
     }
   }
@@ -215,18 +223,18 @@ export class Conductor {
       }
       return;
     }
-    this.report(await this.run({ goal, speaking }, this.talk, new AbortController().signal));
+    const foreground = this.nextForeground ?? !this.setup.preferences().background;
+    this.nextForeground = undefined;
+    this.report(await this.run({ goal, speaking, foreground }, this.talk, new AbortController().signal));
   }
 
   /** A task from a coding agent. It has its own conversation, on the same desktop. */
   async delegate({ goal, apps, foreground: visible, plan, from }: Delegated, gone: AbortSignal): Promise<Result | { kind: 'busy'; reason: string }> {
     if (this.session) return { kind: 'busy', reason: 'SkyPilot is working on another task. Try again when it has finished.' };
     const { bar } = this.setup;
-    const wasVisible = bar.visible;
-    if (!wasVisible) bar.show(false, true);
+    if (!bar.visible) bar.show(false, true);
     const result = await this.run({ goal, apps, foreground: visible, plan, from }, [], gone);
     this.report(result);
-    if (!wasVisible) setTimeout(() => { if (!this.busy && !bar.window.isFocused()) bar.hide(); }, 9000);
     return result;
   }
 

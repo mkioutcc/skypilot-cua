@@ -99,10 +99,11 @@ export class Session {
       this.enter('starting');
       const [model, arrived] = await Promise.all([this.options.model(), arrive(signal).then(ready => world = ready)]);
       this.model = model;
-      outcome = await this.loop(arrived, signal, next => { world = next; });
+      outcome = await this.loop(arrived, signal);
       signal.throwIfAborted();
     } catch (error) {
       if (signal.aborted) outcome = { kind: 'stopped', reason: timeout.aborted ? 'Time budget exhausted. Check any input already sent.' : 'Stopped. Check any input already sent.' };
+      else if (error instanceof NeedsDesktop) outcome = { kind: 'blocked', reason: `${error.message} Background task stopped. Check any input already sent. Use foreground mode only if requested.` };
       else outcome = { kind: 'failed', reason: error instanceof AgentError ? error.message : `Unexpected problem: ${error instanceof Error ? error.message : 'unknown'}` };
     }
     this.enter('closing');
@@ -135,7 +136,7 @@ export class Session {
     const earlier = this.reports.filter(report => !talk.some(m => m.role === 'assistant' && m.text.includes(report)));
     if (earlier.length) talk.unshift({ role: 'assistant', text: earlier.join('\n') });
     if (!this.model) throw new AgentError('No model is set up.');
-    return think(this.model, { instructions: instructions(world, this.options.instructions), talk, image: frame }, signal);
+    return think(this.model, { instructions: instructions(world, this.options.instructions, Boolean(frame.screen)), talk, image: frame }, signal);
   }
 
   /** Pages keep loading while the model thinks. Resolves to true once the image it got is out of date and the view is calm again. */
@@ -154,8 +155,7 @@ export class Session {
     }
   }
 
-  private async loop(start: World, signal: AbortSignal, moved: (world: World) => void): Promise<Outcome> {
-    let world = start;
+  private async loop(world: World, signal: AbortSignal): Promise<Outcome> {
     this.active = world.views.keys().next().value ?? '';
     let told = '';
     let toldAll = false;
@@ -167,26 +167,7 @@ export class Session {
     let chatty = 0;
     let renewed = 0;
     const plan: Input[] = [];
-    const toDesktop = async (why: string): Promise<Frame | undefined> => {
-      if (!world.toDesktop) return undefined;
-      world = await world.toDesktop(this.active, signal);
-      moved(world);
-      this.active = world.views.keys().next().value ?? '';
-      still = 0;
-      this.tell('user', `[${why} You now see the whole screen and control the real pointer. Use new coordinates.]`);
-      return await this.look(world, signal, true);
-    };
-    /** A window can be minimized or closed at any time. The visible desktop then takes over. */
-    const see = async (settle = false): Promise<Frame> => {
-      try {
-        return await this.look(world, signal, settle);
-      } catch (error) {
-        if (!(error instanceof NeedsDesktop)) throw error;
-        const visible = await toDesktop(error.message);
-        if (!visible) throw new AgentError(error.message);
-        return visible;
-      }
-    };
+    const see = (settle = false) => this.look(world, signal, settle);
     let frame = await see();
     while (true) {
       const { text, final } = this.words;
@@ -218,7 +199,6 @@ export class Session {
       let waited = false;
       let finish: Extract<Step, { kind: 'done' | 'ask' }> | undefined;
       let fact = '';
-      let escalate = '';
       this.enter('thinking');
       const watching = final && renewed < 2 ? this.outdated(world, seen, AbortSignal.any([turn, begun.signal])).then(late => { if (late) stale.abort(); }) : undefined;
       try {
@@ -232,7 +212,7 @@ export class Session {
           written.push(brief(raw));
           turn.throwIfAborted();
           if (isGuidance(step)) {
-            if (world.kind === 'window' && world.toDesktop && !['say', 'style', 'clear'].includes(step.kind)) throw new NeedsDesktop('Marks need the visible screen.');
+            if (world.kind === 'window' && !seen.screen && !['say', 'style', 'clear'].includes(step.kind)) throw new StepError('This window has no screen coordinates. Describe the location in words instead.');
             guided = true;
             if (step.kind === 'say') {
               said.push(step.text);
@@ -283,7 +263,6 @@ export class Session {
         if (stale.signal.aborted) this.turns--;
         else if (revision.aborted) fact = acted ? 'New words from the user. Your remaining steps were not sent.' : '';
         else if (error instanceof Changed) fact = `${error.message} The remaining steps were not sent. Look at the new image before you repeat any of them.`;
-        else if (error instanceof NeedsDesktop) escalate = error.message;
         else if (error instanceof StepError) {
           if (++confused > 3) throw new AgentError(`The model could not continue: ${error.message}`);
           fact = `${error.message}${acted ? ' The steps before it were sent.' : ' Nothing was sent.'}`;
@@ -300,21 +279,10 @@ export class Session {
       }
       renewed = 0;
       if (plan.length) return { kind: 'planned', actions: plan };
-      if (escalate) {
-        const visible = await toDesktop(escalate);
-        if (visible) {
-          frame = visible;
-          continue;
-        }
-        fact = `${escalate} Not available here. Find another way or ask the user.`;
-      }
       // A question written together with steps is often answered by what those steps show.
       if (finish?.kind === 'ask' && final && !acted) return { kind: 'blocked', reason: finish.text };
       const settle = acted > 0 || waited;
-      const before = world;
       frame = await see(settle);
-      // The new image shows another view, so nothing can be concluded from comparing the two.
-      if (world !== before) continue;
       if (fact) this.tell('user', `[${fact}]`);
       if (revision.aborted || !final) continue;
       if (finish?.kind === 'done') {
@@ -324,11 +292,8 @@ export class Session {
         continue;
       }
       if (acted && identical(seen.grid, frame.grid)) {
-        const visible = ++still >= 2 ? await toDesktop('Input in the background had no visible effect.') : undefined;
-        if (visible) {
-          frame = visible;
-          continue;
-        }
+        still++;
+        if (world.kind === 'window' && still >= 2) throw new NeedsDesktop('Background input had no visible effect.');
         if (still >= 4) return { kind: 'blocked', reason: 'Input had no visible effect. The app may be busy, protected or run as administrator.' };
         this.tell('user', `[Sent: ${acted} ${acted === 1 ? 'step' : 'steps'}. The view looks the same as before. If it already shows the result, write done. Otherwise try another way. Never repeat a step that sends, pays or deletes.]`);
       } else if (acted) {

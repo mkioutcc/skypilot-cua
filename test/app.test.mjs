@@ -61,7 +61,7 @@ async function withApp(reply, use, { switches = [], settings = {}, model = true 
       app = spawn(electron, [`--remote-debugging-port=${port}`, ...switches, resolve('dist/app/main.js'), '--background'], { env: { ...process.env, ...own }, stdio: 'ignore' });
       await until(async () => (await invoke(['status'], own)).output.includes('idle'), 'the app');
       const views = await inspector(port);
-      await until(async () => await views.bar(`document.getElementById('hide').textContent`), 'the bar');
+      await until(async () => await views.bar(`document.getElementById('hide').getAttribute('aria-label')`), 'the bar');
       await use({ env: { ...own, pid: app.pid }, requests, dir, ...views });
       await invoke(['app', '--quit'], own);
       await until(async () => app.exitCode !== null, 'a clean exit', 8000);
@@ -73,6 +73,85 @@ async function withApp(reply, use, { switches = [], settings = {}, model = true 
     await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
   }
 }
+
+test('starting an already running app in the background leaves it asleep', options, async () => {
+  await withApp(() => assert.fail('Starting the app must not call the model.'), async ({ env }) => {
+    assert.equal(ownWindow(env.pid)?.visible, false);
+    assert.equal((await invoke(['app', '--background'], env)).code, 0);
+    assert.equal(ownWindow(env.pid)?.visible, false);
+    assert.equal((await invoke(['app'], env)).code, 0);
+    assert.equal(ownWindow(env.pid)?.visible, true);
+  });
+});
+
+test('standby wakes without focus for a delegated task, stays while busy, then hides until the next call', options, async () => {
+  let finish;
+  let waiting = true;
+  await withApp(res => {
+    const answer = () => stream(res, [{ done: '查閱完成。', proof: '已確認' }]);
+    if (waiting) finish = () => { waiting = false; answer(); };
+    else answer();
+  }, async ({ env, bar }) => {
+    const visible = () => ownWindow(env.pid)?.visible;
+    assert.equal(visible(), false, 'background startup should leave just the tray');
+    await withMcp([], env, async (_client, call) => {
+      const pending = call('desktop_run', { goal: '查看目前畫面' });
+      await until(async () => finish && visible(), 'wake on delegation');
+      assert.equal(await bar('document.hasFocus()'), false);
+      assert.equal(await bar('document.getElementById("mode").textContent.trim()'), '背景');
+      await delay(10600);
+      assert.equal((await call('desktop_status')).structuredContent.mode, 'background');
+      assert.equal(visible(), true, 'never disappear during work');
+      finish();
+      assert.equal((await pending).structuredContent.answer, '查閱完成。');
+      await until(async () => !visible(), 'idle standby', 15000);
+      const next = await call('desktop_run', { goal: '再看一次畫面' });
+      assert.equal(next.structuredContent.kind, 'done');
+      assert.equal(visible(), true);
+      assert.equal(await bar('document.hasFocus()'), false);
+    });
+  });
+});
+
+test('a foreground-only shortcut blocks a delegated task instead of taking focus, even with a manual foreground default', options, async () => {
+  await withPanel(async ({ events }) => {
+    await withApp((res, _n, data) => stream(res, /View: skypilotfixture/.test(told(data)) ? [{ key: 'ctrl+shift+f8' }] : [{ done: 'wrong view' }]), async ({ env, requests }) => {
+      await withMcp([], env, async (_client, call) => {
+        const result = (await call('desktop_run', { goal: 'Use the shortcut', apps: [{ app: 'SkyPilotFixture' }] })).structuredContent;
+        assert.equal(result.kind, 'blocked');
+        assert.match(result.reason, /foreground/i);
+        assert.equal(result.metrics.dispatched, 0);
+        assert.equal(requests.length, 1);
+        assert.ok(!events.includes('activated'));
+      });
+    }, { settings: { background: false } });
+  });
+});
+
+test('a pinned bar and an unsent draft survive idle time; foreground is a one-task choice', options, async () => {
+  await withApp((res, _n, data) => stream(res, [{ done: data.instructions.includes('You see a whole screen') ? '完成1' : '完成2' }]), async ({ env, dir, bar, requests }) => {
+    await invoke(['app'], env);
+    const click = id => bar('document.getElementById("' + id + '").click()');
+    const visible = () => ownWindow(env.pid)?.visible;
+    await click('pin');
+    await until(async () => JSON.parse(await readFile(join(dir, 'settings.json'), 'utf8')).autoHide === false, 'the pin to persist');
+    await delay(10500);
+    assert.equal(visible(), true);
+    await click('pin');
+    await bar('document.getElementById("input").value = "查看目前畫面";document.getElementById("input").dispatchEvent(new Event("input", {bubbles:true}))');
+    await delay(10500);
+    assert.equal(visible(), true);
+    await click('mode');
+    assert.equal(await bar('document.getElementById("card").dataset.mode'), 'foreground');
+    await click('go');
+    await until(async () => (await bar('document.getElementById("lines").innerText')).includes('完成1'), 'a foreground observation');
+    assert.match(requests[0].instructions, /You see a whole screen/);
+    assert.equal(await bar('document.getElementById("card").dataset.mode'), 'background');
+    await bar('document.getElementById("input").value = "再看一次";document.getElementById("form").requestSubmit()');
+    await until(async () => (await bar('document.getElementById("lines").innerText')).includes('完成2'), 'a background observation');
+    assert.match(requests.at(-1).instructions, /only read and annotate/);
+  });
+});
 
 test('an agent question is answered with marks at the right place on the visible screen', options, async () => {
   await withApp((res, _n, data) => {
@@ -169,13 +248,13 @@ test('typed requests, stop, and a missing model all answer in the bar', options,
 test('drag the empty row or its padding, but still click to type and drag to select text', options, async () => {
   await withApp(() => assert.fail('Dragging should not submit a request.'), async ({ env, bar, mouse, dir }) => {
     hideBar(env.pid);
-    const row = () => bar('document.getElementById("form").getBoundingClientRect().toJSON()');
+    const row = () => bar('document.getElementById("card").getBoundingClientRect().toJSON()');
     const corner = () => bar('document.getElementById("card").dataset.corner');
     const start = await until(async () => {
       const rect = await row();
-      return rect.width === 288 && rect;
+      return rect.width === 352 && rect;
     }, 'compact row to finish shrinking');
-    const x = Math.round(start.x + start.width / 2), y = Math.round(start.y + start.height / 2);
+    const x = Math.round(start.x + 100), y = Math.round(start.y + start.height / 2);
     const distance = await bar('Math.round(screen.availWidth * 0.4)');
     await mouse('mousePressed', x, y);
     await mouse('mouseMoved', x - distance, y + 30);
@@ -193,18 +272,20 @@ test('drag the empty row or its padding, but still click to type and drag to sel
     await until(async () => await corner() === 'right', 'the top edge to drag the expanded bar right', 2500);
     assert.equal(JSON.parse(await readFile(join(dir, 'settings.json'), 'utf8')).corner, 'right');
     await bar('document.activeElement.blur()');
-    await mouse('mousePressed', x, y);
-    await mouse('mouseReleased', x, y);
+    const field = await bar('document.getElementById("input").getBoundingClientRect().toJSON()');
+    const left = Math.round(field.x + 8), middle = Math.round(field.y + field.height / 2);
+    await mouse('mousePressed', left, middle);
+    await mouse('mouseReleased', left, middle);
     assert.equal(await bar('document.activeElement.id'), 'input');
     await bar('document.getElementById("input").value = "select this text instead"');
-    await mouse('mousePressed', 76, y);
-    await mouse('mouseMoved', 176, y);
-    await mouse('mouseReleased', 176, y);
+    await mouse('mousePressed', left, middle);
+    await mouse('mouseMoved', left + 100, middle);
+    await mouse('mouseReleased', left + 100, middle);
     assert.equal(await bar('document.getElementById("input").selectionEnd > document.getElementById("input").selectionStart'), true);
     assert.equal(await corner(), 'right');
     await bar('document.getElementById("orb").focus(); document.activeElement.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowLeft", bubbles: true }))');
     await until(async () => await corner() === 'center', 'keyboard docking');
-  }, { settings: { welcomed: true } });
+  }, { settings: { welcomed: true, autoHide: false } });
 });
 
 test('collapsed, the bar stays above everything and still takes requests; a named app is used without the mouse', options, async () => {
@@ -213,7 +294,7 @@ test('collapsed, the bar stays above everything and still takes requests; a name
       const feed = `getComputedStyle(document.getElementById('feed')).visibility`;
       const compact = `document.getElementById('card').classList.contains('compact')`;
       const onScreen = async () => ownWindow(env.pid);
-      assert.equal(await bar(compact), true, 'Started in the background it shows the small row.');
+      assert.equal(await bar(compact), true, 'A pinned bar starts in compact mode.');
       assert.deepEqual(await onScreen(), { visible: true, topmost: true });
       await bar(`document.getElementById('unfold').click()`);
       await until(async () => !(await bar(compact)), 'the conversation');
@@ -229,13 +310,14 @@ test('collapsed, the bar stays above everything and still takes requests; a name
       // While the real mouse rests on the bar, the answer stays readable on purpose.
       await until(async () => await bar(feed) === 'hidden' || await bar(`document.getElementById('card').matches(':hover')`), 'the answer to fade', 12000);
       assert.deepEqual(await onScreen(), { visible: true, topmost: true });
-    });
+    }, { settings: { autoHide: false } });
   });
 });
 
 test('a minimized app is brought back and used without taking the mouse or the keyboard', options, async () => {
   await withPanel(async ({ pid, mint, events }) => {
     await withApp(res => stream(res, [nextStep({ mint, events }, { done: '按好了。', proof: 'Verified' })]), async ({ env, bar }) => {
+      await invoke(['app'], env);
       const minimized = minimize(pid);
       assert.equal(minimized(), true);
       events.length = 0;

@@ -2,7 +2,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { z } from 'zod';
 import { AgentError, pidSchema, StepError, type App, type Targets } from './contract.js';
 import { Driver, LiveWindow, type WindowInfo } from './cua.js';
-import { NeedsDesktop, type World } from './world.js';
+import type { Surface, World } from './world.js';
 
 type Family = { names: [string, ...string[]]; start?: Record<string, unknown> };
 const store = (id: string) => ({ aumid: id });
@@ -79,8 +79,8 @@ export const wantsNew = (goal: string, app: string) => {
   return family(app).names.some(name => new RegExp(`(?:新的?|new)\\s*(?:視窗的?|window of)?\\s*(?:microsoft\\s*)?${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`, 'iu').test(text));
 };
 
-/** Pointing something out, drawing and dragging happen on the screen the user sees. */
-export const needsScreen = (goal: string) => /哪裡|哪里|哪個|怎麼|怎么|如何|指給|指出|圈|標出|教我|畫|画|拖|簽名|\b(?:where|how|show me|point|circle|draw|drag|sketch|paint)\b/iu.test(withoutQuotes(goal).replace(/小畫家|画图/gu, ''));
+/** Location questions need a read-only screen for marks, not permission to move the mouse. */
+export const needsScreen = (goal: string) => /哪裡|哪里|怎麼|怎么|如何|指給|指出|圈出|標出|教我|\b(?:where|how|show me|point out|circle)\b/iu.test(withoutQuotes(goal));
 
 /** The apps of one task. */
 export class Apps {
@@ -137,8 +137,6 @@ export class Apps {
 type WindowOptions = {
   foreground?: boolean;
   launch: boolean;
-  /** Available when the desktop app hosts the task. */
-  desktop?: (window: { pid: number; window?: number }, signal: AbortSignal) => Promise<World>;
   /** Shows a minimized window again without giving it the keyboard. */
   wake?: (window: number) => void;
 };
@@ -146,24 +144,12 @@ type WindowOptions = {
 /** Up to a handful of app windows, each controlled in the background. */
 export class WindowWorld implements World {
   readonly kind = 'window';
-  readonly views = new Map<string, LiveWindow>();
-  readonly toDesktop?: World['toDesktop'];
-  private readonly sources = new Map<string, { pid: number; window?: number }>();
-  /** A window that could not be controlled in the background. */
-  private refused?: { pid: number; window?: number };
+  readonly views = new Map<string, Surface>();
+  private readonly sources = new Map<string, { window?: number; view: LiveWindow }>();
 
-  private constructor(private readonly apps: Apps | undefined, private readonly goal: string, private readonly options: WindowOptions) {
-    const { desktop } = options;
-    if (desktop) {
-      this.toDesktop = async (view, signal) => {
-        const next = await desktop(this.refused ?? this.sources.get(view) ?? { pid: 0 }, signal);
-        await this.close();
-        return next;
-      };
-    }
-  }
+  private constructor(private readonly apps: Apps | undefined, private readonly goal: string, private readonly options: WindowOptions) {}
 
-  static async forApps(apps: Apps, goal: string, requested: App[], options: WindowOptions, signal: AbortSignal): Promise<World> {
+  static async forApps(apps: Apps, goal: string, requested: App[], options: WindowOptions, signal: AbortSignal) {
     const world = new WindowWorld(apps, goal, options);
     try {
       for (const wanted of requested) {
@@ -172,7 +158,6 @@ export class WindowWorld implements World {
       }
       return world;
     } catch (error) {
-      if (error instanceof NeedsDesktop && world.toDesktop) return await world.toDesktop('', signal);
       await world.close();
       if (error instanceof StepError) throw new AgentError(error.message);
       throw error;
@@ -196,12 +181,7 @@ export class WindowWorld implements World {
       await delay(350, undefined, { signal });
     }
     const alias = await this.connect(appName(app_name), { pid, window }, signal);
-    try {
-      await this.views.get(alias)?.observe(signal);
-    } catch (error) {
-      if (error instanceof NeedsDesktop) this.refused = { pid, window };
-      throw error;
-    }
+    await this.views.get(alias)?.observe(signal);
     return alias;
   }
 
@@ -211,10 +191,10 @@ export class WindowWorld implements World {
     const base = /^[a-zA-Z]/.test(safe) ? safe : 'app';
     let alias = base;
     for (let i = 2; this.views.has(alias); i++) alias = `${base}_${i}`;
-    const view = new LiveWindow({ ...source, foreground: this.options.foreground, canMove: Boolean(this.options.desktop) });
+    const view = new LiveWindow({ ...source, foreground: this.options.foreground });
     await view.connect(signal);
     this.views.set(alias, view);
-    this.sources.set(alias, source);
+    this.sources.set(alias, { window: source.window, view });
     return alias;
   }
 
@@ -226,6 +206,6 @@ export class WindowWorld implements World {
   }
 
   async close() {
-    await Promise.allSettled(Array.from(this.views.values(), view => view.close()));
+    await Promise.allSettled(Array.from(this.sources.values(), ({ view }) => view.close()));
   }
 }
