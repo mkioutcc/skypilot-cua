@@ -2,20 +2,30 @@ import { setTimeout as delay } from 'node:timers/promises';
 import type { Input, Point } from './contract.js';
 import { dispatch, type Shell } from './desktop.js';
 import { Hand } from './hand.js';
-import { belongsTo, captureRect, desktopReachable, device, foreground, raise, refusesInput, windowAt, windowExists } from './win32.js';
-import { targetMoved, type Frame } from './view.js';
+import { belongsTo, captureRect, desktopReachable, device, foreground, nonActivating, ownedBy, raise, refusesInput, windowAt, windowExists } from './win32.js';
+import { sameView, targetMoved, type Frame } from './view.js';
 import { Changed, NeedsDesktop } from './world.js';
 
 export type Assistance = { hand: Hand; shield: Shell['shield'] };
 
+// The CLI, like the desktop host, must recognize its own last input between
+// consecutive gestures. Never share this history with another task.
+export function standalone(): Assistance {
+  return { hand: new Hand(device), shield: work => work() };
+}
+
 /** Borrow focus for one step only. Never reinterpret window pixels as desktop pixels. */
 export async function borrow(pid: number, window: number, signal: AbortSignal, read: () => Promise<Frame>,
-  controls?: Assistance, step?: Input, seen?: Frame) {
-  return withFocus(pid, window, signal, controls, async (hand, check) => {
+  controls?: Assistance, step?: Input, seen?: Frame, physical = false, owner = window) {
+  // Non-activating menus keep keyboard focus on their owner. Their screenshot
+  // and hit-test coordinates still belong to the menu, never to its owner.
+  const focus = owner !== window && nonActivating(window) ? owner : window;
+  return withFocus(pid, focus, signal, controls, async (hand, check) => {
     const frame = await read();
     if (!step) return frame;
+    if (owner !== window && !ownedBy(window, owner, pid)) throw new Changed('The popup closed or changed owners.');
     const target = step.kind === 'drag' ? step.path[0] : 'at' in step ? step.at : undefined;
-    if (!seen || seen.width !== frame.width || seen.height !== frame.height ||
+    if (!seen || !sameView(seen, frame) ||
       (target && (!frame.grid.columns || targetMoved(seen.grid, frame.grid, target)))) {
       throw new Changed('The target changed while coming to the front.');
     }
@@ -30,7 +40,14 @@ export async function borrow(pid: number, window: number, signal: AbortSignal, r
       if (windowAt(point) !== window) throw new Changed('Another window covers the target.');
       return point;
     };
-    await dispatch(hand, step, place, signal);
+    const guard = (point: Point) => {
+      const current = captureRect(window);
+      if (!area || !current || area.x !== current.x || area.y !== current.y ||
+          area.width !== current.width || area.height !== current.height || windowAt(point) !== window) {
+        throw new Changed('The window moved or the drag path is covered. Check any partial input.');
+      }
+    };
+    await dispatch(hand, step, place, signal, physical, guard);
   }, !!step && step.kind !== 'key' && step.kind !== 'hover');
 }
 
@@ -48,7 +65,7 @@ export async function withFocus<T>(pid: number, window: number, signal: AbortSig
   const cursor = device.cursor();
   hand.own();
   try {
-    await delay(90, undefined, { signal });
+    if (previous !== window) await delay(90, undefined, { signal });
     if (hand.touched) await hand.yield(signal);
     signal.throwIfAborted();
     if (foreground() !== window || !valid()) throw new Changed('The user switched windows before input.');

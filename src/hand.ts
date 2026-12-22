@@ -56,7 +56,7 @@ export class Hand {
   async scoped<T>(window: number, work: () => Promise<T>) {
     this.target = window;
     try { return await work(); }
-    finally { this.release(); this.target = undefined; }
+    finally { this.target = undefined; this.release(); }
   }
 
   /** Restore a borrowed pointer only if nobody moved it after our last injected move. */
@@ -197,8 +197,14 @@ export class Hand {
 
   /** Nothing stays pressed, whatever interrupted the step. */
   release() {
-    for (const button of this.heldButtons) this.lift(button);
-    for (const key of Array.from(this.heldKeys).reverse()) this.up(key);
+    let failure: unknown;
+    for (const button of this.heldButtons) {
+      try { this.lift(button); } catch (error) { failure = error; }
+    }
+    for (const key of Array.from(this.heldKeys).reverse()) {
+      try { this.up(key); } catch (error) { failure = error; }
+    }
+    if (failure) throw failure;
   }
 
   private async holding(keys: Modifier[], work: () => Promise<void>) {
@@ -238,24 +244,39 @@ export class Hand {
   }
 
   /** One continuous stroke through every point. */
-  async drag(path: [Point, ...Point[]], signal: AbortSignal, hold: Modifier[] = []) {
+  async drag(path: [Point, ...Point[]], signal: AbortSignal, hold: Modifier[] = [], check?: (point: Point) => void) {
     const [start, ...rest] = path;
     await this.glide(start, signal);
     await this.holding(hold, async () => {
+      await this.guard(signal);
+      check?.(start);
       this.press('left');
       await delay(40, undefined, { signal });
+      const front = this.focus();
       let from = start;
       for (const to of rest) {
         const length = distance(from, to);
         const pieces = Math.max(1, Math.ceil(length / paces[this.pace].stroke));
-        for (let i = 1; i <= pieces; i++) {
+        // Timers can wake at 15–16 ms on Windows. Pace intermediate moves by
+        // elapsed time, still landing on every requested vertex and limiting
+        // the gap after a slow scheduling tick to two interpolation steps.
+        const startTime = performance.now();
+        for (let i = 0; i < pieces;) {
           await this.guard(signal);
-          this.place([Math.round(from[0] + (to[0] - from[0]) * i / pieces), Math.round(from[1] + (to[1] - from[1]) * i / pieces)]);
+          this.checkFocus();
+          if (this.focus() !== front) throw new Changed('Focus changed during the drag. Check the partial result.');
+          const due = 1 + Math.round((performance.now() - startTime) / 8);
+          i = Math.min(pieces, i + 2, Math.max(i + 1, due));
+          const next: Point = [Math.round(from[0] + (to[0] - from[0]) * i / pieces), Math.round(from[1] + (to[1] - from[1]) * i / pieces)];
+          check?.(next);
+          this.place(next);
           await delay(8, undefined, { signal });
         }
         from = to;
       }
       await delay(40, undefined, { signal });
+      await this.guard(signal);
+      this.checkFocus();
     });
     await this.rest(signal);
   }
@@ -273,19 +294,14 @@ export class Hand {
     await this.rest(signal);
   }
 
-  /** A web RDP guest typically listens to KeyboardEvent.code, not VK_PACKET.
-   * Preflight the whole alphabet before the first key. Never paste or append Return. */
-  async terminalLine(text: string, signal: AbortSignal, unicode: boolean) {
-    this.checkKeyboard();
-    if (unicode) return this.type(text, signal);
-    const keys = Array.from(text, c => this.device.printable?.(c));
-    if (keys.some(k => !k)) throw new Changed('The active keyboard layout cannot safely type this command.');
+  /** A web RDP guest typically listens to KeyboardEvent.code, not VK_PACKET. */
+  private async physicalKeys(keys: Chord[], signal: AbortSignal) {
     for (const item of keys) {
       signal.throwIfAborted();
       this.checkKeyboard();
-      await this.holding(item!.hold, async () => {
-        this.down(item!.key);
-        this.up(item!.key);
+      await this.holding(item.hold, async () => {
+        this.down(item.key);
+        this.up(item.key);
       });
       await delay(this.pace === 'fast' ? 5 : this.pace === 'balanced' ? 12 : 28, undefined, { signal });
     }
@@ -297,11 +313,17 @@ export class Hand {
     this.checkFocus();
   }
 
-  async type(text: string, signal: AbortSignal) {
+  async type(text: string, signal: AbortSignal, physical = false) {
     const { chunk, gap } = paces[this.pace];
     for (const part of text.split(/([\n\t])/)) {
       if (part === '\n' || part === '\t') await this.tap({ hold: [], key: part === '\n' ? 'enter' : 'tab' }, signal);
       else {
+        // Use Unicode if the active layout cannot map the entire segment.
+        const codes = physical && part ? Array.from(part, c => this.device.printable?.(c)) : undefined;
+        if (codes && codes.every(c => c !== undefined)) {
+          await this.physicalKeys(codes, signal);
+          continue;
+        }
         // Whole code points only, so emoji and rare characters stay intact.
         const letters = Array.from(part);
         const focus = this.device.focus();

@@ -11,7 +11,7 @@ import assert from 'node:assert/strict';
 import { Driver, LiveWindow } from '../dist/cua.js';
 import { Session } from '../dist/session.js';
 import { withMcp } from './client.mjs';
-import { stream, withRouter } from './router.mjs';
+import { stream, told, withRouter } from './router.mjs';
 
 export async function withRemote(mode, work) {
   const folder = await mkdtemp(join(tmpdir(),'sky-rdp-'));
@@ -67,20 +67,30 @@ export async function trial(mode, liveModel) {
   const native = mode === 'native';
   const query = native ? {terminal:'ver',prompt:'Trial>'} : {terminal:'uptime',prompt:'ops@demo:~$'};
   if (mode==='area') query.area=[0,0,900,390];
+  if (mode==='syntax') query.terminal='rm x'; // Inert text in the offline guest only.
   const goal = native ? 'Check the terminal OS version with ver.' : mode==='direct' ? '在終端「ops@demo:~$」唯讀執行「uptime」並回報結果。' :
     mode==='observe' ? '只看畫面，不要執行命令。查看網頁 RDP 終端。' : '在已連線的網頁 RDP 終端唯讀執行 uptime，確認運作了幾天，只回答天數。';
   const driver = new AbortController();
   let result;
   const run = async ({pid, window, check}) => {
-    const view = new LiveWindow({pid, window, driver:d, auto:mode!=='background'});
+    const view = new LiveWindow({pid, window, driver:d, auto:mode!=='background', input:native?'native':'physical'});
     view.navigation = undefined;
     const command = view.terminal?.bind(view);
     if (command) view.terminal = (q,...args) => {
-      assert.equal(q.terminal,mode==='invalid' ? 'Get-ChildItem | Remove-Item' : query.terminal, 'only the fixture scenario is allowed');
+      assert.equal(q.terminal,query.terminal, 'only the fixture scenario is allowed');
       if (q.prompt) assert.equal(q.prompt,query.prompt);
       return command(q,...args);
     };
-    view.perform = async () => { throw Error('Normal input is forbidden in this fixture'); };
+    if (liveModel) {
+      // Test isolation: only the disposable, offline canvas receives input.
+      const assist = view.assist.bind(view);
+      view.assist = async (signal,step) => {
+        if (step) assert.ok((step.kind==='type' && /^uptime\n?$/.test(step.text)) ||
+          (step.kind==='key' && step.chord.key==='enter' && !step.chord.hold.length && !step.following) ||
+          (step.kind==='click' && step.at[1]>50 && !step.hold.length));
+        return assist(signal,step);
+      };
+    }
     const session = async model => {
       const task = new Session({ model: async()=>model, instructions:'', execute:true, maxTurns:5, timeoutMs:30000 }, goal);
       return task.run(driver.signal, async signal => {
@@ -88,10 +98,10 @@ export async function trial(mode, liveModel) {
         return {kind:'window',views:new Map([['trial',view]]),open(){throw Error('No other windows')},close:()=>view.close()};
       });
     };
-    if (mode === 'mcp') {
+    if (mode === 'mcp' || mode === 'mcp-keys') {
       const home = await mkdtemp(join(tmpdir(),'sky-terminal-mcp-'));
       try {
-        await withRouter((res,n) => stream(res,[n===1 ? query : {done:'42',proof:'42 days'}]), async env => {
+        await withRouter((res,n) => stream(res,[n===1 ? mode==='mcp' ? query : {type:'uptime\n'} : {done:'42',proof:'42 days'}]), async env => {
           await withMcp([], { ...env,SKYPILOT_HOME:home }, async (_client,call) => {
             const reply = await call('desktop_run',{goal,apps:[{app:'electron',title:'Isolated RDP console '+pid}]});
             result = reply.structuredContent;
@@ -101,27 +111,38 @@ export async function trial(mode, liveModel) {
     } else if (liveModel) {
       assert.ok(mode==='normal' || mode==='direct');
       result = await session(liveModel);
-    } else await withRouter((res,n) => {
-      const answer = mode==='direct' ? {done:'42',proof:'fixture'} : mode==='observe' ? n===1 ? query : {ask:'No input'} :
-        mode==='invalid' ? n===1 ? {type:'uptime\n'} : n===2 ? {terminal:'Get-ChildItem | Remove-Item',prompt:query.prompt} : {ask:'blocked'} :
-        n===1 || (n===2 && mode==='duplicate') ? query : {done:'42',proof:'test evidence'};
+    } else await withRouter(async (res,n,request) => {
+      // The offline guest only paints text. If OCR cannot confirm the echoed
+      // draft, a new decision may submit it without typing the command again.
+      if (mode==='syntax' && n===2 && told(request).includes('Enter was not pressed')) {
+        const state=await check();
+        if (state.draft===query.terminal && !state.commands.length) return stream(res,[{key:'enter'}]);
+      }
+      // After a missed check the model, not the shortcut, chooses what to do.
+      const answer = mode==='observe' ? {done:'Connected to demo',proof:'Visible banner'} :
+        mode==='invalid' && n===1 ? {...query,area:[0,0,1,1]} :
+        n===1 || (n===2 && ['duplicate','invalid'].includes(mode)) ? query :
+        ['lost','occupied','busy','background','switched'].includes(mode) ? {ask:'Check the current session'} : {done:'42',proof:'test evidence'};
       stream(res,[answer]);
     }, async env => {
       result = await session({ url:env.SKYPILOT_BASE_URL+'/responses', model:'fixture', apiKey:env.SKYPILOT_API_KEY });
     });
     const state = await check?.();
     console.log(mode, result.kind, result.metrics.terminalReadback, result.metrics.elapsedMs, result.metrics.requests, state?.commands.length);
-    const submit = ['normal','duplicate','busy','native','direct','area','mcp'].includes(mode);
-    const done = submit && mode!=='busy';
+    const count = mode==='duplicate' ? 2 : ['normal','busy','native','direct','area','invalid','syntax','mcp','mcp-keys'].includes(mode) ? 1 : 0;
+    const done = mode==='observe' || (count>0 && mode!=='busy');
     assert.equal(result.kind, done?'done':'blocked', result.reason);
-    if (mode==='direct') assert.equal(result.metrics.requests,1);
-    assert.equal(result.metrics.terminalSubmissions, Number(submit));
-    assert.equal(result.metrics.terminalReady, Number(done));
-    if (done) assert.equal(result.metrics.terminalReadback,native?'uia':'ocr');
+    if (!liveModel && !done) assert.equal(result.reason,'Check the current session');
+    if (mode==='syntax' || mode==='mcp-keys') assert.equal(result.metrics.dispatched,1,JSON.stringify(state));
+    else if (!liveModel) {
+      assert.equal(result.metrics.terminalSubmissions,count,JSON.stringify(state));
+      assert.equal(result.metrics.terminalReady,done?count:0);
+      if (done && count) assert.equal(result.metrics.terminalReadback,native?'uia':'ocr');
+    }
     if (state) {
-      assert.deepEqual(state.commands,submit?['uptime']:[]);
+      assert.deepEqual(state.commands,Array(count).fill(query.terminal));
       assert.equal(state.draft,mode==='lost'?'upime':mode==='occupied'?'pending':mode==='switched'?'uptime':'');
-      assert.equal(state.running,mode==='busy');
+      if (mode!=='syntax' && mode!=='mcp-keys') assert.equal(state.running,mode==='busy');
     }
     if (liveModel) assert.match(result.answer,/42/);
   };
@@ -131,7 +152,7 @@ export async function trial(mode, liveModel) {
 }
 
 if (import.meta.main) {
-  const modes = process.argv.length>2 ? process.argv.slice(2) : ['native','normal','area','direct','invalid','lost','occupied','duplicate','busy','background','observe','switched','mcp'];
+  const modes = process.argv.length>2 ? process.argv.slice(2) : ['native','normal','area','direct','invalid','lost','occupied','duplicate','busy','background','observe','switched','syntax','mcp','mcp-keys'];
   const rows=[];
   await mkdir('e2e-report',{recursive:true});
   for (const mode of modes) {

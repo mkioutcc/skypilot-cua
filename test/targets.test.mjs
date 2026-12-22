@@ -109,6 +109,42 @@ test('a window the user already had is never handed out as a new one', async () 
   assert.equal(rows.length, 2);
 });
 
+test('concurrent requests share a launch and a late host, even across task boundaries', async () => {
+  const rows = [];
+  let starts = 0;
+  const driver = {
+    windows: async () => [...rows],
+    call: async () => {
+      starts++;
+      setTimeout(() => rows.push(open(57,'EditorHost.exe','Draft')),35);
+      return {structuredContent:{pid:570}};
+    },
+  };
+  const options = { goal:'', launch:true, fresh:false };
+  const apps = new Apps(driver);
+  const found = await Promise.all([apps.show('Studio',options,never),new Apps(driver).show('studio.exe',options,never),
+    apps.show('EditorHost',options,never)]);
+  assert.deepEqual(found.map(w=>w.window_id),[57,57,57]);
+  rows[0].title = 'New tab';
+  assert.equal((await apps.show('Studio',{...options,existing:true},never)).window_id,57);
+  rows[0] = {...rows[0],pid:580};
+  await assert.rejects(apps.show('Studio',{...options,existing:true},never),/No open window/);
+  assert.equal(starts,1);
+});
+
+test('a lost launch reply is not permission to launch again, and a late window is still usable', async () => {
+  const rows = [];
+  let starts = 0;
+  const driver = {windows:async()=>rows,call:async()=>{ starts++; throw Error('lost reply'); }};
+  const options = {goal:'',launch:true,fresh:false};
+  await assert.rejects(new Apps(driver).show('TestPad',options,never),/lost reply/);
+  const apps = new Apps(driver);
+  await assert.rejects(apps.show('TestPad',options,never),/unconfirmed/);
+  rows.push(open(85,'TestPad.exe','Test'));
+  assert.equal((await apps.show('TestPad',options,never)).window_id,85);
+  assert.equal(starts,1);
+});
+
 test('location questions use the screen, other tasks stay in the named app', () => {
   for (const goal of ['記事本的字型在哪裡改？', '圈出左側的工具', 'Show me where Excel sorts', 'How do I sort in Excel?']) assert.equal(needsScreen(goal), true, goal);
   for (const goal of ['打開小畫家', '在小畫家畫一隻貓', '讀取 Excel 畫面', '把 Excel 的圖表拖到右邊', '在記事本輸入「怎麼畫貓」', '讀出 Excel 的合計', 'Type hello in Notepad', '用小算盤算 128 × 46']) assert.equal(needsScreen(goal), false, goal);

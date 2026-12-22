@@ -3,13 +3,12 @@ import { withFocus, type Assistance } from './assist.js';
 import { lineReader } from './ocr.js';
 import { nativeConsole, type Query, type TerminalResult } from './terminal.js';
 import { changedCells, type Frame } from './view.js';
-import { Changed, NeedsDesktop } from './world.js';
+import { Changed, NeedsDesktop, Unsent } from './world.js';
 
 type Watch = {
   pid: number; window: number; app: string; seen: Frame; controls?: Assistance;
   capture: () => Promise<Frame>;
   focus: (active: boolean) => void; bound: () => Promise<string>;
-  prompt?: string; bindPrompt: (prompt: string) => void;
   change: (ms: number) => Promise<boolean>;
 };
 
@@ -48,15 +47,15 @@ export async function queryTerminal(watch: Watch, query: Query, signal: AbortSig
   if (query.area) {
     const [left, top, right, bottom] = query.area;
     if (right - left < 160 || bottom - top < 64 || right > watch.seen.width || bottom > watch.seen.height) {
-      throw new NeedsDesktop('The terminal pane is outside the current view. No keys were sent.');
+      throw new Unsent('The terminal pane is outside the current view. No keys were sent.');
     }
   }
   const reader = lineReader(signal);
-  if (!reader) throw new NeedsDesktop('Windows terminal verification is not available.');
-  let source: TerminalResult['source'] = nativeConsole(watch.app) ? 'uia' : 'ocr';
-  let prompt = watch.prompt ?? query.prompt;
-  const read = async (frame: Frame, command: string) => {
-    const lines = await reader.read(source === 'uia' ? { window } : { image: frame.data, area: query.area });
+  if (!reader) throw new Unsent('Terminal readback is unavailable.');
+  const source: TerminalResult['source'] = nativeConsole(watch.app) ? 'uia' : 'ocr';
+  let prompt = query.prompt;
+  const read = async (frame: Frame, command: string, focused = false) => {
+    const lines = await reader.read(source === 'uia' ? { window, focused } : { image: frame.data, area: query.area });
     if (!prompt && !command) prompt = lines.find(idlePrompt);
     const expected = prompt;
     if (!expected || !idlePrompt(expected)) return false;
@@ -64,7 +63,7 @@ export async function queryTerminal(watch: Watch, query: Query, signal: AbortSig
     if (entered && !command) {
       const identity = shellIdentity(expected);
       const moved = identity && lines.find(s => idlePrompt(s) && shellIdentity(s) === identity);
-      if (moved) { prompt = moved; watch.bindPrompt(moved); return true; }
+      if (moved) { prompt = moved; return true; }
     }
     return false;
   };
@@ -72,29 +71,30 @@ export async function queryTerminal(watch: Watch, query: Query, signal: AbortSig
   try {
     // Warm the reader and reject a wrong session without taking the keyboard.
     const first = await capture();
-    if (difference(watch.seen, first) > first.grid.light.length * 0.05) throw new NeedsDesktop('The terminal view changed. Check the connected session.');
-    if (!await read(first, '')) {
-      if (source === 'ocr') throw new NeedsDesktop('Could not verify an empty prompt. Focus the intended terminal and leave its last line clear.');
-      source = 'ocr';
-      if (!await read(first, '')) throw new NeedsDesktop('No matching empty terminal prompt. No keys were sent.');
+    if (difference(watch.seen, first) > first.grid.light.length * 0.05) throw new Unsent('The terminal view changed. Check the connected session.');
+    // A draft, multiple panes or a host mismatch must never fall through to
+    // OCR: it may miss the draft or pick a different pane. Only reread, not type.
+    let idle = await read(first, '');
+    if (!idle && source === 'uia') {
+      for (const ms of [150, 350, 650]) {
+        await delay(ms, undefined, { signal });
+        if (await read(first, '')) { idle = true; break; }
+      }
     }
-    if (!prompt || (query.prompt && !matches(prompt,query.prompt,''))) throw new NeedsDesktop('No matching prompt. No keys were sent.');
-    const effect = (await reader.read({ syntax: query.terminal }))[0];
-    if (effect === 'delete') throw new NeedsDesktop('The command contains a deletion. No keys were sent.');
-    if (effect !== 'ok') throw new NeedsDesktop('Could not check the terminal input. No keys were sent.');
-    watch.bindPrompt(prompt);
+    if (!idle) throw new Unsent('Could not verify an empty terminal prompt.');
     const echo = await withFocus(pid, window, signal, watch.controls, async (hand, check) => {
       watch.focus(true);
       const before = await capture();
-      if (difference(first, before) > before.grid.light.length * 0.05 || !await read(before, '')) {
-        throw new NeedsDesktop('The terminal changed while acquiring focus. No command was typed.');
+      if (difference(first, before) > before.grid.light.length * 0.05 || !await read(before, '', true)) {
+        throw new Unsent('The terminal changed or its input pane did not receive focus. No command was typed.');
       }
       await watch.bound();
       check();
+      hand.checkKeyboard();
       typed = true;
       // Native consoles accept Unicode directly even under an active CJK IME.
       // Browser RDP and desktop clients need keydown/scan codes instead.
-      await hand.terminalLine(query.terminal, signal, nativeConsole(watch.app));
+      await hand.type(query.terminal, signal, source === 'ocr');
       let draft: Frame | undefined;
       for (const ms of [80, 180, 320, 550, 850]) {
         await change(ms);
@@ -102,11 +102,11 @@ export async function queryTerminal(watch: Watch, query: Query, signal: AbortSig
         const candidate = await capture();
         if (difference(before, candidate) < 2 || (draft && difference(draft, candidate) < 2)) continue;
         draft = candidate;
-        if (!await read(candidate, query.terminal)) continue;
+        if (!await read(candidate, query.terminal, true)) continue;
         await watch.bound();
         const latest = await capture();
         const delta = difference(candidate, latest);
-        if (delta > 6 || (delta && !await read(latest, query.terminal))) continue;
+        if (delta > 6 || ((source === 'uia' || delta) && !await read(latest, query.terminal, true))) continue;
         check();
         hand.checkKeyboard();
         entered = true;
@@ -140,9 +140,8 @@ export async function queryTerminal(watch: Watch, query: Query, signal: AbortSig
   } catch (error) {
     signal.throwIfAborted();
     if (entered) throw new NeedsDesktop('The command may have run. Check the terminal output. No retry was attempted.');
-    if (error instanceof NeedsDesktop && !typed) throw error;
-    if (error instanceof Changed) throw new NeedsDesktop(error.message + (typed ? ' Check the draft. Enter was not pressed.' : ' No command was typed.'));
-    if (typed) throw new NeedsDesktop('Could not verify the command echo. Enter was not pressed. Check the draft before continuing.');
-    throw new NeedsDesktop('The terminal could not be verified or lost focus. No command was submitted.');
+    if (!typed) throw new Unsent(error instanceof NeedsDesktop || error instanceof Changed ? error.message : 'Terminal readback is unavailable.');
+    if (error instanceof Changed) throw new NeedsDesktop(error.message + ' Check the draft. Enter was not pressed.');
+    throw new NeedsDesktop('Could not verify the command echo. Enter was not pressed. Check the draft before continuing.');
   } finally { reader.close(); }
 }

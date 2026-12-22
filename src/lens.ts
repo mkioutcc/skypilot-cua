@@ -19,7 +19,9 @@ export async function focusImage(frame: Frame, goal: string, surface: Surface, s
   if (!item || targets.length !== 1 || item.rect.width > 380 || item.rect.height > 260) return;
   const [cx, cy] = center(item.rect);
   const side = frame.width > 1400 ? 440 : 320;
-  const ratio = Math.min((side === 440 ? 1040 : 656) / frame.width, 840 / frame.height);
+  // A tall window needs room beside the preview for the full-size target.
+  const maxHeight = frame.height > frame.width ? 620 : 840;
+  const ratio = Math.min((side === 440 ? 1040 : 656) / frame.width, maxHeight / frame.height);
   const w = Math.round(frame.width * ratio), height = Math.round(frame.height * ratio), width = w + side + 8;
   if (height < side || width * height > frame.width * frame.height * 0.8) return;
   const left = w + 8, top = Math.floor((height - side) / 2);

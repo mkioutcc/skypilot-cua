@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { z } from 'zod';
-import { AgentError, pidSchema, StepError, type App, type Targets } from './contract.js';
+import { AgentError, pidSchema, StepError, type App, type Targets, type WindowMatch } from './contract.js';
 import { diagnostics, isShell, nativeConsole, projectLookup, remoteTask, webRemote } from './terminal.js';
 import { Driver, LiveWindow, type WindowInfo } from './cua.js';
 import type { Surface, World } from './world.js';
@@ -98,18 +98,32 @@ function mentionedWindow(rows: WindowInfo[], goal: string) {
   return hits.length === 1 ? hits[0] : undefined;
 }
 
+// A window may be owned by a host rather than by the requested executable.
+const managed = (w: WindowInfo) => /^SkyPilot-[0-9a-f-]{36}$/i.test(w.title) && nativeConsole(windowName(w));
+function matchesApp(app: string, w: WindowInfo) {
+  const key = family(app).names[0];
+  const actual = windowName(w);
+  if (family(actual).names[0] === key) return true;
+  if (key === 'windowsterminal' && managed(w)) return true;
+  return actual === 'windowsterminal' && (key === 'powershell' && /\bpowershell\b/i.test(w.title) ||
+    key === 'pwsh' && /\bpwsh\b/i.test(w.title) || key === 'cmd' && /\bcmd(?:\.exe)?\b|命令提示/i.test(w.title));
+}
+
 /** The window the user most likely means: the named document, otherwise the one in front. */
 export function pickWindow({ app, title }: App, goal: string, windows: WindowInfo[]) {
   const { names } = family(app);
-  const matched = windows.filter(w => names.includes(windowName(w)) && (!title || normalize(w.title).includes(normalize(title))));
+  const matched = windows.filter(w => matchesApp(app, w) && (!title || normalize(w.title).includes(normalize(title))));
   const exact = title && matched.find(w => normalize(w.title) === normalize(title));
+  if (title && matched.length > 1 && (!exact || matched.some(w => w !== exact && normalize(w.title) === normalize(title)))) {
+    throw new AgentError('Several windows match that title. Use a more specific title.');
+  }
   const mentioned = matched.filter(w => normalize(goal).includes(normalize(w.title)) && !names.includes(normalize(w.title)));
   if (matched.length > 1 && diagnostics(goal, names[0])) {
     if (!title && remoteTask(goal)) {
       const remote = matched.filter(w => remoteWindow(w, webRemote(goal)));
       if (remote.length === 1) return remote[0];
     }
-    if (exact && matched.filter(w => normalize(w.title) === normalize(exact.title)).length === 1) return exact;
+    if (exact) return exact;
     if (mentioned.length === 1) return mentioned[0];
     const byHost = mentionedWindow(matched, goal);
     if (byHost) return byHost;
@@ -127,19 +141,54 @@ export const wantsNew = (goal: string, app: string) => {
 /** Location questions need a read-only screen for marks, not permission to move the mouse. */
 export const needsScreen = (goal: string) => /哪裡|哪里|怎麼|怎么|如何|指給|指出|圈出|標出|教我|\b(?:where|how|show me|point out|circle)\b/iu.test(withoutQuotes(goal));
 
+type OpenOptions = WindowMatch & { goal: string; fresh: boolean; launch: boolean; initial?: boolean };
+type Binding = { pid: number; window: number; owner: string; prepared: boolean };
+const identity = (w: WindowInfo) => w.pid + ':' + w.window_id;
+const boundTo = (b: Binding, w: WindowInfo) => w.pid === b.pid && w.window_id === b.window && windowName(w) === b.owner;
+
+// Serialize the observation AND launch. Two callers can otherwise both read an
+// empty list before either has registered its launch. Share only launch state
+// across tasks on the same driver, never document selections or control refs.
+class Launches {
+  ready = Promise.resolve();
+  readonly pending = new Set<string>();
+  readonly hosts = new Map<string, Binding>();
+}
+const launches = new WeakMap<Driver, Launches>();
+
 /** The apps of one task. */
 export class Apps {
-  /** Windows started for this task before the model saw anything. */
-  private readonly ready = new Map<string, number>();
+  private readonly bindings = new Map<string, Binding>();
+  private readonly launches: Launches;
 
-  constructor(readonly driver: Driver) {}
+  constructor(readonly driver: Driver) {
+    this.launches = launches.get(driver) ?? new Launches();
+    launches.set(driver, this.launches);
+  }
 
-  /** Brings up an app the task names. The model often asks for the same new window again, and then gets this one. */
-  async prepare({ app, title }: App, goal: string, launch: boolean, signal: AbortSignal) {
-    const before = await this.driver.windows(signal);
-    const window = await this.show(app, { title, goal, fresh: wantsNew(goal, app), launch }, signal);
-    if (!before.some(w => w.window_id === window.window_id)) this.ready.set(family(app).names[0] ?? app, window.window_id);
-    return window;
+  prepare({ app, title }: App, goal: string, launch: boolean, signal: AbortSignal) {
+    return this.show(app, { title, goal, fresh: !title && wantsNew(goal, app), launch, initial: true }, signal);
+  }
+
+  /** A prepared window can satisfy the first explicit new request. The binding
+   * itself is not consumed; every later open revalidates both PID and HWND. */
+  private bind(key: string, w: WindowInfo, prepared = false) {
+    const owner = windowName(w);
+    const binding = { pid: w.pid, window: w.window_id, owner, prepared };
+    this.bindings.set(key, binding);
+    this.bindings.set(family(owner).names[0], binding);
+    if (managed(w)) this.bindings.set('windowsterminal', binding);
+    this.launches.pending.delete(key);
+    return w;
+  }
+
+  /** An explicit view switch also changes the default for the next open. */
+  async selectView(pid: number, window: number, signal: AbortSignal) {
+    const row = (await this.driver.windows(signal, { pid })).find(w => w.pid === pid && w.window_id === window);
+    if (!row) throw new StepError('That window is no longer available. Inspect the current view.');
+    const key = family(windowName(row)).names[0];
+    if (!this.bindings.has(key) || !boundTo(this.bindings.get(key)!, row)) this.bind(key, row);
+    return row;
   }
 
   private async launch(app: string, signal: AbortSignal) {
@@ -148,7 +197,13 @@ export class Apps {
     for (const attempt of process.platform === 'win32' ? attempts : [{ name: app }]) {
       const result = await this.driver.call('launch_app', attempt, signal, 20000);
       if (!result.isError) return z.object({ pid: pidSchema.optional().catch(undefined) }).safeParse(result.structuredContent).data?.pid;
+      // Only try another spelling after a definite lookup failure. An error
+      // after activation can still be followed by a late window.
+      if (!/app_not_found|0x80070002|was not found in shell:AppsFolder/i.test(JSON.stringify(result.content))) {
+        throw new StepError('The launch could not be confirmed. Inspect existing windows before continuing.');
+      }
     }
+    this.launches.pending.delete(names[0]);
     throw new StepError(`Cannot find an app called ${app}. Try its exact name, or find it on the screen.`);
   }
 
@@ -174,46 +229,103 @@ export class Apps {
     throw new AgentError('The new terminal did not become available. No command was sent.');
   }
 
-  async show(app: string, options: { title?: string; goal: string; fresh: boolean; launch: boolean }, signal: AbortSignal): Promise<WindowInfo> {
-    const wanted = { app, title: options.title };
+  show(app: string, options: OpenOptions, signal: AbortSignal): Promise<WindowInfo> {
+    const next = this.launches.ready.then(() => this.select(app, options, signal));
+    this.launches.ready = next.then(() => {}, () => {});
+    return next;
+  }
+
+  private async resolveName(app: string, windows: WindowInfo[]) {
+    const key = family(app).names[0];
+    if (process.platform !== 'win32' || familyOf(key) || windows.some(w => windowName(w) === key)) return app;
+    const known = this.bindings.get(key);
+    if (known && windows.some(w => boundTo(known,w))) return known.owner;
+    const { productNames } = await import('./win32.js');
+    const byPid = new Map(windows.filter(w => !/^applicationframehost/i.test(w.app_name)).map(w => [w.pid, w]));
+    const matches = new Set<string>();
+    for (const [pid,w] of byPid) {
+      if (productNames(pid).some(name => appName(name) === key)) matches.add(windowName(w));
+    }
+    if (matches.size > 1) throw new StepError('More than one program matches this product. Use its executable name.');
+    return matches.values().next().value ?? app;
+  }
+
+  private async select(app: string, options: OpenOptions, signal: AbortSignal): Promise<WindowInfo> {
+    signal.throwIfAborted();
+    const key = family(app).names[0];
+    const lookup = options.existing || options.title || options.elevated !== undefined;
+    if (lookup && options.fresh) throw new StepError('Choose either a new window or an existing window lookup.');
     const before = await this.driver.windows(signal);
-    const key = family(app).names[0] ?? app;
-    if (webRemote(options.goal) && nativeConsole(key)) {
-      const guests = before.filter(w => remoteWindow(w, true) && (!options.title || normalize(w.title).includes(normalize(options.title))));
+    const resolved = await this.resolveName(app, before);
+    const host = this.launches.hosts.get(key);
+    const binding = this.bindings.get(key) ?? host;
+    const guestOnly = webRemote(options.goal) && nativeConsole(key);
+    let candidates = before.filter(w => guestOnly ? remoteWindow(w, true) : matchesApp(resolved, w) || (host && boundTo(host, w)));
+    if (options.elevated !== undefined) {
+      if (process.platform !== 'win32') throw new StepError('Windows elevation information is unavailable.');
+      const { processElevation } = await import('./win32.js');
+      candidates = candidates.filter(w => processElevation(w.pid) === options.elevated);
+    }
+    if (guestOnly) {
+      const guests = candidates.filter(w => !options.title || normalize(w.title).includes(normalize(options.title)));
       const guest = guests.length === 1 ? guests[0] : mentionedWindow(guests, options.goal);
-      if (guest) return guest;
+      if (guest && !options.fresh) return this.bind(key, guest);
       throw new AgentError('Which remote desktop should I use? No local command was sent.');
     }
-    const ready = options.fresh && before.find(w => w.window_id === this.ready.get(key));
-    if (options.fresh) this.ready.delete(key);
-    if (ready) return ready;
-    const inspect = diagnostics(options.goal, key);
-    const remote = inspect && remoteTask(options.goal);
-    const unbound = inspect && nativeConsole(key) && !options.title;
-    const local = unbound && !remote;
-    const candidates = unbound ? before.filter(w => windowName(w) === key && remoteWindow(w, false) === remote) : before;
-    const open = local && candidates.length > 1 ? mentionedWindow(candidates, options.goal) : pickWindow(wanted, options.goal, candidates);
-    if (open && !options.fresh) return open;
+    const remote = diagnostics(options.goal, key) && remoteTask(options.goal);
+    const local = nativeConsole(key) && !options.title && !remote;
+    if (!options.title && nativeConsole(key)) candidates = candidates.filter(w => remoteWindow(w, false) === remote);
+    if (binding && !options.title && (!options.fresh || binding.prepared)) {
+      const bound = candidates.find(w => boundTo(binding, w));
+      if (bound) {
+        binding.prepared = false;
+        return this.bindings.has(key) ? bound : this.bind(key, bound);
+      }
+      if (!lookup && before.some(w => boundTo(binding, w))) {
+        throw new StepError('The bound window changed its active session. Inspect the current view or specify a title.');
+      }
+      if (!lookup && process.platform === 'win32' && (await import('./win32.js')).belongsTo(binding.window, binding.pid)) {
+        throw new StepError('The selected window is still running but is not available yet. No new window was opened.');
+      }
+    }
+    const wanted = { app: resolved, title: options.title };
+    if (!options.fresh) {
+      // Ambiguity means select an existing window or clarify, never create one.
+      const own = local && candidates.filter(managed);
+      const open = (own && own.length === 1 ? own[0] : undefined) ?? pickWindow(wanted, options.goal, candidates) ??
+        candidates.find(w => host && boundTo(host, w) && (!options.title || normalize(w.title).includes(normalize(options.title))));
+      if (open) return this.bind(key, open);
+    }
     if (remote) throw new AgentError('I could not identify the remote session. Which connected host should I use? No local command was sent.');
-    if (!options.launch || options.title) throw new AgentError(`No open window matches ${app}${options.title ? ` with the title ${options.title}` : ''}.`);
+    if (options.elevated !== undefined) throw new StepError('No matching window with verified privileges. Nothing was launched. Opening an app does not grant administrator rights.');
+    if (!options.launch || lookup) throw new StepError('No open window matches ' + app + '. Nothing was launched.');
+    if (this.launches.pending.has(key)) throw new StepError('A prior launch is still unconfirmed. Check for its window. Nothing was relaunched.');
+    signal.throwIfAborted();
+    this.launches.pending.add(key);
+    const row = await this.start(app, key, local, options.goal, before, signal);
+    this.bind(key, row, !!options.initial);
+    if (!matchesApp(app, row)) this.launches.hosts.set(key, { ...this.bindings.get(key)!, prepared: false });
+    return row;
+  }
+
+  private async start(app: string, key: string, local: boolean, goal: string, before: WindowInfo[], signal: AbortSignal) {
     if (local && process.platform === 'win32' && process.env.SystemRoot && (key === 'powershell' || key === 'cmd' ||
-        (key === 'windowsterminal' && !/windows terminal/i.test(app + ' ' + options.goal)))) {
+        (key === 'windowsterminal' && !/windows terminal/i.test(app + ' ' + goal)))) {
       return this.localConsole(key === 'cmd', signal);
     }
     const pid = await this.launch(app, signal);
-    const known = new Set(before.map(w => w.window_id));
-    const deadline = Date.now() + 15000;
-    // An app that is already running may answer with its existing window.
-    const patience = Date.now() + (open ? 3500 : 15000);
+    const known = new Set(before.map(identity));
+    const separate = before.some(w => matchesApp(app, w));
+    const deadline = Date.now() + (separate ? 3500 : 15000);
     while (Date.now() < deadline) {
       const windows = await this.driver.windows(signal);
-      const fresh = windows.filter(w => !known.has(w.window_id));
-      const found = pickWindow({ app }, '', fresh) ?? fresh.find(w => w.pid === pid) ??
-        (Date.now() > patience ? pickWindow(wanted, options.goal, windows) : undefined);
+      const fresh = windows.filter(w => !known.has(identity(w)));
+      const started = fresh.filter(w => w.pid === pid);
+      const found = pickWindow({ app }, '', started) ?? (started.length === 1 ? started[0] : undefined) ?? pickWindow({ app }, '', fresh);
       if (found) return found;
       await delay(200, undefined, { signal });
     }
-    throw new StepError(`${app} was started but shows no window yet.`);
+    throw new StepError('Launch requested but no separate window appeared. Inspect the current view for a new tab.');
   }
 }
 
@@ -229,7 +341,7 @@ type WindowOptions = {
 export class WindowWorld implements World {
   readonly kind = 'window';
   readonly views = new Map<string, Surface>();
-  private readonly sources = new Map<string, { window?: number; view: LiveWindow }>();
+  private readonly sources = new Map<string, { pid: number; window?: number; view: LiveWindow }>();
 
   private constructor(private readonly apps: Apps | undefined, private readonly goal: string, private readonly options: WindowOptions) {}
 
@@ -240,6 +352,7 @@ export class WindowWorld implements World {
         const row = await apps.prepare(wanted, goal, options.launch, signal);
         await world.add(row, signal);
       }
+      if (world.views.size > 1) await world.select(world.views.keys().next().value!, signal);
       return world;
     } catch (error) {
       await world.close();
@@ -268,26 +381,39 @@ export class WindowWorld implements World {
     return alias;
   }
 
+  async select(alias: string, signal: AbortSignal) {
+    const source = this.sources.get(alias);
+    if (!source?.window || !this.apps) return;
+    const row = await this.apps.selectView(source.pid, source.window, signal);
+    await this.add(row, signal);
+  }
+
   private async connect(name: string, source: { pid: number; window?: number; title?: string }, signal: AbortSignal) {
-    for (const [alias, known] of this.sources) if (known.window !== undefined && known.window === source.window) return alias;
+    for (const [alias, known] of this.sources) if (known.pid === source.pid && known.window !== undefined && known.window === source.window) return alias;
     const safe = name.replace(/[^a-zA-Z0-9_-]+/g, '_').slice(0, 26);
     const base = /^[a-zA-Z]/.test(safe) ? safe : 'app';
     let alias = base;
     for (let i = 2; this.views.has(alias); i++) alias = `${base}_${i}`;
-    const terminal = !!this.apps && diagnostics(this.goal, name);
-    const view = new LiveWindow({ ...source, foreground: !terminal && this.options.foreground, driver: this.apps?.driver,
-      auto: this.options.auto || (terminal && this.options.foreground && this.options.launch) });
+    const input = nativeConsole(name) ? 'native' : isShell(name) || webRemote(source.title ?? '') ? 'physical' : undefined;
+    const view = new LiveWindow({ ...source, foreground: this.options.foreground, driver: this.apps?.driver,
+      auto: this.options.auto, input });
     await view.connect(signal);
     this.views.set(alias, view);
-    this.sources.set(alias, { window: source.window, view });
+    this.sources.set(alias, { pid: source.pid, window: source.window, view });
     return alias;
   }
 
-  async open(app: string, fresh: boolean, signal: AbortSignal) {
+  async open(app: string, fresh: boolean, signal: AbortSignal, match: WindowMatch = {}) {
     if (!this.apps) throw new StepError('This session only controls the windows it was started with.');
     if (/^[a-z][a-z0-9+.-]+:|[\\/]/i.test(app)) throw new StepError('Open an app by its name here.');
-    const row = await this.apps.show(app, { goal: this.goal, fresh, launch: this.options.launch }, signal);
-    return await this.add(row, signal);
+    try {
+      const row = await this.apps.show(app, { ...match, goal: this.goal, fresh, launch: this.options.launch }, signal);
+      return await this.add(row, signal);
+    } catch (error) {
+      signal.throwIfAborted();
+      if (error instanceof AgentError) throw new StepError(error.message + ' Check the current view before trying another way.');
+      throw error;
+    }
   }
 
   async close() {

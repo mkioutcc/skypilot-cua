@@ -11,7 +11,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { center, controls, editOf, sameControl, unique, type Control } from './controls.js';
 import { navigationMap } from './navigation.js';
 import { version } from './version.js';
-import { identical, pngGrid, targetMoved, type Frame } from './view.js';
+import { identical, pngGrid, sameView, targetMoved, type Frame } from './view.js';
 import type { Assistance } from './assist.js';
 import { Changed, NeedsDesktop, Unsent, type Surface } from './world.js';
 
@@ -144,7 +144,10 @@ function translate(step: Input): Action[] {
       });
     }
     case 'drag': {
-      return step.path.slice(1).map((to, i) => ({ drag: [...step.path[i] ?? to, ...to] }));
+      // Packed Cua accepts exactly two endpoints. Splitting a path here
+      // would release and press again at every vertex.
+      if (step.path.length !== 2) throw new Unsent('A continuous multi-point drag needs the visible desktop. No drag was sent.');
+      return [{ drag: [...step.path[0], ...step.path[1]] }];
     }
   }
 }
@@ -153,6 +156,7 @@ function translate(step: Input): Action[] {
 // different app (or a previous request) against a coincidentally equal view number.
 let snapshotSerial = 0;
 type LiveFrame = Frame & { view: number; window: number };
+const channel = (step: Input) => step.kind === 'key' || step.kind === 'type' ? 'keyboard' : 'pointer';
 
 /** One app window, controlled in the background through Cua's live view. */
 export class LiveWindow implements Surface {
@@ -164,52 +168,65 @@ export class LiveWindow implements Surface {
   private updates = 0;
   private receiptVersion = -1;
   private readonly refused = new Set<string>();
+  private readonly unreliable = new Set<string>();
 
   counters() { return { ...this.totals }; }
   private current?: LiveFrame;
   private seen?: LiveFrame;
 
   readonly assist?: Surface['assist'];
+  private readonly input?: 'native' | 'physical';
+  preferFocus(step: Input) {
+    return !!this.input || this.unreliable.has(channel(step)) ||
+      (channel(step) === 'keyboard' && this.seen?.window !== this.options.window);
+  }
+  get changedView() { return !!this.current && !!this.seen && !sameView(this.current, this.seen); }
   readonly terminal?: Surface['terminal'];
-  private terminalTitle?: string;
-  private terminalPrompt?: string;
 
-  constructor(private readonly options: { pid: number; window?: number; title?: string; foreground?: boolean; driver?: Driver; auto?: boolean | Assistance }) {
+  constructor(private readonly options: { pid: number; window?: number; title?: string; foreground?: boolean; driver?: Driver; auto?: boolean | Assistance; input?: 'native' | 'physical' }) {
     const { pid, window, auto } = options;
     if (auto && window && process.platform === 'win32') {
+      this.input = options.input;
+      let fallback: Assistance | undefined;
+      const assistance = async () => auto === true ? fallback ??= (await import('./assist.js')).standalone() : auto;
       this.terminal = async (query, signal, submitted, focus) => {
         const { queryTerminal } = await import('./console.js');
         const seen = this.seen;
         if (!seen || seen.window !== window || !this.options.driver) throw new NeedsDesktop('Select one connected terminal window.');
         const driver = this.options.driver;
-        this.terminalTitle ??= this.options.title ?? seen.controls?.title;
+        // Pin identity only for this transaction. A subsequent view can be a new tab.
+        let title = seen.controls?.title;
         const bound = async () => {
           const selected = (await driver.windows(signal, { pid })).find(w => w.pid === pid && w.window_id === window);
-          this.terminalTitle ??= selected?.title;
-          if (!selected || selected.minimized || selected.title !== this.terminalTitle) {
+          title ??= selected?.title;
+          if (!selected || selected.minimized || selected.title !== title) {
             throw new NeedsDesktop('The terminal window changed. Check the active connection.');
           }
           return selected.app_name;
         };
-        const app = await bound();
+        const app = await bound().catch(() => {
+          signal.throwIfAborted();
+          throw new Unsent('The active terminal could not be verified. Inspect the selected window.');
+        });
         const capture = async () => {
           const frame = await this.capture({}, signal);
           if (frame.window !== window) throw new NeedsDesktop('Another window opened over the terminal.');
           return frame;
         };
-        return queryTerminal({ pid, window, seen, app, bound, controls: auto === true ? undefined : auto,
-          prompt: this.terminalPrompt, bindPrompt: prompt => { this.terminalPrompt = prompt; },
+        return queryTerminal({ pid, window, seen, app, bound, controls: await assistance(),
           change: ms => this.waitForChange(ms, signal), capture, focus }, query, signal, submitted);
       };
       this.assist = async (signal, step) => {
         const { borrow } = await import('./assist.js');
-        if (step && this.seen?.window !== window) throw new Changed('The requested window changed.');
-        return borrow(pid, window, signal, async () => {
-          const frame = await this.capture({ window }, signal);
-          if (frame.window !== window) throw new Changed('Another window opened.');
+        const target = step && this.seen ? this.seen.window : window;
+        return borrow(pid, target, signal, async () => {
+          // Let the driver report an intervening dialog instead of forcing the
+          // old window back into selection while a menu covers its controls.
+          const frame = await this.capture(step && this.current ? {} : { window: target }, signal);
+          if (frame.window !== target) throw new Changed('Another window opened.');
           if (!step) this.seen = frame;
           return frame;
-        }, auto === true ? undefined : auto, step, this.seen);
+        }, await assistance(), step, this.seen, this.input === 'physical', window);
       };
     }
     this.client.setNotificationHandler(ResourceUpdatedNotificationSchema, event => {
@@ -260,9 +277,26 @@ export class LiveWindow implements Surface {
     if (tree && frame.window === this.options.window) return controls(tree, this.options.pid, frame.window, ++snapshotSerial, frame);
   }
 
+  /** Hovering can cause Cua to select a passive tooltip as the new dialog.
+   * Require both a non-activating window and a complete text-only tree. A
+   * missing tree, menu or real dialog stays visible for the model to inspect. */
+  private async passive(window: number, signal: AbortSignal) {
+    const { driver, pid } = this.options;
+    if (!driver || !(await import('./win32.js')).nonActivating(window)) return false;
+    try {
+      const result = await driver.call('get_window_state', {
+        pid, window_id:window, include_screenshot:false, tree_format:'elements', max_elements:12, timeout_ms:160,
+      }, signal, 350);
+      return !result.isError && z.object({
+        pid:z.literal(pid), window_id:z.literal(window), elements_complete:z.literal(true), truncated:z.literal(false),
+        elements:z.array(z.object({role:z.literal('Text'), actions:z.array(z.literal('text')).optional()})).min(1),
+      }).safeParse(result.structuredContent).success;
+    } catch { signal.throwIfAborted(); return false; }
+  }
+
   async observe(signal: AbortSignal, settle = false) {
     const current = this.current;
-    const answered = !!(settle && current && this.seen && current !== this.seen && current.grid.columns &&
+    const answered = !!(settle && this.receiptVersion >= 0 && current && this.seen && current !== this.seen && current.grid.columns &&
       current.window === this.seen.window && !identical(this.seen.grid, current.grid));
     // Reuse only an action receipt that already shows a change and has not been superseded.
     const read = async () => {
@@ -365,7 +399,10 @@ export class LiveWindow implements Surface {
     // readback is not permission to retry with mouse/keyboard or a different token.
     const result = await driver.call('set_value', {
       element_token: edit.token, ui_tree_revision: edit.revision, value, delivery_mode: 'background',
-    }, receipt, 2500);
+    }, receipt, 2500).catch(() => {
+      receipt.throwIfAborted();
+      throw new NeedsDesktop('The driver did not return a field receipt. Check the current value before continuing.');
+    });
     const ack = z.object({ effect: z.literal('confirmed'), delivery: z.object({ mode: z.literal('background') }) });
     if (result.isError || !ack.safeParse(result.structuredContent).success) {
       throw new NeedsDesktop('The field write could not be confirmed. Check the current value before continuing.');
@@ -395,8 +432,8 @@ export class LiveWindow implements Surface {
         }
       }
       if (learned && (!now.grid.columns || !identical(now.grid, seen.grid))) throw new Changed('The learned view changed before input.');
-      if (now.window !== seen.window) throw new Changed('A different window appeared.');
-      const at = 'at' in step ? step.at : undefined;
+      if (!sameView(seen, now)) throw new Changed('A different window or layout appeared.');
+      const at = step.kind === 'drag' ? step.path[0] : 'at' in step ? step.at : undefined;
       if (at && i === 0 && now.view !== seen.view && targetMoved(seen.grid, now.grid, at)) throw new Changed('The screen changed at the target.');
       try {
         // Steering discards the tail, but must drain an already submitted receipt before
@@ -408,6 +445,9 @@ export class LiveWindow implements Surface {
       } catch (error) {
         if (i && (error instanceof Unsent || error instanceof Changed)) throw new NeedsDesktop('Part of the input was sent. Check the result before continuing.');
         if (error instanceof Unsent && this.assist && !learned) this.refused.add(capability);
+        // Never retry this action. If the model chooses a new action after
+        // seeing the result, avoid the unreliable channel on this window.
+        else if (error instanceof NeedsDesktop && this.assist && !learned) this.unreliable.add(channel(step));
         throw error;
       }
     }
@@ -416,6 +456,8 @@ export class LiveWindow implements Surface {
   private async capture(args: { window?: number; view?: number; actions?: Action[]; wait_for?: string; wait_ms?: number }, signal: AbortSignal): Promise<LiveFrame> {
     signal.throwIfAborted();
     this.dirty = false;
+    // A focus preflight or a peek is never the result of a later input.
+    this.receiptVersion = -1;
     const sent = args.actions?.length ?? 0;
     this.totals.captures++;
     let result;
@@ -425,26 +467,43 @@ export class LiveWindow implements Surface {
       this.dirty = true;
       signal.throwIfAborted();
       if (!sent && !this.options.foreground) throw new NeedsDesktop('The window is gone or cannot be seen in the background.');
-      throw new AgentError(sent ? 'The driver stopped during a step. Check the app before retrying.' : 'The app window is gone or cannot be captured.');
+      if (sent) throw new NeedsDesktop('The driver stopped during a step. The input may have arrived.');
+      throw new AgentError('The app window is gone or cannot be captured.');
     }
     const meta = live.safeParse(result._meta?.['ai.cua/live']).data;
-    if (result.isError || !meta || meta.completed !== sent || meta.missing_receipt) {
+    if (result.isError || !meta || meta.requested !== sent || meta.attempted !== sent || meta.completed !== sent || meta.missing_receipt) {
       this.current = undefined;
       if (!sent) {
         if (!this.options.foreground) throw new NeedsDesktop('The window cannot be seen in the background.');
         throw new AgentError('No usable window image. Check that the window is open, not minimized and not protected.');
       }
-      if (!meta || meta.attempted !== 0 || meta.completed !== 0 || meta.missing_receipt) {
+      if (!meta || meta.requested !== sent || meta.attempted !== 0 || meta.completed !== 0 || meta.missing_receipt) {
         throw new NeedsDesktop('The last input may have been delivered. Inspect the result before continuing.');
       }
       if (JSON.stringify(result.content).includes('background_unavailable')) throw new Unsent('The app refuses background input.');
       throw new Changed('The screen changed before the step.');
     }
-    if (this.options.window !== undefined && this.seen === undefined && meta.window !== this.options.window) {
-      throw new AgentError('The requested window is no longer available.');
+    if (this.options.window !== undefined && meta.window !== this.options.window &&
+        (!this.seen || process.platform === 'win32')) {
+      // A PID may host many independent documents. Only allow a dialog
+      // owned by the selected window, never an auto-selected sibling.
+      const owned = this.seen && (await import('./win32.js')).ownedBy(meta.window, this.options.window, this.options.pid);
+      if (!owned) {
+        this.current = undefined;
+        if (sent) throw new NeedsDesktop('The driver changed to another window after input. Check the original target.');
+        if (args.window === undefined) return this.capture({window:this.options.window},signal);
+        throw new NeedsDesktop('The requested window is no longer selected.');
+      }
+      if (!sent && args.window === undefined && await this.passive(meta.window, signal)) {
+        return this.capture({ window: this.options.window }, signal);
+      }
     }
     const image = z.array(z.unknown()).parse(result.content).map(b => imageBlock.safeParse(b).data).find(Boolean);
-    if (!image) throw new AgentError('The driver returned no image.');
+    if (!image) {
+      this.current = undefined;
+      if (sent) throw new NeedsDesktop('The driver returned no image after input. Check what reached the app.');
+      throw new AgentError('The driver returned no image.');
+    }
     const started = performance.now();
     const previous = this.current;
     const cached = previous?.mimeType === image.mimeType && previous.data === image.data ? previous : undefined;

@@ -1,4 +1,4 @@
-import type { Guidance, Input } from './contract.js';
+import type { Guidance, Input, WindowMatch } from './contract.js';
 import type { Control } from './controls.js';
 import type { Query, TerminalResult } from './terminal.js';
 import type { NavigationMap } from './navigation.js';
@@ -23,7 +23,11 @@ export interface Surface {
   counters?(): { captures: number; reusedFrames: number; accessibilityMs: number; decodeMs: number };
   /** How the view looks right now, without a new image for the model. */
   peek(signal: AbortSignal): Promise<Grid>;
-  /** Single command in an already connected, window-bound terminal only. */
+  /** Prefer a real focus lease when background insertion is unreliable. */
+  preferFocus?(step: Input): boolean;
+  /** The driver selected a different surface in its last receipt. */
+  readonly changedView?: boolean;
+  /** Optional one-line echo verification; ordinary input is always independent. */
   terminal?(query: Query, signal: AbortSignal, submitted: () => void, focus: (active: boolean) => void): Promise<TerminalResult>;
   /** Wake a read-only condition check on a repaint, with a bounded polling fallback. */
   waitForChange?(ms: number, signal: AbortSignal): Promise<boolean>;
@@ -38,8 +42,9 @@ export interface Surface {
 export interface World {
   readonly kind: 'window' | 'desktop';
   readonly views: ReadonlyMap<string, Surface>;
+  select?(alias: string, signal: AbortSignal): Promise<void>;
   /** Shows an app and returns the view that contains it. */
-  open(app: string, fresh: boolean, signal: AbortSignal): Promise<string>;
+  open(app: string, fresh: boolean, signal: AbortSignal, match?: WindowMatch): Promise<string>;
   close(): Promise<void>;
 }
 

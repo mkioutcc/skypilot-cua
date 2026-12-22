@@ -41,8 +41,9 @@ export type Guidance = Mark
   | { kind: 'clear' }
   | { kind: 'style'; background?: string; text?: string };
 
+export type WindowMatch = { title?: string; existing?: boolean; elevated?: boolean };
 export type Step = Input | Guidance
-  | { kind: 'open'; app: string; fresh: boolean }
+  | ({ kind: 'open'; app: string; fresh: boolean } & WindowMatch)
   | { kind: 'switch'; target: string }
   | { kind: 'wait'; ms: number }
   | { kind: 'review'; text: string }
@@ -142,15 +143,16 @@ const verbs = {
   scroll: z.object({ scroll: point, direction: z.enum(['up', 'down', 'left', 'right']).default('down'), amount: z.number().min(1).max(50).default(3) })
     .transform(v => ({ kind: 'scroll' as const, at: v.scroll, direction: v.direction, amount: Math.round(v.amount) })),
   type: z.object({ type: z.string().min(1).max(12000), at: point.optional() }).transform(v => ({ kind: 'type' as const, text: v.type.replace(/\r\n?/g, '\n'), at: v.at })),
-  // One bounded foreground lease, not a general macro language. No text, delete,
-  // submit, clipboard, system shortcuts, app switching or unbounded key repeats.
-  keys: z.strictObject({ keys: z.array(z.string().min(1).max(48)).min(2).max(6) }).transform(({ keys }) => {
+  // The model may request any ordinary key sequence. Only automatic grouping
+  // above is limited to cursor movements and text selection.
+  keys: z.strictObject({ keys: z.array(z.string().min(1).max(60)).min(1) }).transform(({ keys }) => {
     const chords = keys.map(parseChord);
-    if (!chords.every(cursorOnly)) throw new StepError('Only cursor movements and text selection can share a lease.');
     return { kind: 'key' as const, chord: chords[0]!, following: chords.slice(1) };
   }),
   key: z.object({ key: z.string().min(1).max(60) }).transform(v => ({ kind: 'key' as const, chord: parseChord(v.key) })),
-  open: z.object({ open: z.string().trim().min(1).max(2000), new: z.boolean().default(false) }).transform(v => ({ kind: 'open' as const, app: v.open, fresh: v.new })),
+  open: z.object({ open: z.string().trim().min(1).max(2000), new: z.boolean().default(false),
+    title: appSchema.shape.title, existing: z.boolean().optional(), elevated: z.boolean().optional(),
+  }).transform(({ open, new: fresh, ...match }) => ({ kind: 'open' as const, app: open, fresh, ...match })),
   switch: z.object({ switch: aliasSchema }).transform(v => ({ kind: 'switch' as const, target: v.switch })),
   wait: z.object({ wait: z.number().min(0) }).transform(v => ({ kind: 'wait' as const, ms: Math.min(5000, v.wait) })),
   point: z.object({ point, label }).transform(v => ({ kind: 'point' as const, at: v.point, label: v.label })),

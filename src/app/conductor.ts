@@ -9,7 +9,6 @@ import { doubleEscape, Hand } from '../hand.js';
 import type { Message } from '../model.js';
 import type { Preferences } from '../preferences.js';
 import { Session, type Result } from '../session.js';
-import { diagnostics } from '../terminal.js';
 import { Apps, namedApps, needsScreen, WindowWorld } from '../targets.js';
 import { desktopReachable, device, foreground, raise, refusesInput, windowAt, windowExists, windowRect, wake } from '../win32.js';
 import type { Stage, World } from '../world.js';
@@ -158,15 +157,9 @@ export class Conductor {
 
   private async arrive({ goal, apps: named, foreground: visible, backgroundOnly, plan, speaking }: Request, signal: AbortSignal): Promise<World> {
     const apps = new Apps(this.driver);
-    if (!speaking && diagnostics(goal, named?.[0]?.app)) {
-      const targets = named?.length ? named : namedApps(goal, await this.driver.windows(signal));
-      if (!targets.length) throw new AgentError('Which host or project should I inspect?');
-      return WindowWorld.forApps(apps, goal, targets, { launch: !plan, wake,
-        auto: !plan && !backgroundOnly && { hand: this.hand, shield: this.body.shell.shield } }, signal);
-    }
-    if (visible) {
+    if (visible && !plan) {
       for (const wanted of named?.toReversed() ?? []) {
-        const window = await apps.prepare(wanted, goal, !plan, signal);
+        const window = await apps.prepare(wanted, goal, true, signal);
         if (!raise(window.window_id)) await this.driver.call('bring_to_front', { pid: window.pid, window_id: window.window_id }, signal);
         await delay(150, undefined, { signal });
       }
@@ -175,7 +168,7 @@ export class Conductor {
 
     const requested = named ?? (speaking || needsScreen(goal) ? [] : namedApps(goal, await this.driver.windows(signal)).slice(0, 4));
     const auto = !plan && !backgroundOnly && { hand: this.hand, shield: this.body.shell.shield };
-    const world = await WindowWorld.forApps(apps, goal, requested, { launch: !plan, wake, auto }, signal);
+    const world = await WindowWorld.forApps(apps, goal, requested, { launch: !plan, wake: plan ? undefined : wake, auto }, signal);
     // An overview can answer questions and locate apps, but has no access to Hand.
     if (!requested.length) {
       for (const screen of this.eye.screens()) world.views.set(screen.name, {

@@ -67,6 +67,16 @@ npm 12 預設不允許從 Git 下載套件。`--allow-git=all` 只對這次打�
 
 在 Windows 上，背景不支援某個快捷鍵、組合點擊，或驅動明確回報未嘗試輸入時，SkyPilot 會暫時啟用同一個視窗，不用確認切換。操作後會重新觀察畫面；如果你沒有接手、原視窗仍可用，就嘗試恢復焦點。切換本身不會重送結果不明的操作。不會繞過鎖定畫面、系統管理員權限或交易審核。
 
+### 重用視窗與確認結果
+
+說「打開」時，SkyPilot 會先找現有視窗。你可以在任務中指明文件標題，或明確要求另開新視窗。同一項任務再次開啟時會核對程序、視窗識別碼及所屬程式。切換至另一個同程式視窗後，接續操作會跟著選取的視窗。啟動結果不明時，SkyPilot 會先等候或查找，不會接連啟動。
+
+模型使用的 `open` 動作可帶 `new: true` 要求新視窗。`existing: true`、`title` 和 `elevated` 都只查現有視窗，不能和 `new: true` 合用。查詢提升權限的視窗不會取得管理員權限。這些是模型的操作參數，MCP 的 `apps` 清單仍使用程式名稱及選填的標題。
+
+自動模式在 Windows 上會用真實滑鼠完成整條拖曳，每筆只按下及放開一次。每筆結束後先檢查路徑和端點附近的變化，再決定能否繼續同批操作。只限背景時，驅動支援兩點直線，無法連續按住走過多點。這時不會拆成多筆或擅自切到前景。
+
+回條不明、操作沒有局部效果或畫面反覆切換時，SkyPilot 會重新讀圖，讓模型檢查結果並選擇下一步。畫面變動只能證明有變化。終端的提示字元與指令回顯核對是選用功能，指令是否成功仍要看輸出。輔助功能無法確認時，模型可以改用一般滑鼠及鍵盤。
+
 ### 確認與偏好
 
 傳送訊息、付款、發布或永久刪除之前，SkyPilot 會先說明並倒數 4 秒。你可以取消，也可以立即執行。
@@ -170,6 +180,20 @@ node test/navigation.mjs adaptive
 **額外驗收**：`node test/native.mjs` 僅切換 Windows 滑鼠與音效內容的分頁；`node test/profile.mjs` 重開六次隔離表單、更換值並核對結果。`node test/terminal.mjs` 會借用鍵盤，在獨立 cmd 視窗執行 ver，並在不連網的 Chromium 畫布模擬輸入延遲、掉字、忙碌、重複與錯誤指令。請在電腦閒置時依序執行。結果寫入 `e2e-report/`。`terminalSubmissions`、`terminalReady`、`terminalReadback` 與 `terminalWaitMs` 分別記錄按 Enter 的嘗試次數、確認提示字元回來的次數、最後的核對方式與等待時間。不記錄命令內容。
 
 **實際雲端測試（會產生 API 費用）**：`.\node_modules\electron\dist\electron.exe test\terminal-cloud.mjs --live` 只把離線模擬終端交給現有模型，核對一次 uptime 及回報天數；加上 `--direct` 可測試已知提示字元的捷徑。一般按鈕測試：確認桌面模型設定後，從已完成建置且已下載 Electron 的目錄執行 `.\node_modules\electron\dist\electron.exe test\cloud.mjs --live`。測試只傳送隔離按鈕視窗，每次只允許一次背景點擊，從實際視窗事件核對隨機數字。加上 `--tabs` 可改測分頁切換（本機驗證成功時不發出模型請求），`--pixels-only` 用於停用語意定位及自動讀回的傳輸對照，`--low` 可測試低推理強度。預設 4 次結果與耗時會寫入 `e2e-report/cloud.json`，不記錄金鑰、任務畫面及模型回答。
+
+### 桌面操作驗收
+
+在 Windows 的測試桌面閒置時，先執行 `npm run build`，再逐一執行以下測試。過程會開啟獨立視窗並短暫使用滑鼠與鍵盤。測試專用截圖及報告位於 `e2e-report/window-reuse/`。
+
+| 指令 | 驗收內容 |
+| --- | --- |
+| `node test/window-engine.mjs` | 重用與切換同程式多個視窗、最小化還原、反覆切換選項、連續拖曳、回條遺失 |
+| `node test/shell-workflows.mjs --cmd` | CMD 篩選、重新導向、迴圈與條件 |
+| `node test/shell-workflows.mjs --ps` 或 `--wt` | PowerShell 或 Windows Terminal 中的 CSV、JSON、中文路徑、互動問答與多行輸入 |
+| `node test/project-shell.mjs --fallback` | 在暫存資料夾以普通滑鼠及鍵盤接續失敗的終端輔助，結果寫到 `e2e-report/terminal-fallback.json` |
+| `.\node_modules\electron\dist\electron.exe test\paint.mjs --strokes` | 以新建白底圖片核對三筆落筆。換成 `--miss` 測試空白畫布，`--recover` 測試重新定位。已有小畫家視窗時會停止 |
+
+真實模型驗收需要現有的 Responses 模型設定，會產生 API 用量。用 Electron 執行 `test/paint.mjs --live` 或 `test/shell-workflows.mjs --live`，只傳送專用測試視窗的畫面。其餘上述測試使用本機模擬回覆。
 
 ## 隱私
 

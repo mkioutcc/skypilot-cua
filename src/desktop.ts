@@ -1,5 +1,5 @@
 import { setTimeout as delay } from 'node:timers/promises';
-import { AgentError, StepError, type Input, type Point, type Rect } from './contract.js';
+import { AgentError, StepError, type Input, type Point, type Rect, type WindowMatch } from './contract.js';
 import type { Hand } from './hand.js';
 import type { Apps } from './targets.js';
 import { targetMoved, type Frame, type Grid } from './view.js';
@@ -33,7 +33,6 @@ export type Body = { eye: Eye; hand: Hand; shell: Shell; apps: Apps };
 
 class ScreenView implements Surface {
   private seen?: Frame;
-  private strokes = false;
   private front = 0;
 
   constructor(private readonly body: Body, private readonly screen: Screen) {}
@@ -41,7 +40,6 @@ class ScreenView implements Surface {
   async observe(signal: AbortSignal, settle = false) {
     if (!this.body.shell.reachable()) throw new AgentError('The screen is locked or shows an administrator prompt. Unlock it, then ask again.');
     this.seen = await this.body.eye.shoot(this.screen, settle, signal);
-    this.strokes = false;
     this.front = this.body.shell.foreground();
     return this.seen;
   }
@@ -62,11 +60,9 @@ class ScreenView implements Surface {
       Math.min(area.y + area.height - 1, Math.round(area.y + (y + 0.5) * area.height / seen.height - 0.5)),
     ];
     const target = step.kind === 'drag' ? step.path[0] : 'at' in step ? step.at : undefined;
-    // Earlier strokes of the same drawing legitimately change the picture around the next one.
-    const continues = step.kind === 'drag' && this.strokes;
     // Also tells the eye what the screen looked like before this step.
     const now = await eye.grid(this.screen);
-    if (target && !continues && targetMoved(seen.grid, now, target)) throw new Changed('The screen changed at the target.');
+    if (target && targetMoved(seen.grid, now, target)) throw new Changed('The screen changed at the target.');
     await shell.shield(async () => {
       const front = shell.foreground();
       const aim = target ? shell.windowAt(place(target)) : front;
@@ -74,14 +70,14 @@ class ScreenView implements Surface {
       if (shell.refusesInput(aim)) {
         throw new StepError('That window runs as administrator, so Windows blocks input to it. Tell the user if there is no other way.');
       }
-      this.strokes ||= step.kind === 'drag';
       await dispatch(hand, step, place, signal);
     });
     this.front = shell.foreground();
   }
 }
 
-export async function dispatch(hand: Hand, step: Input, place: (at: Point) => Point, signal: AbortSignal) {
+export async function dispatch(hand: Hand, step: Input, place: (at: Point) => Point, signal: AbortSignal, physical = false,
+  guard?: (point: Point) => void) {
   switch (step.kind) {
     case 'click': return await hand.click(place(step.at), signal, { hold: step.hold });
     case 'double_click': return await hand.click(place(step.at), signal, { hold: step.hold, count: 2 });
@@ -103,10 +99,10 @@ export async function dispatch(hand: Hand, step: Input, place: (at: Point) => Po
     }
     case 'type':
       if (step.at) await hand.click(place(step.at), signal);
-      return await hand.type(step.text, signal);
+      return await hand.type(step.text, signal, physical);
     case 'drag': {
       const [first, ...rest] = step.path;
-      return await hand.drag([place(first), ...rest.map(place)], signal, step.hold);
+      return await hand.drag([place(first), ...rest.map(place)], signal, step.hold, guard);
     }
   }
 }
@@ -133,18 +129,20 @@ export class DesktopWorld implements World {
     return this.screens.find(({ area: s }) => x >= s.x && x < s.x + s.width && y >= s.y && y < s.y + s.height);
   }
 
-  async open(app: string, fresh: boolean, signal: AbortSignal) {
+  async open(app: string, fresh: boolean, signal: AbortSignal, match: WindowMatch = {}) {
     const { shell, apps, hand } = this.body;
     const before = shell.foreground();
     if (isAddress(app) || isFile(app)) {
+      if (match.existing || match.title || match.elevated !== undefined) throw new StepError('Use a program name to find an existing window.');
       await shell.external(app);
       for (let i = 0; i < 15 && shell.foreground() === before; i++) await delay(100, undefined, { signal });
     } else {
-      const window = await apps.show(app, { goal: this.goal, fresh, launch: true }, signal);
+      const window = await apps.show(app, { ...match, goal: this.goal, fresh, launch: true }, signal);
       if (!shell.raise(window.window_id)) await apps.driver.call('bring_to_front', { pid: window.pid, window_id: window.window_id }, signal);
       hand.own();
       // A new window can take a moment to receive its final place.
       for (let i = 0; i < 20 && shell.foreground() !== window.window_id; i++) await delay(50, undefined, { signal });
+      if (shell.foreground() !== window.window_id) throw new StepError('The requested window did not come to the front. Check the current screen.');
     }
     return (this.screenOf(shell.foreground()) ?? this.screens[0])?.name ?? '';
   }

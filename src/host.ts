@@ -72,7 +72,7 @@ async function here(settings: Settings, task: Task, signal: AbortSignal, started
   const driver = new Driver();
   try {
     return await session.run(signal, async inner => {
-      const options = { foreground: settings.foreground || task.foreground, launch: settings.execute,
+      const options = { foreground: !settings.backgroundOnly && !task.backgroundOnly && (settings.foreground || task.foreground), launch: settings.execute,
         auto: settings.execute && !settings.targets && !settings.backgroundOnly && !task.backgroundOnly };
       if (settings.targets) return await WindowWorld.forTargets(settings.targets, options, inner);
       const apps = new Apps(driver);
@@ -93,7 +93,8 @@ export async function perform(settings: Settings, task: Task, signal: AbortSigna
     const executable = installedApp();
     if (await reachable() || (executable && await startApp(executable, ['--background']))) {
       started({ status: () => ask({ op: 'status' }), stop: () => void ask({ op: 'stop' }), steer: text => void ask({ op: 'steer', text }) });
-      const result = await ask({ op: 'run', ...task, backgroundOnly: settings.backgroundOnly || task.backgroundOnly, foreground: settings.foreground || task.foreground, plan: !settings.execute }, signal);
+      const backgroundOnly = settings.backgroundOnly || task.backgroundOnly;
+      const result = await ask({ op: 'run', ...task, backgroundOnly, foreground: !backgroundOnly && (settings.foreground || task.foreground), plan: !settings.execute }, signal);
       if (result) return result;
     }
   }

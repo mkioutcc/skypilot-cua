@@ -34,40 +34,29 @@ Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
 $id=[long]$request.window
 $root=[Windows.Automation.AutomationElement]::FromHandle([intptr]$id)
 $filter=[Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::IsTextPatternAvailableProperty,$true)
-$docs=@($root.FindAll([Windows.Automation.TreeScope]::Descendants,$filter) | Where-Object { $_.Current.ControlType -eq [Windows.Automation.ControlType]::Document -and !$_.Current.IsOffscreen -and !$_.Current.IsPassword })
+# Windows Terminal exposes its buffer as Text/TermControl, not Document like
+# conhost. Other Text elements include tab titles and are not shell input.
+$docs=@($root.FindAll([Windows.Automation.TreeScope]::Descendants,$filter) | Where-Object {
+  ($_.Current.ClassName -eq 'TermControl' -or $_.Current.ControlType -eq [Windows.Automation.ControlType]::Document) -and
+    !$_.Current.IsOffscreen -and !$_.Current.IsPassword
+})
 if ($docs.Count -ne 1) { throw 'unavailable' }
+if ($request.focused -and $docs[0].Current.ClassName -eq 'TermControl' -and !$docs[0].Current.HasKeyboardFocus) { throw 'not focused' }
 $pattern=$docs[0].GetCurrentPattern([Windows.Automation.TextPattern]::Pattern)
 $visible=$pattern.GetVisibleRanges()
 if ($visible.Count -ne 1) { throw 'unavailable' }
 $text=$visible[0].GetText(-1).TrimEnd()
 $line=($text -split '[\r\n]+')[-1].TrimEnd()
-if (!$line -or $line.Length -gt 1200) { throw 'unavailable' }
+if (!$line -or $line.Length -gt 4300) { throw 'unavailable' }
 [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)
 return $line
 `;
 
 // One short-lived worker per terminal transaction. No network, files, clipboard,
-// shell interpolation or evaluation. PowerShell syntax is parsed as data, never run.
+// shell interpolation or evaluation.
 const reader = String.raw`
 $ErrorActionPreference='Stop'
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
-# Parse text, never invoke it. Match executable nodes even inside a pipeline or
-# script block; 'Remove-Item' in a search pattern is just a string, not a command.
-function Inspect-Syntax {
-  $errors = $null
-  $tokens = $null
-  $ast = [System.Management.Automation.Language.Parser]::ParseInput($request.syntax,[ref]$tokens,[ref]$errors)
-  $deletes = $ast.Find({ param($n)
-    if ($n -is [System.Management.Automation.Language.CommandAst]) {
-      $name = ($n.GetCommandName() -split '[\\/]')[-1] -replace '\.exe$',''
-      return $name -match '^(Remove-.*|Clear-Content|del|erase|rm|ri|rd|rmdir|unlink|clc)$' -or
-        ($name -eq 'find' -and $n.CommandElements.Extent.Text -contains '-delete')
-    }
-    return $n -is [System.Management.Automation.Language.InvokeMemberExpressionAst] -and $n.Member.Value -eq 'Delete'
-  }, $true)
-  if ($deletes) { return 'delete' }
-  return 'ok'
-}
 function Visible-Line {
 ${visibleLine}
 }
@@ -113,13 +102,13 @@ return $last
 while ($null -ne ($data=[Console]::ReadLine())) {
   try {
     $request=ConvertFrom-Json -InputObject $data
-    $lines=if ($request.syntax) { Inspect-Syntax } elseif ($request.window) { Visible-Line } else { Image-Lines }
+    $lines=if ($request.window) { Visible-Line } else { Image-Lines }
     [Console]::WriteLine((ConvertTo-Json -Compress -InputObject @($lines)))
   } catch { [Console]::WriteLine('[]') }
 }
 `;
 
-type Read = { syntax: string } | { window: number } | { image: string; full?: boolean; area?: number[] };
+type Read = { window: number; focused?: boolean } | { image: string; full?: boolean; area?: number[] };
 
 export function lineReader(signal: AbortSignal) {
   signal.throwIfAborted();

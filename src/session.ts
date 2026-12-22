@@ -8,11 +8,12 @@ import { exactTask, fieldChanged, fieldMatches, sameWindow } from './workflow.js
 import { context, trimHistory } from './history.js';
 import { focusImage, type Lens } from './lens.js';
 import type { ResponsesSocket } from './socket.js';
-import { Diagnostics, diagnostics, directQuery, terminalRules, type Query } from './terminal.js';
+import { diagnostics, parseQuery, terminalHint, type Query } from './terminal.js';
 import { Timing } from './timing.js';
 import { Navigation } from './navigation.js';
 import { instructions } from './prompt.js';
-import { identical, mostlySame, type Frame } from './view.js';
+import { dragEffect, identical, mostlySame, sameView, type Frame } from './view.js';
+import { Progress } from './progress.js';
 import { Changed, NeedsDesktop, Unsent, type Phase, type Stage, type Surface, type World } from './world.js';
 
 export type Limits = { maxTurns: number; timeoutMs: number };
@@ -47,7 +48,6 @@ export class Session {
   private dispatched = 0;
   private modelMs = 0;
   private navigation?: Navigation;
-  private diagnostics?: Diagnostics;
   private borrowing = false;
   private readonly stats = {
     focusedFrames: 0, lensMs: 0, foregroundLoans: 0, grounded: 0, captures: 0, reusedFrames: 0, decodeMs: 0,
@@ -56,6 +56,7 @@ export class Session {
     terminalSubmissions: 0, terminalReady: 0, terminalWaitMs: 0, terminalReadback: '' as '' | 'uia' | 'ocr',
     localCompletions: 0, verifiedFields: 0, conditionWaits: 0, eventWakeups: 0, batchedKeys: 0,
     learnedRoutes: 0, reusedSteps: 0, verifiedSelections: 0, unexpectedSelections: 0,
+    dragsWithLocalChange: 0, unconfirmedDrags: 0, uncertainInputs: 0, strategyChanges: 0,
   };
 
   constructor(
@@ -183,7 +184,10 @@ export class Session {
         await surface.fill(target, step.text, signal, receipt);
         return false;
       }
-      const alternative = surface.assist && !target && !learned && previous.length && previous.every(input => input.kind !== step.kind);
+      // Console hosts can acknowledge background typing without putting text
+      // in the shell. For ordinary mouse/keyboard input use the focused pane.
+      const alternative = surface.assist && !target && !learned && (step.kind === 'drag' || surface.preferFocus?.(step) ||
+        (previous.length && previous.every(input => input.kind !== step.kind)));
       if (!alternative) {
         try {
           await surface.perform(step, signal, learned, target, receipt);
@@ -197,9 +201,8 @@ export class Session {
     } finally { this.stats.inputMs += Math.round(performance.now() - started); }
   }
 
-  private async query(surface: Surface, session: Diagnostics, query: Query, signal: AbortSignal, sent: () => void) {
-    if (!surface.terminal) throw new NeedsDesktop('Use automatic mode with one named window to verify terminal input.');
-    session.begin(query, this.active);
+  private async query(surface: Surface, query: Query, signal: AbortSignal, sent: () => void) {
+    if (!surface.terminal) return 'Terminal shortcut unavailable here. No input sent. Use normal mouse and keyboard actions.';
     this.enter('acting');
     const start = performance.now();
     const focus = (active: boolean) => {
@@ -216,12 +219,18 @@ export class Session {
         this.dispatched++;
         sent();
       }, focus);
-      session.finish(result.ready);
       this.stats.terminalWaitMs += result.waitMs;
       this.stats.terminalReadback = result.source;
       if (result.ready) this.stats.terminalReady++;
-      return result.ready ? 'Submitted once. The same prompt returned. Inspect the output, including any error; do not repeat.' :
-        'Submitted once. The prompt did not return reliably. Report partial output and uncertainty only. No more commands.';
+      return result.ready ? 'Submitted once. The prompt returned. Inspect the output, including errors.' :
+        'Submitted once. Prompt not detected. Check the new screenshot for the result; do not assume failure.';
+    } catch (error) {
+      signal.throwIfAborted();
+      if (!(error instanceof NeedsDesktop)) throw error;
+      // Feed the actual delivery state back with a fresh observation. Never
+      // turn an optional shortcut into a session policy or replay it here.
+      return error instanceof Unsent ? error.message + ' No input sent. You can use ordinary mouse and keyboard actions instead.' :
+        error.message + ' Inspect the current screen for any draft or result before proceeding.';
     } finally {
       this.stats.inputMs += Math.round(performance.now() - start);
       if (this.borrowing) focus(false);
@@ -246,15 +255,15 @@ export class Session {
     const size = lens ?? frame;
     const image = lens?.image ?? frame;
     const now = `[View: ${this.active}, ${size.width}×${size.height}.${others.length ? ` Other views: ${others.join(', ')}.` : ''}]` +
-      (lens ? ' ' + lens.describe : '') + (this.diagnostics ? '' : describe(frame.controls, this.words.text, lens?.preview)) +
+      (lens ? ' ' + lens.describe : '') + describe(frame.controls, this.words.text, lens?.preview) +
       (this.navigation && !this.dispatched ? '\nFor a previously learned named tab/tree destination, {"navigate":"exact name from request"} may follow a verified local route.' : '');
     const talk = context(this.talk, this.words.final ? this.words.text : '', this.corrections, this.reports, now);
     if (!this.model) throw new AgentError('No model is set up.');
     const rules = instructions(world, this.options.instructions, Boolean(frame.screen), !!frame.controls?.items.length) +
-      (this.diagnostics ? terminalRules : '');
+      (this.surface(world).terminal && !frame.screen && diagnostics(this.words.text, frame.controls?.app ?? this.active) ? terminalHint : '');
     return think(this.model, { instructions: rules, talk, image }, signal,
       this.timing.record(this.turns, Buffer.byteLength(image.data, 'base64')), this.socket,
-      this.options.execute && !this.diagnostics && world.kind === 'window' && !frame.screen);
+      this.options.execute && world.kind === 'window' && !frame.screen);
   }
 
   /** Repaints are wakeups, never proof. Bound both the number of reads and the
@@ -312,9 +321,11 @@ export class Session {
     let delivered = 0;
     const said: string[] = [];
     let still = 0;
+    const progress = new Progress();
+    let pendingDrag: { alias: string; before: Frame; step: Extract<Input, { kind: 'drag' }> } | undefined;
+    let unsupportedClaims = 0;
     let unconfirmed: Input[] = [];
     let remaining: Condition[] = [];
-    let missingSelection: Control | undefined;
     let task: ReturnType<typeof exactTask>;
     let fromMemory = false;
     let selectedPage: Control | undefined;
@@ -326,16 +337,15 @@ export class Session {
     const plan: Input[] = [];
     const see = (settle = false) => this.look(world, signal, settle);
     let frame = await see();
-    if (diagnostics(this.words.text, frame.controls?.app ?? this.active)) this.diagnostics = new Diagnostics();
-    const literal = this.diagnostics && !this.options.instructions.trim() && this.words.final && !this.talk.length &&
-      !frame.screen && this.options.execute && world.views.size === 1 ? directQuery(this.words.text) : undefined;
     // No replay on plans, speech, follow-ups, cross-window tasks or a desktop overview.
-    if (!this.diagnostics && world.kind === 'window' && world.views.size === 1 && !frame.screen && this.options.execute &&
+    if (world.kind === 'window' && world.views.size === 1 && !frame.screen && this.options.execute &&
         this.words.final && !this.talk.length && !this.corrections.length) {
       const start = performance.now();
       if (!this.options.instructions.trim()) task = exactTask(this.words.text, frame);
-      this.navigation = await Navigation.start(this.surface(world), frame, this.words.text, this.options.instructions, signal,
-        task?.fields?.map(f => f.field));
+      if (!diagnostics(this.words.text, frame.controls?.app ?? this.active)) {
+        this.navigation = await Navigation.start(this.surface(world), frame, this.words.text, this.options.instructions, signal,
+          task?.fields?.map(f => f.field));
+      }
       if (task?.route && task.route.length <= this.options.maxTurns) remaining.push(...task.route);
       this.stats.uiaMs += Math.round(performance.now() - start);
     }
@@ -343,6 +353,10 @@ export class Session {
       signal.throwIfAborted();
       if (this.corrections.length !== delivered) {
         this.navigation?.cancel(false);
+        progress.clear();
+        pendingDrag = undefined;
+        still = unsupportedClaims = 0;
+        unconfirmed = [];
         remaining = [];
         task = undefined;
         fromMemory = false;
@@ -372,12 +386,15 @@ export class Session {
       const begun = new AbortController();
       const turn = AbortSignal.any([signal, revision, stale.signal]);
       const seen = frame;
+      const initialView = this.active;
+      let checkpoint: Frame | undefined;
+      let changedDrags = 0;
+      let interrupted = false;
       const written: string[] = [];
       const steps: Step[] = [];
       const continuation = remaining.shift();
       let reuse = !continuation && this.turns < this.options.maxTurns ? this.navigation?.next() : undefined;
-      const direct = this.turns === 1 && !this.corrections.length ? literal : undefined;
-      const local = !!(direct || reuse || continuation);
+      const local = !!(reuse || continuation);
       let condition = continuation;
       let expected: Control | undefined;
       let writing: Control | undefined;
@@ -390,38 +407,36 @@ export class Session {
       let finish: Extract<Step, { kind: 'done' | 'ask' }> | undefined;
       let fact = '';
       const encoding = performance.now();
-      if (!this.diagnostics && diagnostics([text, ...this.corrections].join(' '), frame.controls?.app ?? this.active)) {
-        this.diagnostics = new Diagnostics();
-        this.navigation?.cancel(false);
-      }
-      const lens = !this.diagnostics && !local && final && this.turns === 1 && !this.corrections.length ? await focusImage(seen, text, this.surface(world), signal) : undefined;
+      const lens = !local && final && this.turns === 1 && !this.corrections.length ? await focusImage(seen, text, this.surface(world), signal) : undefined;
       if (revision.aborted) { this.turns--; frame = await see(); continue; }
       this.stats.lensMs += Math.round(performance.now() - encoding);
       if (lens) this.stats.focusedFrames++;
       this.enter(local ? 'acting' : 'thinking');
       const watching = !local && final && renewed < 2 ? this.outdated(world, seen, AbortSignal.any([turn, begun.signal]), signal).then(late => { if (late) stale.abort(); }) : undefined;
       try {
-        const source = direct ? [direct] : reuse ? [reuse] : continuation ? [{}] : this.reply(world, seen, turn, lens);
+        const source = reuse ? [reuse] : continuation ? [{}] : this.reply(world, seen, turn, lens);
         for await (const raw of source) {
           if (!written.length) {
             begun.abort();
             await watching;
             turn.throwIfAborted();
           }
-          const query = this.diagnostics?.parse(raw, this.active, [text, ...this.corrections].join(' '));
-          if (query && this.diagnostics) {
-            if (!final || written.length || seen.screen) throw new StepError('Use a terminal window with a final request.');
+          // A stroke has its own readback. A later, non-drag operation needs
+          // the new view and its own references before it can be planned.
+          if (checkpoint && !(raw && typeof raw === 'object' && 'drag' in raw)) break;
+          const query = parseQuery(raw);
+          if (query) {
+            progress.clear();
+            if (!final) continue;
+            if (acted) break; // Inspect the preceding action before trying a shortcut.
             if (!this.options.execute) {
               plan.push({ kind: 'type', text: query.terminal }, { kind: 'key', chord: { key: 'enter', hold: [] } });
               break;
             }
-            if (direct) this.stats.directSteps++;
-            else {
-              this.timing.mark('validStepMs');
-              this.timing.mark('firstInputMs');
-            }
+            this.timing.mark('validStepMs');
+            this.timing.mark('firstInputMs');
             written.push(brief({ terminal: query.terminal }));
-            fact = await this.query(this.surface(world), this.diagnostics, query, turn, () => {
+            fact = await this.query(this.surface(world), query, turn, () => {
               submitted = true;
               acted++;
             });
@@ -455,7 +470,10 @@ export class Session {
           const resolved = ground(action, seen);
           if (resolved.item && (acted || plan.length)) throw new StepError('Observe the new frame before another reference.');
           const step = parseStep(resolved.raw, seen);
-          this.diagnostics?.allow(step, [text, ...this.corrections].join(' '));
+          if (step.kind === 'drag' && acted && !checkpoint) {
+            fact = 'Inspect the new tool, selection or popup first. The drag and later actions were not sent.';
+            break;
+          }
           const read = parseReadback(raw, text);
           if (read && (step.kind !== 'click' || written.length || !final)) throw new StepError('Use readNumber on a single click.');
           if (!local) this.timing.mark('validStepMs');
@@ -486,24 +504,57 @@ export class Session {
             if (reuse) this.stats.reusedSteps++;
             this.dispatched++;
             acted++;
+            if (step.kind === 'drag') {
+              const before = checkpoint ?? seen;
+              this.navigation?.cancel(false);
+              checkpoint = await see();
+              let effect = dragEffect(before, checkpoint, step.path);
+              // Rendering can lag behind mouse-up. Wait only for a new
+              // observation. Never issue another drag to test delivery.
+              if (effect === 'unchanged' && !revision.aborted) {
+                checkpoint = await see(true);
+                effect = dragEffect(before, checkpoint, step.path);
+              }
+              if (effect !== 'path' && effect !== 'endpoints') {
+                this.stats.unconfirmedDrags++;
+                if (effect === 'unchanged') pendingDrag = { alias: this.active, before, step };
+                fact = 'Drag sent once. ' + (effect === 'unchanged' ? 'No visible change along its path or at both ends.' :
+                  'The view changed or local pixels could not be compared.') +
+                  ' Later actions were not sent. Check the actual target area, focus, tool state and overlays. Try another approach. Do not replay the drag automatically.';
+                break;
+              }
+              pendingDrag = undefined;
+              changedDrags++;
+              this.stats.dragsWithLocalChange++;
+              if (!mostlySame(before.grid, checkpoint.grid) || revision.aborted) {
+                fact = 'The layout changed during the drag. Inspect the new view before continuing.';
+                break;
+              }
+            }
             if (condition) {
               this.stats.flowSteps++;
               if (task?.route && local) this.stats.directSteps++;
             }
             if (step.kind === 'click' && resolved.item?.selectable && !resolved.item.selected) expected = resolved.item;
             readback = read;
-            if (assisted || reuse || condition || readback || expected) break; // Validate before any dependent input.
+            if (this.surface(world).changedView || (assisted && step.kind !== 'drag') || reuse || condition || readback || expected) break;
           } else if (step.kind === 'open') {
             if (!this.options.execute) return { kind: 'blocked', reason: `Planning only. The first step is to open ${step.app}.` };
             this.enter('acting');
             this.stats.firstActionMs ??= Math.round(performance.now() - this.start);
-            this.active = await world.open(step.app, step.fresh, turn);
-            this.dispatched++;
-            acted++;
-            fact = `Opened ${step.app}.`;
+            const previous = this.active;
+            this.active = await world.open(step.app, step.fresh, turn, { title: step.title, existing: step.existing, elevated: step.elevated });
+            if (world.kind === 'window' && this.active === previous) {
+              fact = 'The requested window is already the current view. No additional window was opened. Use this view or find a different existing window. Reopening does not elevate privileges.';
+            } else {
+              this.dispatched++;
+              acted++;
+              fact = `Now viewing ${step.app}.`;
+            }
             break;
           } else if (step.kind === 'switch') {
             if (!world.views.has(step.target)) throw new StepError(`Unknown view ${step.target}.`);
+            await world.select?.(step.target, turn);
             this.active = step.target;
             fact = `Now showing ${step.target}.`;
             break;
@@ -529,11 +580,25 @@ export class Session {
         signal.throwIfAborted();
         if (stale.signal.aborted) this.turns--;
         else if (revision.aborted) fact = acted ? 'New words from the user. Your remaining steps were not sent.' : '';
-        else if (error instanceof Changed) fact = `${error.message} The remaining steps were not sent. Look at the new image before you repeat any of them.`;
-        else if (error instanceof StepError) {
+        else if (error instanceof Changed) {
+          interrupted = true;
+          fact = error.message + ' Remaining actions were not sent. Inspect the new image for partial input before choosing another action.';
+        } else if (error instanceof NeedsDesktop && (condition || reuse || this.surface(world).assist)) {
+          // The next decision belongs to the model, never to an automatic replay.
+          writing = undefined;
+          interrupted = true;
+          if (!(error instanceof Unsent)) this.stats.uncertainInputs++;
+          fact = error.message + (error instanceof Unsent ? ' No input sent.' : ' Delivery uncertain. Do not repeat the action.') +
+            ' Remaining actions cancelled. Inspect the new view before choosing another action.';
+        } else if (error instanceof StepError) {
           if (++confused > 3) throw new AgentError(`The model could not continue: ${error.message}`);
           fact = `${error.message}${acted ? ' The steps before it were sent.' : ' Nothing was sent.'}`;
         } else throw error;
+        const last = steps.at(-1);
+        if (interrupted && last?.kind === 'drag') {
+          this.stats.unconfirmedDrags++;
+          pendingDrag = {alias:this.active, before:checkpoint ?? seen, step:last};
+        }
       } finally {
         begun.abort();
         await watching;
@@ -552,12 +617,19 @@ export class Session {
         return { kind: 'blocked', reason: finish.text };
       }
       const settle = (acted > 0 && !writing && !submitted) || waited;
-      frame = await see(settle);
+      frame = checkpoint && !interrupted && !revision.aborted ? checkpoint : await see(settle || interrupted);
+      if (changedDrags) this.tell('user', '[Local changes observed for ' + changedDrags + ' drag(s). Inspect the actual result before claiming success.]');
+      if (pendingDrag?.alias === this.active) {
+        const effect = dragEffect(pendingDrag.before, frame, pendingDrag.step.path);
+        if (effect === 'path' || effect === 'endpoints') {
+          pendingDrag = undefined;
+          this.tell('user', '[A later observation shows local changes at the previous drag. Inspect the result.]');
+        }
+      }
       if (revision.aborted || assisted || !final || (condition && !sameWindow(seen, frame))) {
         remaining = [];
         task = undefined;
       }
-      if (acted || revision.aborted || finish?.kind === 'ask') missingSelection = undefined;
       if (expected && !revision.aborted) {
         // Some apps announce selection before the panel is drawn, others after it.
         // Observe only. Do not re-issue the click while waiting for independent evidence.
@@ -570,7 +642,6 @@ export class Session {
         } else {
           remaining = [];
           task = undefined;
-          missingSelection = expected;
           fact = 'The expected selection was not confirmed. Remaining steps were not sent. Inspect this frame.';
         }
       }
@@ -579,9 +650,10 @@ export class Session {
         frame = await this.until(world, frame, f => fieldChanged(writing!, field, seen, f), revision, signal, [50, 120, 240]);
         if (!revision.aborted && !fieldChanged(writing, field, seen, frame)) {
           this.navigation?.cancel();
-          return { kind: 'blocked', reason: 'The field value could not be verified. No more text was sent.' };
-        }
-        if (!revision.aborted) {
+          remaining = [];
+          task = undefined;
+          fact = 'Field write unconfirmed. No further fields were filled. Check the current value before acting.';
+        } else if (!revision.aborted) {
           if (!task?.fields) this.navigation?.cancel(false);
           filled.push(field);
           this.stats.verifiedFields++;
@@ -644,14 +716,24 @@ export class Session {
       }
       if (fact) this.tell('user', `[${fact}]`);
       if (revision.aborted || !final) { remaining = []; continue; }
+      const repeated = progress.observe(this.active, frame, steps, pendingDrag?.alias === this.active && !changedDrags);
+      if (repeated) {
+        this.stats.strategyChanges++;
+        this.navigation?.cancel(false);
+        remaining = [];
+        task = undefined;
+        frame = await see();
+        this.tell('user', '[Repeated actions returned to the same visible state. I re-observed it. Check what is already selected or open. Change strategy using another visible target, direct input or a shortcut. Do not replay an uncertain action.]');
+        if (repeated >= 4 && steps.some(s => s.kind !== 'switch')) return { kind: 'blocked', reason: 'The same actions and views keep recurring without confirmed progress.' };
+      }
       if (finish?.kind === 'done') {
-        if (this.diagnostics?.uncertain) return { kind: 'blocked', reason: 'Terminal result unconfirmed. Inspect the session before continuing.' };
-        // A claim holds for the image the model saw, not for the effect of steps in the same reply.
-        if (!acted && missingSelection && frame.controls?.items.some(item => item.role === missingSelection?.role &&
-            item.label === missingSelection.label && item.selected === false)) {
-          return { kind: 'blocked', reason: 'The requested item is still not selected. The remaining steps were not sent.' };
+        if (pendingDrag) {
+          if (++unsupportedClaims >= 2) return { kind: 'blocked', reason: 'No visible result at the drag target. The requested change is unconfirmed.' };
+          this.tell('user', '[No visible result at the drag target. A pointer or toolbar change is insufficient evidence. Inspect the image, try a different strategy, or report the unresolved step with ask.]');
+          continue;
         }
-        if (!acted && mostlySame(seen.grid, frame.grid)) return { kind: 'done', answer: finish.answer, evidence: finish.proof };
+        // A claim holds for the image the model saw, not for the effect of steps in the same reply.
+        if (!acted && sameView(seen, frame) && mostlySame(seen.grid, frame.grid)) return { kind: 'done', answer: finish.answer, evidence: finish.proof };
         if (!acted && ++unsettled > 2) {
           if (!this.dispatched) return { kind: 'done', answer: finish.answer, evidence: finish.proof };
           return { kind: 'blocked', reason: 'The view kept changing. Check the result before continuing.' };
@@ -660,18 +742,21 @@ export class Session {
         continue;
       }
       unconfirmed = [];
-      if (acted && identical(seen.grid, frame.grid)) {
+      if (pendingDrag && checkpoint) {
+        // Keep the specific local observation, even if unrelated chrome moved.
+        this.stats.strategyChanges++;
+      } else if (acted && initialView === this.active && sameView(seen, frame) && identical(seen.grid, frame.grid)) {
         if (!assisted && !reuse) unconfirmed = steps.filter(isInput);
         still++;
-        if (world.kind === 'window' && still >= 2) throw new NeedsDesktop('Background input had no visible effect.');
-        if (still >= 4) return { kind: 'blocked', reason: 'Input had no visible effect. The app may be busy, protected or run as administrator.' };
+        if (repeated && world.kind === 'window' && still >= 2 && !this.surface(world).assist) throw new NeedsDesktop('Background input had no visible effect.');
+        if (repeated && still >= 4) return { kind: 'blocked', reason: 'Input had no visible effect. The app may be busy, protected or run as administrator.' };
         this.tell('user', `[Sent: ${acted} ${acted === 1 ? 'step' : 'steps'}. The view looks the same as before. If it already shows the result, write done. Otherwise try another way. Never repeat a step that sends, pays or deletes.]`);
       } else if (acted) {
         still = 0;
         // Without this, a dialog that closed after Save looks to the model as if nothing had happened yet.
         if (!fact) this.tell('user', `[Sent: ${acted} ${acted === 1 ? 'step' : 'steps'}, and the view changed. The result is not verified yet; do not send them again. Check the new image for errors and the requested result.]`);
       }
-      if (guided && !acted && !waited && !fact) {
+      if (guided && !acted && !waited && !fact && !pendingDrag) {
         if (++chatty > 1) return { kind: 'done', answer: said.join('\n'), evidence: '' };
         this.tell('user', '[Your marks and reply are on the screen. Write done if that answers the request, otherwise go on.]');
       }

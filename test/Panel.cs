@@ -77,12 +77,44 @@ sealed class Trial : Form {
         AddChoice(mint, "MINT", left, Color.FromArgb(0, 117, 96));
         AddChoice(plum, "PLUM", 380 - left, Color.FromArgb(119, 62, 135));
         var args = Environment.GetCommandLineArgs();
-        if (args.Length == 2 && args[1] == "conflict") {
+        if (args.Length == 2 && args[1] == "stroke") {
+            Text = "Disposable pad " + System.Diagnostics.Process.GetCurrentProcess().Id;
+            Controls.Clear();
+            var ink = new Bitmap(640, 270);
+            var pad = new PictureBox { BackColor = Color.White, Image = ink };
+            pad.SetBounds(0, 70, 640, 270);
+            var toggle = new Button { Text = "Options" };
+            toggle.SetBounds(16, 10, 160, 48);
+            toggle.Click += delegate {
+                BackColor = BackColor == Color.LightBlue ? Color.LemonChiffon : Color.LightBlue;
+                Console.WriteLine("toggle");
+            };
+            Point? last = null;
+            pad.MouseDown += delegate(object sender, MouseEventArgs e) {
+                last = e.Location;
+                Console.WriteLine("down");
+            };
+            pad.MouseMove += delegate(object sender, MouseEventArgs e) {
+                if (!last.HasValue || e.Button != MouseButtons.Left) return;
+                using (Graphics g = Graphics.FromImage(ink))
+                using (Pen pen = new Pen(Color.Navy, 3)) g.DrawLine(pen, last.Value, e.Location);
+                last = e.Location;
+                pad.Invalidate();
+            };
+            pad.MouseUp += delegate {
+                last = null;
+                Console.WriteLine("up");
+            };
+            Controls.Add(pad);
+            Controls.Add(toggle);
+        } else if (args.Length == 2 && args[1] == "conflict") {
             mint.Click += delegate { result.AccessibleName = "Verified 000000"; };
         } else if (args.Length == 2 && args[1] == "wide") {
-            ClientSize = new Size(1620, 920);
-            mint.SetBounds(1390, 430, 130, 54);
-            plum.SetBounds(1390, 512, 130, 54);
+            var work = Screen.FromControl(this).WorkingArea;
+            bool portrait = work.Height > work.Width;
+            ClientSize = portrait ? new Size(920, 1620) : new Size(1620, 920);
+            mint.SetBounds(ClientSize.Width-230, 430, 130, 54);
+            plum.SetBounds(ClientSize.Width-230, 512, 130, 54);
             Paint += delegate(object sender, PaintEventArgs e) {
                 for (int i=0; i<39; i++) {
                     e.Graphics.DrawString("Row " + (i+1) + "   |   " + (10009*i) + "   |  " + Math.Sqrt(i+1) + "    |    weekly report", Font, Brushes.DarkSlateGray, 50, 135+i*19);

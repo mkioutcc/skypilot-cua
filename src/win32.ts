@@ -1,6 +1,7 @@
 import koffi from 'koffi';
 import type { Point, Rect } from './contract.js';
 import type { Device } from './hand.js';
+import { NeedsDesktop } from './world.js';
 
 const user32 = koffi.load('user32.dll');
 const kernel32 = koffi.load('kernel32.dll');
@@ -20,6 +21,8 @@ const VkKeyScanW = user32.func('int16 __stdcall VkKeyScanW(uint16 character)');
 const MapVirtualKeyW = user32.func('uint32 __stdcall MapVirtualKeyW(uint32 code, uint32 type)');
 const WindowFromPoint = user32.func('intptr_t __stdcall WindowFromPoint(SkyPoint point)');
 const GetAncestor = user32.func('intptr_t __stdcall GetAncestor(intptr_t window, uint32 flags)');
+const GetWindow = user32.func('intptr_t __stdcall GetWindow(intptr_t window, uint32 command)');
+const GetWindowLongW = user32.func('uint32 __stdcall GetWindowLongW(intptr_t window, int index)');
 const GetForegroundWindow = user32.func('intptr_t __stdcall GetForegroundWindow()');
 const SetForegroundWindow = user32.func('bool __stdcall SetForegroundWindow(intptr_t window)');
 const ShowWindow = user32.func('bool __stdcall ShowWindow(intptr_t window, int command)');
@@ -31,6 +34,12 @@ const SetThreadDpiAwarenessContext = user32.func('intptr_t __stdcall SetThreadDp
 const OpenInputDesktop = user32.func('intptr_t __stdcall OpenInputDesktop(uint32 flags, bool inherit, uint32 access)');
 const CloseDesktop = user32.func('bool __stdcall CloseDesktop(intptr_t desktop)');
 const OpenProcess = kernel32.func('intptr_t __stdcall OpenProcess(uint32 access, bool inherit, uint32 pid)');
+const QueryFullProcessImageNameW = kernel32.func('bool __stdcall QueryFullProcessImageNameW(intptr_t process, uint32 flags, void* path, _Inout_ uint32* size)');
+const GetDriveTypeW = kernel32.func('uint32 __stdcall GetDriveTypeW(str16 root)');
+const version = koffi.load('version.dll');
+const versionSize = version.func('uint32 __stdcall GetFileVersionInfoSizeW(str16 path, void* ignored)');
+const versionRead = version.func('int __stdcall GetFileVersionInfoW(str16 path, uint32 ignored, uint32 size, void* buffer)');
+const versionValue = version.func('int __stdcall VerQueryValueW(void* buffer, str16 key, _Out_ void** value, _Out_ uint32* count)');
 const CloseHandle = kernel32.func('bool __stdcall CloseHandle(intptr_t handle)');
 const OpenProcessToken = advapi32.func('bool __stdcall OpenProcessToken(intptr_t process, uint32 access, _Out_ intptr_t *token)');
 const GetTokenInformation = advapi32.func('bool __stdcall GetTokenInformation(intptr_t token, int kind, _Out_ uint32 *value, uint32 size, _Out_ uint32 *used)');
@@ -63,7 +72,9 @@ const keyboard = (code: number, scan: number, flags: number) => {
   return input;
 };
 const send = (...inputs: Buffer[]) => {
-  if (inputs.length) SendInput(inputs.length, Buffer.concat(inputs), size);
+  if (inputs.length && SendInput(inputs.length, Buffer.concat(inputs), size) !== inputs.length) {
+    throw new NeedsDesktop('Windows did not accept all input. Inspect the window for any partial result.');
+  }
 };
 
 const codes: Record<string, number> = {
@@ -140,10 +151,20 @@ export const device: Device = {
 export const foreground = () => Number(GetForegroundWindow());
 export const windowAt = ([x, y]: Point) => physical(() => Number(GetAncestor(WindowFromPoint({ x, y }), 2)));
 export const windowExists = (window: number) => Boolean(IsWindow(window));
+export const nonActivating = (window: number) => !!(GetWindowLongW(window, -20) & 0x08000000); // WS_EX_NOACTIVATE
 
 export function belongsTo(window: number, pid: number) {
   const owner = [0];
   return Boolean(GetWindowThreadProcessId(window, owner)) && owner[0] === pid;
+}
+
+/** GW_OWNER follows top-level dialogs, unlike child control ancestry. */
+export function ownedBy(window: number, parent: number, pid: number) {
+  for (let depth = 0; window && depth < 16 && belongsTo(window, pid); depth++) {
+    if (window === parent) return true;
+    window = Number(GetWindow(window, 4));
+  }
+  return false;
 }
 
 // Windows Graphics Capture omits the invisible resize border included by GetWindowRect.
@@ -183,14 +204,42 @@ export function desktopReachable() {
   return desktop !== 0;
 }
 
-function runsAsAdministrator(pid: number) {
+/** Human-readable identity for opaque process names. Never resolve a document
+ * title as a program, load its executable, or follow a network launch path. */
+export function productNames(pid: number): string[] {
   const handle = Number(OpenProcess(0x1000, false, pid));
-  if (!handle) return false;
+  if (!handle) return [];
+  try {
+    const bytes = Buffer.alloc(65536), size = [bytes.length / 2];
+    if (!QueryFullProcessImageNameW(handle, 0, bytes, size)) return [];
+    const path = bytes.toString('utf16le', 0, size[0]! * 2);
+    if (!/^[A-Z]:\\/i.test(path) || GetDriveTypeW(path.slice(0,3)) !== 3) return [];
+    const length = versionSize(path, null);
+    if (!length || length > 1024 * 1024) return [];
+    const data = Buffer.alloc(length);
+    if (!versionRead(path, 0, length, data)) return [];
+    const value = [null], count = [0];
+    if (!versionValue(data, '\\VarFileInfo\\Translation', value, count) || count[0]! < 4) return [];
+    const locale = koffi.decode.uint32(value[0]);
+    const table = ((locale & 0xffff) * 65536 + (locale >>> 16)).toString(16).padStart(8, '0');
+    const field = (name: string) => versionValue(data, '\\StringFileInfo\\' + table + '\\' + name, value, count) &&
+      count[0]! > 1 && count[0]! < 256 ? koffi.decode.string16(value[0], count[0]! - 1).replace(/[®™]/g,'').trim() : '';
+    const company = field('CompanyName').split(' ')[0];
+    const names = [field('FileDescription'), field('ProductName')].filter(Boolean);
+    return names.flatMap(name => company && name.startsWith(company + ' ') ? [name, name.slice(company.length + 1)] : [name]);
+  } catch { return []; } // Optional identity metadata must never prevent normal input.
+  finally { CloseHandle(handle); }
+}
+
+/** A title containing "Administrator" is not evidence of elevation. */
+export function processElevation(pid: number): boolean | undefined {
+  const handle = Number(OpenProcess(0x1000, false, pid));
+  if (!handle) return;
   const token = [0];
   try {
-    if (!OpenProcessToken(handle, 8, token)) return true;
+    if (!OpenProcessToken(handle, 8, token)) return;
     const value = [0];
-    GetTokenInformation(token[0], 20, value, 4, [0]);
+    if (!GetTokenInformation(token[0], 20, value, 4, [0])) return;
     return value[0] !== 0;
   } finally {
     if (token[0]) CloseHandle(token[0]);
@@ -198,12 +247,12 @@ function runsAsAdministrator(pid: number) {
   }
 }
 
-const privileged = runsAsAdministrator(process.pid);
+const privileged = processElevation(process.pid);
 
 /** Windows silently discards input from normal apps to administrator windows. */
 export function refusesInput(window: number) {
   if (privileged || !window) return false;
   const pid = [0];
   GetWindowThreadProcessId(window, pid);
-  return runsAsAdministrator(pid[0] ?? 0);
+  return !!pid[0] && (processElevation(pid[0]) ?? true);
 }

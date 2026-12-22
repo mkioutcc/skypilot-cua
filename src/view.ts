@@ -5,7 +5,7 @@ import type { Point, Rect, Size } from './contract.js';
 /** Average brightness per 8×8 pixel cell. Enough to tell whether part of a view changed. */
 export type Grid = { columns: number; rows: number; light: Uint8Array };
 /** screen is the area of the desktop, in physical pixels, that a whole-screen image covers. */
-export type Frame = Size & { data: string; mimeType: string; grid: Grid; screen?: Rect; controls?: Controls };
+export type Frame = Size & { data: string; mimeType: string; grid: Grid; screen?: Rect; window?: number; controls?: Controls };
 
 export const cell = 8;
 const visible = 9;
@@ -35,6 +35,35 @@ export const identical = (a: Grid, b: Grid) => !changedCells(a, b, undefined, 3)
 
 /** Clock, caret and small animations stay below this share of the view. */
 export const mostlySame = (a: Grid, b: Grid) => changedCells(a, b) <= a.columns * a.rows * 0.02;
+
+/** Only compare pixels that refer to the same surface and coordinate system. */
+export const sameView = (a: Frame, b: Frame) => a.window === b.window && a.width === b.width && a.height === b.height &&
+  a.screen?.x === b.screen?.x && a.screen?.y === b.screen?.y && a.screen?.width === b.screen?.width && a.screen?.height === b.screen?.height;
+
+/** Sample along the polyline, not its bounding box. Ignore isolated specks
+ * on long paths (e.g. a brush cursor). Endpoints also matter for drag/drop.
+ * This reports local change only, never what the change means. */
+export function dragEffect(before: Frame, after: Frame, path: Point[]) {
+  if (!sameView(before, after)) return 'different view';
+  const a = before.grid, b = after.grid;
+  if (!a.columns || a.columns !== b.columns || a.rows !== b.rows) return 'unavailable';
+  const track = new Set<number>();
+  for (let i = 1; i < path.length; i++) {
+    const [x, y] = path[i - 1]!, [u, v] = path[i]!;
+    const n = Math.max(1, Math.ceil(Math.hypot(u - x, v - y) * 2 / cell));
+    for (let k = 0; k <= n; k++) {
+      const col = Math.floor((x + (u - x) * k / n) / cell);
+      const row = Math.floor((y + (v - y) * k / n) / cell);
+      track.add(row * a.columns + col);
+    }
+  }
+  let changed = 0;
+  for (const i of track) if (Math.abs(a.light[i]! - b.light[i]!) > 3) changed++;
+  if (changed >= Math.max(1, Math.ceil(track.size / 8))) return 'path';
+  const near = (at: Point) => changedCells(a, b, { at, reach: 1 }, 4);
+  if (near(path[0]!) >= 2 && near(path.at(-1)!) >= 2) return 'endpoints';
+  return 'unchanged';
+}
 
 /** Reads an 8-bit PNG into brightness cells without keeping its pixels. */
 export function pngGrid(file: Buffer): Grid & { size: Size } {
