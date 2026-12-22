@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { withPanel } from './fixture.mjs';
+import { nextStep, withPanel } from './fixture.mjs';
 import { invoke, withMcp } from './client.mjs';
 import { complete, told, withRouter } from './router.mjs';
 
@@ -11,25 +11,26 @@ const json = (res, steps) => res.end(JSON.stringify(complete(steps)));
 const clicks = events => events.filter(e => e.startsWith('click '));
 
 test('one MCP connection finds the reopened app each time, without a PID or a prompt', windows, async () => {
-  let center;
-  await withRouter((res, n) => json(res, n % 2 === 1 ? click(center) : done), async (env, requests) => {
+  let panel;
+  await withRouter(res => json(res, [nextStep(panel, done[0])]), async (env, requests) => {
     await withMcp([], env, async (_client, call) => {
       assert.equal((await call('desktop_status')).structuredContent.phase, 'idle');
       for (const apps of [[{ app: 'SkyPilotFixture', title: 'disposable test' }], [{ app: 'SkyPilotFixture' }]]) {
-        await withPanel(async ({ mint, events }) => {
-          center = mint;
+        await withPanel(async shown => {
+          panel = shown;
+          const { events } = shown;
           const reply = await call('desktop_run', { goal: 'Click MINT', apps });
           assert.equal(reply.structuredContent?.kind, 'done', reply.content[0].text);
           assert.equal(reply.structuredContent.metrics.dispatched, 1);
           assert.equal(clicks(events).length, 1);
-          assert.match(events[1], /^click MINT /);
+          assert.match(clicks(events)[0], /^click MINT /);
           assert.ok(!events.includes('activated'), 'Background work must not take the focus.');
         });
       }
       const absent = await call('desktop_run', { goal: 'inspect', apps: [{ app: 'SkyPilotFixture', title: 'gone' }] });
       assert.equal(absent.isError, true);
       assert.match(absent.content[0].text, /No open window matches/);
-      assert.equal(requests.length, 4);
+      assert.ok(requests.length >= 4);
       for (const req of requests) assert.doesNotMatch(JSON.stringify(req.input.map(i => i.content[0])), /disposable test panel/i);
     });
   });
@@ -106,7 +107,7 @@ test('while a task waits for the model, others are refused; steer and stop reach
 
 test('a task longer than the client waits keeps running and hands over its result', windows, async () => {
   await withPanel(async ({ mint, events }) => {
-    await withRouter((res, n) => n === 1 ? setTimeout(() => json(res, click(mint)), 2500) : json(res, done), async env => {
+    await withRouter((res, n) => setTimeout(() => json(res, [nextStep({ mint, events }, done[0])]), n === 1 ? 2500 : 0), async env => {
       await withMcp(['--patience', '1'], env, async (_client, call) => {
         const early = await call('desktop_run', { goal: 'Click MINT', apps: [{ app: 'SkyPilotFixture' }] });
         assert.equal(early.structuredContent.kind, 'running');

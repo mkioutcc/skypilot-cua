@@ -6,6 +6,11 @@ import { once } from 'node:events';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 
+/**
+ * What a model that looks at the panel does next. SkyPilot asks again whenever the view changed, so counting requests is not enough.
+ */
+export const nextStep = ({ mint, events }, done) => events.some(e => e.startsWith('click ')) ? done : { click: [mint + 130, 250] };
+
 export async function withPanel(use) {
   if (process.platform !== 'win32') throw new Error('The live panel needs Windows.');
   const dir = await mkdtemp(join(tmpdir(), 'skypilot-trial-'));

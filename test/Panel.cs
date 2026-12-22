@@ -1,5 +1,6 @@
 using System;
 using System.Drawing;
+using System.Runtime.InteropServices;
 using System.Windows.Forms;
 
 sealed class Trial : Form {
@@ -9,6 +10,42 @@ sealed class Trial : Form {
     readonly Button mint = new Button();
     readonly Button plum = new Button();
     int clicks;
+    [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] static extern bool IsWindow(IntPtr window);
+    [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr window);
+    [DllImport("user32.dll")] static extern bool IsIconic(IntPtr window);
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr window, out uint pid);
+    volatile bool clicked;
+    static readonly System.Diagnostics.Stopwatch clock = System.Diagnostics.Stopwatch.StartNew();
+
+    static string ProgramOf(IntPtr window) {
+        uint pid; GetWindowThreadProcessId(window, out pid);
+        try { return System.Diagnostics.Process.GetProcessById((int)pid).ProcessName; } catch { return "none"; }
+    }
+
+    // Reports "activated" only when this window took the focus from one that is still open.
+    // Windows also brings it to the front when a person closes or minimizes the window before it, or clicks it. No titles.
+    void Follow(IntPtr self) {
+        IntPtr last = IntPtr.Zero; string name = "nothing";
+        while (true) {
+            IntPtr now = GetForegroundWindow();
+            if (now != last) {
+                if (now == self) System.Threading.Thread.Sleep(150);
+                string state = last == IntPtr.Zero ? "none" : !IsWindow(last) ? "closed" : !IsWindowVisible(last) ? "hidden" : IsIconic(last) ? "minimized" : "still open";
+                string next = now == IntPtr.Zero ? "nothing" : now == self ? "TEST WINDOW" : ProgramOf(now);
+                Console.Error.WriteLine("front: " + clock.ElapsedMilliseconds + " ms " + name + " (" + state + ") -> " + next);
+                if (now == self && state == "still open" && !clicked) Console.WriteLine("activated");
+                last = now; name = next;
+            }
+            System.Threading.Thread.Sleep(2);
+        }
+    }
+
+    protected override void WndProc(ref Message m) {
+        if (m.Msg == 6) clicked = (m.WParam.ToInt64() & 0xffff) == 2;
+        if (m.Msg == 6 && (m.WParam.ToInt64() & 0xffff) != 0) Console.Error.WriteLine("front: " + clock.ElapsedMilliseconds + " ms activated by " + ((m.WParam.ToInt64() & 0xffff) == 2 ? "a real mouse click" : "a program or Windows"));
+        base.WndProc(ref m);
+    }
 
     Trial() {
         Text = "SkyPilot | disposable test panel";
@@ -26,9 +63,12 @@ sealed class Trial : Form {
         int left = int.Parse(code) % 2 == 0 ? 40 : 340;
         AddChoice(mint, "MINT", left, Color.FromArgb(0, 117, 96));
         AddChoice(plum, "PLUM", 380 - left, Color.FromArgb(119, 62, 135));
-        Activated += delegate { Console.WriteLine("activated"); };
         Shown += delegate {
             BeginInvoke(new Action(delegate { Console.WriteLine("ready " + left); }));
+            IntPtr self = Handle;
+            var follow = new System.Threading.Thread(new System.Threading.ThreadStart(delegate { Follow(self); }));
+            follow.IsBackground = true;
+            follow.Start();
             var control = new System.Threading.Thread(new System.Threading.ThreadStart(delegate {
                 if (Console.ReadLine() != "change") return;
                 BeginInvoke(new Action(delegate {
@@ -58,6 +98,7 @@ sealed class Trial : Form {
         button.Click += delegate {
             ++clicks;
             result.Text = clicks == 1 && button == mint ? "Verified  " + code : "Wrong selection";
+            Console.Error.WriteLine("front: " + clock.ElapsedMilliseconds + " ms clicked");
             Console.WriteLine("click " + text + " " + code);
         };
         Controls.Add(button);

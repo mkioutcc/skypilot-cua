@@ -35,6 +35,7 @@ const problems: [RegExp, string][] = [
   [/Choose a vision model|Set \w+ in the host|No model is set up/, zh.noModel],
   [/Cua Driver is missing/, '找不到 Cua Driver。請先到 https://cua.ai/docs 安裝。'],
   [/driver/i, 'Cua Driver 沒有回應。請重新啟動 SkyPilot 再試。'],
+  [/administrator window/, 'Windows 不讓一般程式操作系統管理員視窗。請先把那個視窗最小化，再告訴我一次。'],
   [/locked|administrator prompt/, '螢幕已鎖定，或正顯示系統管理員確認視窗。處理後再告訴我一次。'],
   [/screen setup changed|screen image/, '目前取不到螢幕畫面。請確認螢幕已開啟，再試一次。'],
   [/no visible effect/, '操作後畫面沒有反應。程式可能忙碌中，或以系統管理員身分執行。'],

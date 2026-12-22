@@ -36,7 +36,10 @@ function answer(socket: Socket, handle: Handler) {
   const gone = new AbortController();
   socket.on('error', () => socket.destroy());
   socket.on('close', () => gone.abort());
-  createInterface({ input: socket }).once('line', line => {
+  const lines = createInterface({ input: socket });
+  // It repeats the errors of its input. A client that leaves early must not end the task of another one.
+  lines.on('error', () => socket.destroy());
+  lines.once('line', line => {
     void (async () => {
       let reply: unknown;
       try {

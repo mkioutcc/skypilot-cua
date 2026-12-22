@@ -118,6 +118,12 @@ export const device: Device = {
     GetLastInputInfo(info);
     return (Number(GetTickCount()) - info.dwTime) >>> 0;
   },
+  pressed() {
+    let any = false;
+    for (let code = 1; code < 255; code++) if (Number(GetAsyncKeyState(code)) & 0x8001) any = true;
+    return any;
+  },
+  focus: () => foreground(),
   escapeDown: () => (Number(GetAsyncKeyState(0x1b)) & 0x8000) !== 0,
 };
 
@@ -132,12 +138,12 @@ export function windowRect(window: number): Rect | undefined {
   });
 }
 
-/** Restores and activates a window. Windows may refuse unless recent input came from this process. */
 /** Shows a minimized window without activating it. */
 export function wake(window: number) {
   if (IsIconic(window)) ShowWindow(window, 4);
 }
 
+/** Restores and activates a window. Windows may refuse unless recent input came from this process. */
 export function raise(window: number) {
   if (IsIconic(window)) ShowWindow(window, 9);
   if (SetForegroundWindow(window) && foreground() === window) return true;

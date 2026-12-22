@@ -34,6 +34,7 @@ export type Body = { eye: Eye; hand: Hand; shell: Shell; apps: Apps };
 class ScreenView implements Surface {
   private seen?: Frame;
   private strokes = false;
+  private front = 0;
 
   constructor(private readonly body: Body, private readonly screen: Screen) {}
 
@@ -41,6 +42,7 @@ class ScreenView implements Surface {
     if (!this.body.shell.reachable()) throw new AgentError('The screen is locked or shows an administrator prompt. Unlock it, then ask again.');
     this.seen = await this.body.eye.shoot(this.screen, settle, signal);
     this.strokes = false;
+    this.front = this.body.shell.foreground();
     return this.seen;
   }
 
@@ -52,7 +54,9 @@ class ScreenView implements Surface {
     const { seen, screen: { area }, body: { eye, hand, shell } } = this;
     if (!seen) throw new Changed('No view yet.');
     if (!shell.reachable()) throw new AgentError('The screen was locked or shows an administrator prompt.');
-    if (await hand.yield(signal)) throw new Changed('The user was using the computer.');
+    await hand.yield(signal);
+    // Moving the mouse changes nothing. Keys must not end up in a window the user switched to.
+    if (hand.touched && shell.foreground() !== this.front) throw new Changed('The user switched to another window.');
     const place = ([x, y]: Point): Point => [
       Math.min(area.x + area.width - 1, Math.round(area.x + (x + 0.5) * area.width / seen.width - 0.5)),
       Math.min(area.y + area.height - 1, Math.round(area.y + (y + 0.5) * area.height / seen.height - 0.5)),
@@ -64,7 +68,10 @@ class ScreenView implements Surface {
     const now = await eye.grid(this.screen);
     if (target && !continues && targetMoved(seen.grid, now, target)) throw new Changed('The screen changed at the target.');
     await shell.shield(async () => {
-      if (shell.refusesInput(target ? shell.windowAt(place(target)) : shell.foreground())) {
+      const front = shell.foreground();
+      const aim = target ? shell.windowAt(place(target)) : front;
+      if (aim !== front && shell.refusesInput(front)) shell.raise(aim);
+      if (shell.refusesInput(aim)) {
         throw new StepError('That window runs as administrator, so Windows blocks input to it. Tell the user if there is no other way.');
       }
       switch (step.kind) {
@@ -84,6 +91,7 @@ class ScreenView implements Surface {
         }
       }
     });
+    this.front = shell.foreground();
   }
 }
 
@@ -110,7 +118,7 @@ export class DesktopWorld implements World {
   }
 
   async open(app: string, fresh: boolean, signal: AbortSignal) {
-    const { shell, apps } = this.body;
+    const { shell, apps, hand } = this.body;
     const before = shell.foreground();
     if (isAddress(app) || isFile(app)) {
       await shell.external(app);
@@ -118,6 +126,7 @@ export class DesktopWorld implements World {
     } else {
       const window = await apps.show(app, { goal: this.goal, fresh, launch: true }, signal);
       if (!shell.raise(window.window_id)) await apps.driver.call('bring_to_front', { pid: window.pid, window_id: window.window_id }, signal);
+      hand.own();
       // A new window can take a moment to receive its final place.
       for (let i = 0; i < 20 && shell.foreground() !== window.window_id; i++) await delay(50, undefined, { signal });
     }

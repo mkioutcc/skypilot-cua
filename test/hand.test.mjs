@@ -5,10 +5,11 @@ import { doubleEscape, Hand } from '../dist/hand.js';
 
 /** Records input. The user can grab the pointer or press keys at any time. */
 function machine() {
-  const m = { at: [100, 100], log: [], touchedAt: -1e9, down: new Set() };
+  const m = { at: [100, 100], log: [], touchedAt: -1e9, down: new Set(), keyDown: false, front: 1 };
   const touch = () => { m.touchedAt = performance.now(); };
   m.grab = to => { m.at = to; touch(); };
-  m.press = touch;
+  m.press = () => { m.keyDown = true; touch(); };
+  m.noise = touch;
   m.device = {
     cursor: () => m.at, move: to => { m.at = to; m.log.push(['move', ...to]); touch(); },
     button: (button, down) => { down ? m.down.add(button) : m.down.delete(button); m.log.push([button, down]); touch(); },
@@ -16,6 +17,7 @@ function machine() {
     key: (name, down) => { down ? m.down.add(name) : m.down.delete(name); m.log.push([name, down]); touch(); },
     text: text => { m.log.push(['text', text]); touch(); },
     idle: () => performance.now() - m.touchedAt, escapeDown: () => false,
+    pressed: () => { const any = m.keyDown; m.keyDown = false; return any; }, focus: () => m.front,
   };
   return m;
 }
@@ -99,4 +101,59 @@ test('Esc twice within a second stops once; a held, slow or own Esc does not', (
   assert.equal(presses([0, true], [60, false], [1300, true]), 0, 'too slow');
   assert.equal(presses([0, true, true], [60, false], [300, true, true], [360, false]), 0, 'pressed by SkyPilot');
   assert.equal(presses([0, true], [60, false], [300, true], [360, false], [600, true]), 1, 'a third press is not another stop');
+});
+
+test('a mouse moved earlier, or a noisy sensor, does not hold anything up', async () => {
+  const m = machine();
+  const states = [];
+  const hand = new Hand(m.device, paused => states.push(paused));
+  hand.pace = 'fast';
+  await hand.click([200, 200], signal());
+  await delay(80);
+  m.grab([700, 90]);
+  await delay(950);
+  assert.equal(await hand.yield(signal()), false, 'The user stopped long ago.');
+  await hand.type('dir', signal());
+  await hand.key({ hold: [], key: 'enter' }, signal());
+  assert.deepEqual(m.log.slice(-3), [['text', 'dir'], ['enter', true], ['enter', false]]);
+  await delay(80);
+  const noise = setInterval(() => { m.at = [m.at[0] + (Math.random() < 0.5 ? 1 : -1), m.at[1]]; m.noise(); }, 15);
+  const begin = performance.now();
+  assert.equal(await hand.yield(signal()), false);
+  clearInterval(noise);
+  assert.ok(performance.now() - begin < 400);
+  assert.deepEqual(states, []);
+});
+
+test('moving the mouse does not break off typing, another window in front does', async () => {
+  const m = machine();
+  const hand = new Hand(m.device);
+  const moving = setInterval(() => m.grab([m.at[0] + 40, 300]), 20);
+  await hand.type('appcmd list app > list.txt\n', signal());
+  clearInterval(moving);
+  assert.equal(m.log.filter(e => e[0] === 'text').map(e => e[1]).join(''), 'appcmd list app > list.txt');
+  assert.deepEqual(m.log.at(-1), ['enter', false], 'Enter must follow the command.');
+  const typing = hand.type('x'.repeat(400), signal());
+  await delay(120);
+  m.front = 2;
+  await assert.rejects(typing, /Another window took the keyboard/);
+});
+
+test('a pointer that arrives late is not mistaken for the user', async () => {
+  const m = machine();
+  const { move } = m.device;
+  m.device.move = to => { setTimeout(() => move(to), 70); };
+  const hand = new Hand(m.device);
+  await hand.drag([[10, 10], [300, 200], [500, 40]], signal());
+  await delay(90);
+  assert.deepEqual(m.at, [500, 40]);
+});
+
+test('input that Windows discards is reported as such, not as the user', async () => {
+  const m = machine();
+  Object.assign(m.device, { move() {}, key() {}, text() {} });
+  const hand = new Hand(m.device);
+  await assert.rejects(hand.click([600, 400], signal()), /administrator window/);
+  await assert.rejects(hand.type('dir', signal()), /administrator window/);
+  await assert.rejects(hand.key({ hold: [], key: 'enter' }, signal()), /administrator window/);
 });

@@ -1,5 +1,5 @@
 import koffi from 'koffi';
-export { device } from '../dist/win32.js';
+import { device } from '../dist/win32.js';
 
 const user = koffi.load('user32.dll');
 const FindWindowExW = user.func('intptr_t FindWindowExW(intptr_t, intptr_t, str16, str16)');
@@ -8,6 +8,7 @@ const GetWindowLongW = user.func('int GetWindowLongW(intptr_t, int)');
 const IsWindowVisible = user.func('bool IsWindowVisible(intptr_t)');
 
 const ShowWindow = user.func('bool ShowWindow(intptr_t, int)');
+const GetWindowRect = user.func('bool GetWindowRect(intptr_t, _Out_ int32_t *)');
 const IsIconic = user.func('bool IsIconic(intptr_t)');
 
 function find(pid, matches) {
@@ -17,6 +18,13 @@ function find(pid, matches) {
     if (owner[0] === pid && IsWindowVisible(window) && matches(window)) return window;
   }
   throw new Error('No such window.');
+}
+/** Whether the real pointer is on a button of the test window. People may move it anywhere else during a test. */
+export function pointerOn(pid, { x, y, width, height }) {
+  const r = [0, 0, 0, 0];
+  GetWindowRect(find(pid, () => true), r);
+  const [px, py] = device.cursor();
+  return px >= r[0] + x && px <= r[0] + x + width && py >= r[1] + y && py <= r[1] + y + height + 40;
 }
 /** Minimizes the window of a process the way the user would, without activating another one. */
 export function minimize(pid) {

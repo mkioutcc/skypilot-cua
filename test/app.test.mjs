@@ -8,8 +8,8 @@ import { homedir, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { installedApp } from '../dist/host.js';
-import { device, minimize, ownWindow } from './screen.mjs';
-import { withPanel } from './fixture.mjs';
+import { minimize, ownWindow, pointerOn } from './screen.mjs';
+import { nextStep, withPanel } from './fixture.mjs';
 import { invoke, withMcp } from './client.mjs';
 import { stream, told, withRouter } from './router.mjs';
 
@@ -57,7 +57,8 @@ async function withApp(reply, use, { switches = [], settings = {}, model = true 
       await use({ env: { ...own, pid: app.pid }, requests, dir, ...views });
       await invoke(['app', '--quit'], own);
       await until(async () => app.exitCode !== null, 'a clean exit', 8000);
-      assert.equal(existsSync(join(dir, 'app.log')), false, 'The app logged a problem.');
+      const log = await readFile(join(dir, 'app.log'), 'utf8').catch(() => '');
+      assert.equal(log, '', 'The app logged a problem.');
     });
   } finally {
     if (app && app.exitCode === null) execFileSync('taskkill', ['/pid', String(app.pid), '/t', '/f'], { stdio: 'ignore' });
@@ -95,12 +96,30 @@ test('an agent question is answered with marks at the right place on the visible
   });
 });
 
+test('marks of an earlier request stay for a follow-up question and go once the next request does something', options, async () => {
+  const marks = [[{ box: [100, 100, 300, 200], label: '你的 IP' }, { say: '在這裡。' }, { done: '已標出。' }], [{ done: '那是內部位址。' }], [{ circle: [400, 300, 600, 400], label: '新的' }, { done: '好了。' }]];
+  await withApp((res, n) => stream(res, marks[n - 1]), async ({ env, bar, evaluate }) => {
+    const labels = async () => (await evaluate('overlay', `[...document.querySelectorAll('.mark')].map(m => m.querySelector('.label')?.textContent ?? '')`)).flat().join();
+    const ask = async (words, answer) => {
+      await bar(`(() => { const i = document.getElementById('input'); i.value = ${JSON.stringify(words)}; i.dispatchEvent(new Event('input')); document.getElementById('form').requestSubmit(); })()`);
+      await until(async () => (await bar(`document.getElementById('lines').textContent`)).includes(answer), answer);
+    };
+    await invoke(['app'], env);
+    await ask('我的 IP 在哪裡？', '已標出。');
+    await until(async () => await labels() === '你的 IP', 'the first mark');
+    await ask('那是什麼？', '那是內部位址。');
+    assert.equal(await labels(), '你的 IP');
+    await ask('圈出另一個', '好了。');
+    await until(async () => await labels() === '新的', 'only the new mark');
+  });
+});
+
 test('background work on a named app runs inside the app, and others wait their turn', options, async () => {
   await withPanel(async ({ mint, events }) => {
     let release;
     await withApp(async (res, n) => {
       if (n === 1) await new Promise(ok => { release = ok; });
-      stream(res, n === 1 ? [{ click: [mint + 130, 250] }] : [{ done: 'ok', proof: 'Verified' }]);
+      stream(res, [nextStep({ mint, events }, { done: 'ok', proof: 'Verified' })]);
     }, async ({ env, bar }) => {
       await withMcp([], env, async (_client, call) => {
         const pending = call('desktop_run', { goal: 'Click MINT', apps: [{ app: 'SkyPilotFixture' }] });
@@ -139,8 +158,8 @@ test('typed requests, stop, and a missing model all answer in the bar', options,
 });
 
 test('collapsed, the bar stays above everything and still takes requests; a named app is used without the mouse', options, async () => {
-  await withPanel(async ({ mint, events }) => {
-    await withApp((res, n) => stream(res, n === 1 ? [{ click: [mint + 130, 250] }] : [{ done: '按好了。', proof: 'Verified' }]), async ({ env, bar }) => {
+  await withPanel(async ({ pid, mint, events }) => {
+    await withApp(res => stream(res, [nextStep({ mint, events }, { done: '按好了。', proof: 'Verified' })]), async ({ env, bar }) => {
       const feed = `getComputedStyle(document.getElementById('feed')).visibility`;
       const compact = `document.getElementById('card').classList.contains('compact')`;
       const onScreen = async () => ownWindow(env.pid);
@@ -151,13 +170,12 @@ test('collapsed, the bar stays above everything and still takes requests; a name
       await bar(`document.getElementById('hide').click()`);
       await until(async () => await bar(compact), 'the small row');
       assert.deepEqual(await onScreen(), { visible: true, topmost: true });
-      const cursor = device.cursor();
       await bar(`(() => { const i = document.getElementById('input'); i.value = '在 SkyPilotFixture 按 MINT'; i.dispatchEvent(new Event('input')); document.getElementById('form').requestSubmit(); })()`);
       await until(async () => (await bar(`document.getElementById('lines').innerText`)).includes('按好了。'), 'the answer');
       assert.equal(await bar(feed), 'visible', 'The answer shows below the row.');
       assert.equal(events.filter(e => e.startsWith('click MINT')).length, 1);
       assert.ok(!events.includes('activated'), 'The app stays in the background.');
-      assert.deepEqual(device.cursor(), cursor, 'The mouse stays with the user.');
+      assert.equal(pointerOn(pid, { x: mint, y: 150, width: 260, height: 145 }), false, 'The mouse stays with the user.');
       // While the real mouse rests on the bar, the answer stays readable on purpose.
       await until(async () => await bar(feed) === 'hidden' || await bar(`document.getElementById('card').matches(':hover')`), 'the answer to fade', 12000);
       assert.deepEqual(await onScreen(), { visible: true, topmost: true });
@@ -167,17 +185,16 @@ test('collapsed, the bar stays above everything and still takes requests; a name
 
 test('a minimized app is brought back and used without taking the mouse or the keyboard', options, async () => {
   await withPanel(async ({ pid, mint, events }) => {
-    await withApp((res, n) => stream(res, n === 1 ? [{ click: [mint + 130, 250] }] : [{ done: '按好了。', proof: 'Verified' }]), async ({ env, bar }) => {
+    await withApp(res => stream(res, [nextStep({ mint, events }, { done: '按好了。', proof: 'Verified' })]), async ({ env, bar }) => {
       const minimized = minimize(pid);
       assert.equal(minimized(), true);
       events.length = 0;
-      const cursor = device.cursor();
       await bar(`(() => { const i = document.getElementById('input'); i.value = '在 SkyPilotFixture 按 MINT'; i.dispatchEvent(new Event('input')); document.getElementById('form').requestSubmit(); })()`);
       await until(async () => (await bar(`document.getElementById('lines').textContent`)).includes('按好了。'), 'the answer');
       assert.equal(minimized(), false);
       assert.equal(events.filter(e => e.startsWith('click MINT')).length, 1);
       assert.ok(!events.includes('activated'));
-      assert.deepEqual(device.cursor(), cursor);
+      assert.equal(pointerOn(pid, { x: mint, y: 150, width: 260, height: 145 }), false);
     });
   });
 });

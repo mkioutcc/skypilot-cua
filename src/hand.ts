@@ -1,5 +1,5 @@
 import { setTimeout as delay } from 'node:timers/promises';
-import type { Chord, Modifier, Point } from './contract.js';
+import { StepError, type Chord, type Modifier, type Point } from './contract.js';
 import { Changed } from './world.js';
 
 export type Pace = 'deliberate' | 'balanced' | 'fast';
@@ -15,6 +15,10 @@ export interface Device {
   text(text: string): void;
   /** Milliseconds since the last input of any origin. */
   idle(): number;
+  /** Whether any key or button went down since the last call. */
+  pressed(): boolean;
+  /** The window that has the keyboard. */
+  focus(): number;
   escapeDown(): boolean;
 }
 
@@ -29,6 +33,7 @@ const ease = (t: number) => t < 0.5 ? 4 * t ** 3 : 1 - (-2 * t + 2) ** 3 / 2;
 const distance = (a: Point, b: Point) => Math.hypot(a[0] - b[0], a[1] - b[1]);
 const tolerance = 5;
 const quiet = 900;
+const discarded = 'Windows discarded the input. This happens while an administrator window is in front. Use open to bring the app you need to the front, or ask the user to minimize the administrator window.';
 
 /**
  * Moves the real pointer and keyboard, and always gives way to the user:
@@ -38,6 +43,8 @@ export class Hand {
   private readonly heldKeys = new Set<string>();
   private readonly heldButtons = new Set<Button>();
   private left?: Point;
+  /** Where our own moves led lately. A pointer found here is late, not taken. */
+  private trail: Point[] = [];
   private sentAt = 0;
   private escapeAt = 0;
   pace: Pace = 'balanced';
@@ -53,17 +60,33 @@ export class Hand {
     this.sentAt = performance.now();
   }
 
-  private userActive() {
-    if (this.left && distance(this.device.cursor(), this.left) > tolerance) return true;
-    // Input that is newer than ours can only be the user's. The margin covers queueing.
-    const sinceOurs = performance.now() - this.sentAt;
-    const idle = this.device.idle();
-    return idle < quiet && idle < sinceOurs - 60;
+  /** Whether anything but our own steps produced input since the last one. The margin covers queueing. */
+  get touched() {
+    return this.device.idle() < performance.now() - this.sentAt - 60;
   }
 
-  /** Waits until the user leaves mouse and keyboard alone. Returns whether it had to wait. */
+  /** Input that other parts of SkyPilot caused, such as bringing a window to the front. */
+  own() {
+    this.device.pressed();
+    this.left = this.device.cursor();
+    this.sent();
+  }
+
+  /** Sensors and other programs produce input all the time. Only a pointer that travels or a pressed key is the user. */
+  private async userActive(signal: AbortSignal) {
+    if (!this.touched || this.device.idle() >= quiet) return false;
+    if (this.device.pressed()) return true;
+    const from = this.device.cursor();
+    for (let i = 0; i < 6; i++) {
+      await delay(25, undefined, { signal });
+      if (distance(this.device.cursor(), from) > tolerance || this.device.pressed()) return true;
+    }
+    return false;
+  }
+
+  /** Waits while the user is busy with mouse or keyboard. Returns whether it had to wait. */
   async yield(signal: AbortSignal) {
-    if (!this.userActive()) return false;
+    if (!await this.userActive(signal)) return false;
     this.paused(true);
     try {
       let last = this.device.cursor();
@@ -71,10 +94,11 @@ export class Hand {
       while (performance.now() - calm < quiet) {
         await delay(50, undefined, { signal });
         const now = this.device.cursor();
-        if (distance(now, last) > 1 || this.device.idle() < 60) calm = performance.now();
-        last = now;
+        if (distance(now, last) > tolerance || this.device.pressed()) {
+          calm = performance.now();
+          last = now;
+        }
       }
-      this.left = last;
       return true;
     } finally {
       this.paused(false);
@@ -83,24 +107,39 @@ export class Hand {
 
   private place(to: Point) {
     this.device.move(to);
+    this.trail = [...this.trail.slice(-23), to];
     this.left = to;
     this.sent();
   }
 
-  private guard(signal: AbortSignal) {
+  private async guard(signal: AbortSignal) {
     signal.throwIfAborted();
-    if (this.left && distance(this.device.cursor(), this.left) > tolerance) throw new Changed('The user took the pointer.');
+    for (let i = 0; this.left && distance(this.device.cursor(), this.left) > tolerance; i++) {
+      const at = this.device.cursor();
+      if (!this.trail.some(point => distance(point, at) <= tolerance)) throw new Changed('The user took the pointer.');
+      if (i === 20) throw new StepError(discarded);
+      await delay(10, undefined, { signal });
+    }
+  }
+
+  /** Accepted keys count as input of this computer. Discarded ones leave no trace. */
+  private async arrived() {
+    for (let i = 0; this.device.idle() > performance.now() - this.sentAt + 100; i++) {
+      if (i === 15) throw new StepError(discarded);
+      await delay(10);
+    }
   }
 
   private async glide(to: Point, signal: AbortSignal) {
     const from = this.device.cursor();
     this.left = from;
+    this.trail = [from];
     const time = paces[this.pace].glide * Math.min(1, 0.35 + distance(from, to) / 900);
     const start = performance.now();
     while (true) {
       const t = time ? Math.min(1, (performance.now() - start) / time) : 1;
       const k = ease(t);
-      this.guard(signal);
+      await this.guard(signal);
       this.place([Math.round(from[0] + (to[0] - from[0]) * k), Math.round(from[1] + (to[1] - from[1]) * k)]);
       if (t === 1) break;
       await delay(8, undefined, { signal });
@@ -148,8 +187,10 @@ export class Hand {
     }
   }
 
-  private rest(signal: AbortSignal) {
-    return delay(paces[this.pace].rest, undefined, { signal });
+  private async rest(signal: AbortSignal) {
+    await delay(paces[this.pace].rest, undefined, { signal });
+    // Our own keys must not look like the user's later.
+    this.device.pressed();
   }
 
   async click(at: Point, signal: AbortSignal, { button = 'left', count = 1, hold = [] }: { button?: Button; count?: 1 | 2; hold?: Modifier[] } = {}) {
@@ -157,7 +198,7 @@ export class Hand {
     await this.holding(hold, async () => {
       for (let i = 0; i < count; i++) {
         if (i) await delay(60, undefined, { signal });
-        this.guard(signal);
+        await this.guard(signal);
         this.press(button);
         await delay(24);
         this.lift(button);
@@ -185,7 +226,7 @@ export class Hand {
         const length = distance(from, to);
         const pieces = Math.max(1, Math.ceil(length / paces[this.pace].stroke));
         for (let i = 1; i <= pieces; i++) {
-          this.guard(signal);
+          await this.guard(signal);
           this.place([Math.round(from[0] + (to[0] - from[0]) * i / pieces), Math.round(from[1] + (to[1] - from[1]) * i / pieces)]);
           await delay(8, undefined, { signal });
         }
@@ -200,7 +241,7 @@ export class Hand {
     await this.glide(at, signal);
     const sign = direction === 'up' || direction === 'right' ? 1 : -1;
     for (let i = 0; i < amount; i++) {
-      this.guard(signal);
+      await this.guard(signal);
       this.device.wheel(sign * 120, direction === 'left' || direction === 'right');
       this.sent();
       await delay(14, undefined, { signal });
@@ -215,11 +256,15 @@ export class Hand {
       else {
         // Whole code points only, so emoji and rare characters stay intact.
         const letters = Array.from(part);
+        const focus = this.device.focus();
         for (let i = 0; i < letters.length; i += chunk) {
-          this.guard(signal);
+          signal.throwIfAborted();
+          // A moving mouse does no harm to typing. Another window in front does.
+          if (this.device.focus() !== focus) throw new Changed('Another window took the keyboard while text was typed. Part of the text may have arrived.');
           this.device.text(letters.slice(i, i + chunk).join(''));
           this.sent();
           await delay(gap, undefined, { signal });
+          if (!i) await this.arrived();
         }
       }
     }
@@ -227,11 +272,12 @@ export class Hand {
   }
 
   private async tap({ hold, key }: Chord, signal: AbortSignal) {
-    this.guard(signal);
+    signal.throwIfAborted();
     await this.holding(hold, async () => {
       this.down(key);
       await delay(18);
       this.up(key);
+      await this.arrived();
     });
     await delay(10, undefined, { signal });
   }

@@ -270,7 +270,7 @@ export class Session {
         signal.throwIfAborted();
         if (stale.signal.aborted) this.turns--;
         else if (revision.aborted) fact = acted ? 'New words from the user. Your remaining steps were not sent.' : '';
-        else if (error instanceof Changed) fact = `${error.message} That step and the ones after it were not sent.`;
+        else if (error instanceof Changed) fact = `${error.message} The remaining steps were not sent. Look at the new image before you repeat any of them.`;
         else if (error instanceof NeedsDesktop) escalate = error.message;
         else if (error instanceof StepError) {
           if (++confused > 3) throw new AgentError(`The model could not continue: ${error.message}`);

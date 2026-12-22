@@ -40,6 +40,7 @@ export class Conductor {
   private approve?: () => void;
   private task?: { text: string; from?: string };
   private halo?: NodeJS.Timeout;
+  private oldMarks = false;
 
   constructor(private readonly setup: Setup) {
     this.eye = new LiveEye(() => this.lastUserWindow());
@@ -78,7 +79,9 @@ export class Conductor {
 
   private shell(): Shell {
     return {
-      reachable: desktopReachable, windowAt, foreground, refusesInput, area: windowRect, raise,
+      reachable: desktopReachable, windowAt, refusesInput,
+      foreground: () => this.ours(foreground()) ? this.lastUserWindow() : foreground(),
+      area: windowRect, raise,
       external: async target => {
         if (/^[a-z]:[\\/]|^\\\\/i.test(target)) {
           const problem = await system.openPath(target);
@@ -107,18 +110,29 @@ export class Conductor {
     this.setup.bar.send({ type: 'mood', mood, busy: this.busy, task: this.task?.text, from: this.task?.from });
   }
 
+  /** Marks explain one answer. They stay for follow-up questions and go once the next request does something. */
+  private clearOldMarks() {
+    if (!this.oldMarks) return;
+    this.oldMarks = false;
+    this.setup.overlay.erase();
+  }
+
   private stage(): Stage {
     const { bar, overlay } = this.setup;
     return {
       phase: phase => {
         if (phase === 'closing') return;
+        if (phase === 'acting') this.clearOldMarks();
         this.feel(phase === 'acting' || phase === 'listening' || phase === 'reviewing' ? phase : phase === 'paused' ? 'paused' : 'thinking');
       },
       show: (step, frame) => {
         if (step.kind === 'say') bar.send({ type: 'say', kind: 'reply', text: step.text });
         else if (step.kind === 'clear') overlay.erase();
         else if (step.kind === 'style') this.setup.restyle(step);
-        else overlay.draw(step satisfies Mark, frame);
+        else {
+          this.clearOldMarks();
+          overlay.draw(step satisfies Mark, frame);
+        }
       },
       review: async (text, signal) => {
         const ms = 4000;
@@ -161,6 +175,7 @@ export class Conductor {
     this.lastUserWindow();
     this.hand.pace = pace;
     this.task = { text: request.goal, from: request.from };
+    this.oldMarks = true;
     const session = new Session(
       { model: this.setup.model, execute: !request.plan, instructions, maxTurns: 120, timeoutMs: 30 * 60000 }, request.goal,
       { stage: this.stage(), talk, speaking: request.speaking });
