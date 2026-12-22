@@ -3,7 +3,8 @@ import { appendFileSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
-import { loadModel, responsesUrl, type ModelConfig } from '../config.js';
+import { loadModel, responsesUrl } from '../config.js';
+import { desktopModel } from './provider.js';
 import { hold } from '../control.js';
 import { AgentError } from '../contract.js';
 import { manageMemory } from '../memory.js';
@@ -69,12 +70,7 @@ async function begin(background: boolean) {
     preferences = { ...preferences, ...values };
     savePreferences(preferences);
   };
-  const model = async (): Promise<ModelConfig> => {
-    const { name, baseUrl, key } = preferences.model;
-    const own = key ? { url: responsesUrl(baseUrl || 'https://api.openai.com/v1'), model: name, apiKey: safeStorage.decryptString(Buffer.from(key, 'base64')) } : await loadModel(name ? { model: name } : {});
-    if (!own.model) throw new AgentError(text.noModel);
-    return preferences.speed === 'fastest' ? { ...own, priority: true, effort: 'low' } : own;
-  };
+  const model = () => desktopModel(preferences, text.noModel);
 
   const overlay = new Overlay(preferences.note, count => bar.send({ type: 'marks', count }));
   const bar = new Bar(preferences.corner, corner => update({ corner }));

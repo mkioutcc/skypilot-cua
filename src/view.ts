@@ -1,10 +1,11 @@
+import type { Controls } from './controls.js';
 import { inflateSync } from 'node:zlib';
 import type { Point, Rect, Size } from './contract.js';
 
 /** Average brightness per 8×8 pixel cell. Enough to tell whether part of a view changed. */
 export type Grid = { columns: number; rows: number; light: Uint8Array };
 /** screen is the area of the desktop, in physical pixels, that a whole-screen image covers. */
-export type Frame = Size & { data: string; mimeType: string; grid: Grid; screen?: Rect };
+export type Frame = Size & { data: string; mimeType: string; grid: Grid; screen?: Rect; controls?: Controls };
 
 export const cell = 8;
 const visible = 9;

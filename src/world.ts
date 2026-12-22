@@ -1,4 +1,5 @@
 import type { Guidance, Input } from './contract.js';
+import type { Control } from './controls.js';
 import type { NavigationMap } from './navigation.js';
 import type { Frame, Grid } from './view.js';
 
@@ -17,10 +18,12 @@ export interface Surface {
   observe(signal: AbortSignal, settle?: boolean): Promise<Frame>;
   /** A bounded, local-only UIA read, when bound to one named background window. */
   navigation?(frame: Frame, signal: AbortSignal): Promise<NavigationMap | undefined>;
+  native?(frame: Frame, signal: AbortSignal): Promise<string | undefined>;
+  counters?(): { captures: number; reusedFrames: number; accessibilityMs: number; decodeMs: number };
   /** How the view looks right now, without a new image for the model. */
   peek(signal: AbortSignal): Promise<Grid>;
   /** Throws Changed if the target no longer looks like it did in that frame. */
-  perform(step: Input, signal: AbortSignal, learned?: boolean): Promise<void>;
+  perform(step: Input, signal: AbortSignal, learned?: boolean, target?: Control, receipt?: AbortSignal): Promise<void>;
   /** Optional, scoped to the already selected window. No step means re-observe only. */
   assist?: (signal: AbortSignal, step?: Input) => Promise<Frame | undefined>;
 }

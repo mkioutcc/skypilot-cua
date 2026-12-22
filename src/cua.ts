@@ -7,6 +7,8 @@ import { ResourceUpdatedNotificationSchema } from '@modelcontextprotocol/sdk/typ
 import { imageSize } from 'image-size';
 import { z } from 'zod';
 import { AgentError, pidSchema, type Input, type Point } from './contract.js';
+import { setTimeout as delay } from 'node:timers/promises';
+import { center, controls, sameControl, type Control } from './controls.js';
 import { navigationMap } from './navigation.js';
 import { version } from './version.js';
 import { identical, pngGrid, targetMoved, type Frame } from './view.js';
@@ -134,11 +136,12 @@ function translate(step: Input): Action[] {
     case 'scroll': return [{ scroll: { x: step.at[0], y: step.at[1], direction: step.direction, amount: step.amount } }];
     case 'type': return typing(step.text, step.at);
     case 'key': {
-      const { hold, key } = step.chord;
-      const shortcut = shortcuts[[...hold, key].join('+')];
-      if (shortcut) return [{ shortcut }];
-      if (hold.length || !plainKeys.has(key)) throw new Unsent(`The key ${[...hold, key].join('+')} needs the visible desktop.`);
-      return [{ key }];
+      return [step.chord, ...step.following ?? []].map(({ hold, key }) => {
+        const shortcut = shortcuts[[...hold, key].join('+')];
+        if (shortcut) return { shortcut };
+        if (hold.length || !plainKeys.has(key)) throw new Unsent(`The key ${[...hold, key].join('+')} needs the visible desktop.`);
+        return { key };
+      });
     }
     case 'drag': {
       return step.path.slice(1).map((to, i) => ({ drag: [...step.path[i] ?? to, ...to] }));
@@ -146,12 +149,22 @@ function translate(step: Input): Action[] {
   }
 }
 
+// Driver view numbers restart on every connection. Never resolve a ref from a
+// different app (or a previous request) against a coincidentally equal view number.
+let snapshotSerial = 0;
 type LiveFrame = Frame & { view: number; window: number };
 
 /** One app window, controlled in the background through Cua's live view. */
 export class LiveWindow implements Surface {
   private readonly client = new Client({ name: 'skypilot-cua', version });
   private dirty = false;
+  private readonly totals = { captures: 0, reusedFrames: 0, accessibilityMs: 0, decodeMs: 0 };
+  private responseMs = 80;
+  private updates = 0;
+  private receiptVersion = -1;
+  private readonly refused = new Set<string>();
+
+  counters() { return { ...this.totals }; }
   private current?: LiveFrame;
   private seen?: LiveFrame;
 
@@ -172,7 +185,7 @@ export class LiveWindow implements Surface {
       };
     }
     this.client.setNotificationHandler(ResourceUpdatedNotificationSchema, event => {
-      if (event.params.uri === preview.uri) this.dirty = true;
+      if (event.params.uri === preview.uri) { this.dirty = true; this.updates++; }
     });
   }
 
@@ -196,46 +209,126 @@ export class LiveWindow implements Surface {
     }
   }
 
-  async observe(signal: AbortSignal, settle = false) {
-    if (!this.current && this.options.window !== undefined) this.seen = await this.capture({ window: this.options.window }, signal);
-    else {
-      // Many apps answer only after a moment. Once something moved, a short calm is enough.
-      const answered = this.current && this.seen && !identical(this.seen.grid, this.current.grid);
-      this.seen = await this.capture(settle ? { wait_for: 'change', wait_ms: answered ? 160 : 700 } : {}, signal);
-      for (let i = 0; settle && this.dirty && i < 4; i++) this.seen = await this.capture({ wait_for: 'change', wait_ms: 200 }, signal);
-    }
-    return this.seen;
-  }
-
-  async navigation(frame: Frame, signal: AbortSignal) {
+  /** Start the bounded accessibility walk while Windows is producing pixels. The first
+   * capture may cost hundreds of milliseconds; an unavailable tree is never a blocker. */
+  private async tree(signal: AbortSignal) {
     const { pid, window, foreground, driver } = this.options;
-    if (foreground || !driver || !window || this.seen !== frame || this.seen.window !== window) return;
+    if (foreground || !driver || !window || process.platform !== 'win32') return;
+    const start = performance.now();
     try {
       const result = await driver.call('get_window_state', {
-        pid, window_id: window, include_screenshot: false, tree_format: 'elements', max_elements: 250, timeout_ms: 250,
-      }, signal, 800);
-      if (!result.isError) return navigationMap(result.structuredContent, pid, window, frame);
-    } catch { signal.throwIfAborted(); } // No UIA, incomplete tree or older driver: use vision.
+        pid, window_id: window, include_screenshot: false, tree_format: 'elements', max_elements: 250, timeout_ms: 180,
+      }, signal, 320);
+      if (!result.isError) return result.structuredContent;
+    } catch { /* The image-only path also supports older drivers. */ }
+    finally { this.totals.accessibilityMs += Math.round(performance.now() - start); }
+  }
+
+  private project(frame: LiveFrame, tree: unknown) {
+    if (tree && frame.window === this.options.window) return controls(tree, this.options.pid, frame.window, ++snapshotSerial, frame);
+  }
+
+  async observe(signal: AbortSignal, settle = false) {
+    const current = this.current;
+    const answered = !!(settle && current && this.seen && current !== this.seen && current.grid.columns &&
+      current.window === this.seen.window && !identical(this.seen.grid, current.grid));
+    // Reuse only an action receipt that already shows a change and has not been superseded.
+    const read = async () => {
+      if (!current && this.options.window !== undefined) return this.capture({ window: this.options.window }, signal);
+      // A notification can describe the very receipt we just got. Only coalesce it
+      // for a known selection; its independent fresh UIA check must also pass below.
+      if (answered && (!this.dirty || (this.receiptVersion === this.updates && this.seen?.controls?.items.some(c => c.selectable)))) {
+        const version = this.updates;
+        await delay(48, undefined, { signal });
+        if (this.updates === version) return current;
+      }
+      let frame = await this.capture(settle ? { wait_for: 'change', wait_ms: answered ? 40 : 700 } : {}, signal);
+      for (let i = 0; settle && this.dirty && i < 4; i++) {
+        const next = await this.capture({ wait_for: 'change', wait_ms: 60 + i * 40 }, signal);
+        const stable = identical(next.grid, frame.grid);
+        frame = next;
+        if (stable) break;
+      }
+      return frame;
+    };
+    // Don't pair a pre-update tree with a frame we are still waiting for.
+    const parallel = !settle || answered;
+    let [frame, tree] = await Promise.all([read(), parallel ? this.tree(signal) : undefined]);
+    if (!parallel || (answered && !identical(current.grid, frame.grid))) tree = await this.tree(signal);
+    frame.controls = this.project(frame, tree);
+    if (frame === current) {
+      const changedSelection = frame.controls?.items.some(c => c.selectable && c.selected &&
+        this.seen?.controls?.items.some(old => old.selectable && !old.selected && old.role === c.role && old.label === c.label));
+      if (this.dirty && (!changedSelection || this.receiptVersion !== this.updates)) {
+        frame = await this.capture({}, signal);
+        frame.controls = this.project(frame, await this.tree(signal));
+      } else this.totals.reusedFrames++;
+    }
+    signal.throwIfAborted();
+    this.seen = frame;
+    return frame;
+  }
+
+  async native(frame: Frame, signal: AbortSignal) {
+    const { driver, window, pid } = this.options;
+    if (!driver || !window || this.seen !== frame || this.seen.window !== window || !frame.controls) return;
+    try {
+      const result = await driver.call('get_window_state', {
+        pid, window_id: window, include_accessibility_tree: false, max_image_dimension: 0,
+      }, signal, 600);
+      const meta = z.record(z.string(), z.unknown()).safeParse(result.structuredContent).data;
+      if (!result.isError && meta?.pid === pid && meta.window_id === window && meta.screenshot_frame_valid === true &&
+          meta.window_title === frame.controls.title && meta.coordinate_frame === 'window') {
+        const image = z.array(z.unknown()).parse(result.content).map(b => imageBlock.safeParse(b).data).find(Boolean);
+        if (image?.mimeType === 'image/png') return image.data;
+      }
+    } catch { signal.throwIfAborted(); }
+  }
+
+  async navigation(frame: Frame) {
+    return this.seen === frame ? navigationMap(frame.controls) : undefined;
   }
 
   async peek(signal: AbortSignal) {
     return (this.current && !this.dirty ? this.current : await this.capture({}, signal)).grid;
   }
 
-  async perform(step: Input, signal: AbortSignal, learned = false) {
+  async perform(step: Input, signal: AbortSignal, learned = false, target?: Control, receipt = signal) {
     const actions = translate(step);
+    // Only a zero-attempt refusal teaches a capability, scoped to this window's lifetime.
+    const capability = step.kind === 'key' ? JSON.stringify(actions) : step.kind;
+    if (!learned && this.assist && this.refused.has(capability)) throw new Unsent('This window already refused this input kind.');
     const seen = this.seen;
     if (!seen) throw new Changed('No view yet.');
     for (let i = 0; i < actions.length; i += 12) {
-      const now = !learned && this.current && !this.dirty ? this.current : await this.capture({}, signal);
+      const bound = i === 0 && target;
+      const [now, tree] = await Promise.all([
+        !learned && !bound && this.current && !this.dirty ? this.current : this.capture({}, signal),
+        bound ? this.tree(signal) : undefined,
+      ]);
+      if (bound) {
+        const map = this.project(now, tree);
+        const candidates = map?.items.filter(c => sameControl(c, bound));
+        const match = candidates?.[0];
+        if (!match || candidates?.length !== 1 || map?.title !== seen.controls?.title ||
+            center(match.rect).some((v, axis) => v !== center(bound.rect)[axis])) {
+          throw new Changed('The control moved or changed. No input went to it.');
+        }
+      }
       if (learned && (!now.grid.columns || !identical(now.grid, seen.grid))) throw new Changed('The learned view changed before input.');
       if (now.window !== seen.window) throw new Changed('A different window appeared.');
       const at = 'at' in step ? step.at : undefined;
       if (at && i === 0 && now.view !== seen.view && targetMoved(seen.grid, now.grid, at)) throw new Changed('The screen changed at the target.');
       try {
-        this.current = await this.capture({ view: now.view, actions: actions.slice(i, i + 12), wait_for: 'change', wait_ms: 120 }, signal);
+        // Steering discards the tail, but must drain an already submitted receipt before
+        // re-observing. A hard stop or deadline still cancels the in-flight call.
+        signal.throwIfAborted();
+        this.current = await this.capture({ view: now.view, actions: actions.slice(i, i + 12), wait_for: 'change', wait_ms: this.responseMs }, receipt);
+        this.receiptVersion = this.updates;
+        this.responseMs = identical(now.grid, this.current.grid) ? Math.min(180, this.responseMs + 40) : Math.max(48, this.responseMs - 16);
       } catch (error) {
         if (i && error instanceof Unsent) throw new Changed('Some input was already sent. Inspect the result.');
+        if (error instanceof Unsent && this.assist && !learned) this.refused.add(capability);
         throw error;
       }
     }
@@ -245,6 +338,7 @@ export class LiveWindow implements Surface {
     signal.throwIfAborted();
     this.dirty = false;
     const sent = args.actions?.length ?? 0;
+    this.totals.captures++;
     let result;
     try {
       result = await this.client.callTool({ name: 'computer', arguments: { image_only: true, ...args } }, undefined, { signal, timeout: 20000 });
@@ -271,9 +365,13 @@ export class LiveWindow implements Surface {
     }
     const image = z.array(z.unknown()).parse(result.content).map(b => imageBlock.safeParse(b).data).find(Boolean);
     if (!image) throw new AgentError('The driver returned no image.');
-    const file = Buffer.from(image.data, 'base64');
-    const { width, height } = imageSize(file);
-    const grid = image.mimeType === 'image/png' ? pngGrid(file) : { columns: 0, rows: 0, light: new Uint8Array() };
+    const started = performance.now();
+    const previous = this.current;
+    const cached = previous?.mimeType === image.mimeType && previous.data === image.data ? previous : undefined;
+    const file = cached ? undefined : Buffer.from(image.data, 'base64');
+    const { width, height } = cached ?? imageSize(file!);
+    const grid = cached?.grid ?? (image.mimeType === 'image/png' ? pngGrid(file!) : { columns: 0, rows: 0, light: new Uint8Array() });
+    this.totals.decodeMs += Math.round(performance.now() - started);
     this.current = { window: meta.window, view: meta.view, width, height, data: image.data, mimeType: image.mimeType, grid };
     return this.current;
   }

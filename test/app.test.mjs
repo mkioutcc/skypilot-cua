@@ -191,6 +191,27 @@ test('the desktop host learns a verified route and rebinds it to moved tabs on t
   });
 });
 
+test('the native detail panel maps a pixel click back to the high-resolution background window', options, async () => {
+  await withPanel(async ({events})=>{
+    let picture;
+    await withApp((res,n,data)=>{
+      if (n !== 1) return stream(res,[{done:'checked',proof:'Verified'}]);
+      picture = data.input.at(-1).content[1].image_url.split(',')[1];
+      const inset = /Right inset [(]([0-9]+),([0-9]+)[)]/.exec(told(data));
+      return stream(res,[inset ? {click:[Number(inset[1])+160,Number(inset[2])+160]} : {ask:'No native detail'}]);
+    },async ({env})=>{
+      const run = await invoke(['run','--app','SkyPilotFixture','Click MINT once'],env);
+      const result = JSON.parse(run.output);
+      assert.equal(result.metrics.focusedFrames,1,run.output);
+      assert.equal(result.kind,'done',run.output);
+      assert.equal(events.length,2);
+      assert.match(events[1],/^click MINT /);
+      await mkdir('e2e-report',{recursive:true});
+      await writeFile('e2e-report/detail.png',Buffer.from(picture,'base64'));
+    });
+  },'wide');
+});
+
 test('a pinned bar and an unsent draft survive idle time; foreground is a one-task choice', options, async () => {
   await withApp((res, _n, data) => stream(res, [{ done: data.instructions.includes('You see a whole screen') ? '完成1' : '完成2' }]), async ({ env, dir, bar, requests }) => {
     await invoke(['app'], env);
@@ -416,7 +437,7 @@ test('a first-time user sets up the model in the settings and the next request u
   }, { model: false });
 });
 
-const speech = join(homedir(), '.skypilot', 'speech', 'paraformer-zh-en');
+const speech = process.env.SKYPILOT_TEST_SPEECH ?? join(homedir(), '.skypilot', 'speech', 'paraformer-zh-en');
 const wav = resolve('.audit/say0.wav');
 test('speech becomes a request while the user is still talking', { ...options, skip: options.skip || (!(existsSync(speech) && existsSync(wav)) && 'Needs the speech model and a recording.') }, async () => {
   await withApp((res, _n, data) => stream(res, told(data).includes('still speaking') ? [{ wait: 0 }] : [{ done: '聽到了。' }]), async ({ env, requests, dir, bar }) => {

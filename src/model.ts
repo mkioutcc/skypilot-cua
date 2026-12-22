@@ -1,6 +1,8 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { EventSourceParserStream } from 'eventsource-parser/stream';
 import { z } from 'zod';
+import type { ResponsesSocket } from './socket.js';
+import type { RequestEvent } from './timing.js';
 import type { ModelConfig } from './config.js';
 import { AgentError, StepError } from './contract.js';
 
@@ -82,7 +84,7 @@ function explain(body: string) {
   }
 }
 
-async function open(config: ModelConfig, request: Request, signal: AbortSignal) {
+async function open(config: ModelConfig, request: Request, signal: AbortSignal, socket?: ResponsesSocket) {
   const { talk, image } = request;
   const input = talk.map(({ role, text }, i) => ({
     role, content: [
@@ -90,16 +92,19 @@ async function open(config: ModelConfig, request: Request, signal: AbortSignal) 
       ...(i === talk.length - 1 ? [{ type: 'input_image', image_url: `data:${image.mimeType};base64,${image.data}` }] : []),
     ],
   }));
+  const payload = {
+    model: config.model, store: false, instructions: request.instructions, max_output_tokens: 6000, input,
+    ...(config.effort ? { reasoning: { effort: config.effort } } : {}),
+    ...(config.priority ? { service_tier: 'priority' } : {}),
+  };
   let response: Response;
   try {
+    const persistent = await socket?.request(payload, signal);
+    if (persistent) return persistent;
     response = await fetch(config.url, {
       method: 'POST', redirect: 'error', signal,
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${config.apiKey}` },
-      body: JSON.stringify({
-        model: config.model, stream: true, store: false, instructions: request.instructions, max_output_tokens: 6000, input,
-        ...(config.effort ? { reasoning: { effort: config.effort } } : {}),
-        ...(config.priority ? { service_tier: 'priority' } : {}),
-      }),
+      body: JSON.stringify({ ...payload, stream: true }),
     });
   } catch (error) {
     signal.throwIfAborted();
@@ -144,7 +149,7 @@ async function* texts(response: Response) {
 
 /** Yields each JSON object as soon as the model has finished writing it. */
 export async function* think(config: ModelConfig, request: Request, signal: AbortSignal,
-  report?: (event: 'request' | 'text' | 'cancelled') => void): AsyncGenerator<unknown> {
+  report?: (event: RequestEvent) => void, socket?: ResponsesSocket): AsyncGenerator<unknown> {
   for (let attempt = 1; ; attempt++) {
     const scanner = new ObjectScanner();
     const deadline = AbortSignal.timeout(90000);
@@ -152,7 +157,8 @@ export async function* think(config: ModelConfig, request: Request, signal: Abor
     try {
       signal.throwIfAborted();
       report?.('request');
-      const response = await open(config, request, AbortSignal.any([signal, deadline]));
+      const response = await open(config, request, AbortSignal.any([signal, deadline]), socket);
+      report?.(socket?.owns(response) ? 'connected' : 'headers');
       let started = false;
       for await (const text of texts(response)) {
         if (!started && text) { started = true; report?.('text'); }

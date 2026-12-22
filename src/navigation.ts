@@ -1,52 +1,21 @@
-import { z } from 'zod';
-import type { Point, Rect, Step } from './contract.js';
+import type { Controls } from './controls.js';
+import { StepError, type Point, type Rect, type Step } from './contract.js';
 import { digest, Memory, type Route } from './memory.js';
 import { identical, type Frame } from './view.js';
 import type { Surface } from './world.js';
 
-const bounds = z.object({ x: z.number(), y: z.number(), w: z.number().positive(), h: z.number().positive() });
-const snapshot = z.object({
-  pid: z.number(), window_id: z.number(), app_name: z.string().min(1).max(180), window_title: z.string(),
-  elements_complete: z.literal(true), truncated: z.literal(false),
-  window_bounds: z.object({ x: z.number(), y: z.number(), width: z.number().positive(), height: z.number().positive() }),
-  elements: z.array(z.object({ role: z.string(), label: z.string().optional(), selected: z.boolean().optional(),
-    enabled: z.boolean().optional(), actions: z.array(z.string()).optional(), frame: bounds.optional() })).max(250),
-});
-
-type Landmark = { id: string; rect: Rect; selected: boolean };
+type Landmark = { id: string; ref: string; rect: Rect; selected: boolean };
 export type NavigationMap = { app: string; scope: string; state: string; items: Landmark[] };
 
-/** UIA rectangles are screen pixels, not necessarily pixels of the live image. No values or text leave this map. */
-export function navigationMap(raw: unknown, pid: number, window: number, frame: Frame): NavigationMap | undefined {
-  const tree = snapshot.safeParse(raw).data;
-  if (!tree || tree.pid !== pid || tree.window_id !== window || !frame.grid.columns) return;
-  const area = tree.window_bounds;
-  const sx = frame.width / area.width, sy = frame.height / area.height;
-  if (Math.abs(sx / sy - 1) > 0.02) return;
-  const items: Landmark[] = [];
-  for (const e of tree.elements) {
-    if (e.role !== 'TabItem' && e.role !== 'TreeItem') continue;
-    if (!e.enabled || !e.label?.trim() || !e.frame || typeof e.selected !== 'boolean' ||
-        e.actions?.length !== 1 || e.actions[0] !== 'select') continue;
-    const { x, y, w, h } = e.frame;
-    const rect = { x: (x - area.x) * sx, y: (y - area.y) * sy, width: w * sx, height: h * sy };
-    if (rect.x < 0 || rect.y < 0 || rect.width < 8 || rect.height < 8 ||
-        rect.x + rect.width > frame.width || rect.y + rect.height > frame.height) continue;
-    const id = digest(e.role, e.label);
-    if (items.some(item => item.id === id)) return; // Ambiguous, never guess by order.
-    items.push({ id, selected: e.selected, rect });
-  }
-  if (items.length < 2 || !items.some(item => item.selected)) return;
-  // A close button over the tab or an overlay over a tree item is not navigation.
-  for (const { rect } of items) {
-    const x = area.x + (rect.x + rect.width / 2) / sx;
-    const y = area.y + (rect.y + rect.height / 2) / sy;
-    if (tree.elements.some(e => e.role !== 'TabItem' && e.role !== 'TreeItem' && e.actions?.length && e.frame &&
-      x >= e.frame.x && x < e.frame.x + e.frame.w && y >= e.frame.y && y < e.frame.y + e.frame.h)) return;
-  }
-  const scope = digest(tree.app_name, tree.window_title);
+export function navigationMap(tree?: Controls): NavigationMap | undefined {
+  if (!tree) return;
+  const items = tree.items.filter(e => e.selectable).map(e => ({
+    id: digest(e.role, e.label), ref: e.ref, rect: e.rect, selected: !!e.selected,
+  }));
+  if (items.length < 2 || !items.some(item => item.selected) || new Set(items.map(i => i.id)).size !== items.length) return;
+  const scope = digest(tree.app, tree.title);
   const state = digest(scope, items.map(item => [item.id, item.selected]).sort());
-  return { app: tree.app_name, scope, state, items };
+  return { app: tree.app, scope, state, items };
 }
 
 function hit(map: NavigationMap, [x, y]: Point) {
@@ -60,9 +29,10 @@ export class Navigation {
   private readonly path: Route = [];
   private retired = false;
   private readonly key: string;
-  private readonly known?: Route;
+  private known?: Route;
+  private owners?: string[];
 
-  private constructor(private memory: Memory, private map: NavigationMap, goal: string, instructions: string) {
+  private constructor(private memory: Memory, private map: NavigationMap, private goal: string, private instructions: string) {
     this.key = memory.key(map.scope, map.state, goal, instructions);
     this.known = memory.lookup(this.key);
   }
@@ -78,17 +48,48 @@ export class Navigation {
     memory.close();
   }
 
-  private state(map: NavigationMap) { return this.memory.key(map.state); }
+  private state(map: NavigationMap) { return this.memory.key(map.state, this.instructions); }
   private id(item: Landmark) { return this.memory.key(item.id); }
 
-  next(): { click: Point } | undefined {
+  /** A different request never auto-plays. The model must explicitly request
+   * an endpoint named by the user. Prefer fewer hops, then more proven routes. */
+  routeTo(label: string) {
+    if (this.retired || this.known || this.path.length || !label.trim() || !this.goal.includes(label) || !this.memory.current()) {
+      throw new StepError('No eligible route. Use the current view.');
+    }
+    const graph = this.memory.graph(this.map.app);
+    const endpoints = ['TabItem', 'TreeItem'].map(role => this.memory.key(digest(role, label)));
+    const initial = this.state(this.map);
+    const queue = [{ state: initial, steps: [] as Route, owners: [] as string[] }];
+    const visited = new Set([initial]);
+    for (const node of queue) {
+      if (node.steps.length >= 6) continue;
+      const edges = graph.get(node.state) ?? [];
+      for (const { transition, owner } of edges) {
+        if (edges.some(e => e.transition.target === transition.target && e.transition.after !== transition.after)) continue;
+        const steps = [...node.steps, transition];
+        const owners = [...node.owners, owner];
+        if (endpoints.includes(transition.target)) {
+          this.known = steps;
+          this.owners = owners;
+          return this.next();
+        }
+        if (visited.has(transition.after)) continue;
+        visited.add(transition.after);
+        queue.push({ state: transition.after, steps, owners });
+      }
+    }
+    throw new StepError('That destination is not in local memory. Use the current view.');
+  }
+
+  next(): { click: { ref: string } } | undefined {
     const expected = this.known?.[this.path.length];
     if (this.retired || !expected) return;
     const item = this.map.items.find(i => this.id(i) === expected.target);
     if (item && !item.selected && this.state(this.map) === expected.before && this.memory.current()) {
       const r = item.rect;
       const click: Point = [Math.floor(r.x + r.width / 2), Math.floor(r.y + r.height / 2)];
-      if (hit(this.map, click) === item) return { click };
+      if (hit(this.map, click) === item) return { click: { ref: item.ref } };
     }
     this.cancel();
   }
@@ -114,7 +115,7 @@ export class Navigation {
   }
 
   cancel() {
-    if (!this.retired && this.known) this.memory.feedback(this.key, false);
+    if (!this.retired && this.known) this.memory.feedback(this.owners?.[this.path.length] ?? this.key, false);
     this.retired = true;
   }
 
@@ -122,7 +123,7 @@ export class Navigation {
     try {
       if (this.retired || !success || !this.path.length) return false;
       if (this.known) {
-        this.memory.feedback(this.key, this.path.length === this.known.length);
+        for (const key of new Set(this.owners ?? [this.key])) this.memory.feedback(key, this.path.length === this.known.length);
         return false;
       }
       return this.memory.save(this.key, this.map.app, this.path);

@@ -34,6 +34,7 @@ export async function withRouter(reply, use) {
     requests.push(data);
     reply(res, requests.length, data);
   });
+  server.on('upgrade', (_req, socket) => socket.end('HTTP/1.1 426 Upgrade Required\r\nConnection: close\r\n\r\n'));
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
   const url = `http://127.0.0.1:${server.address().port}/v1`;

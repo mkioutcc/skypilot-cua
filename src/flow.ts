@@ -1,0 +1,87 @@
+import { z } from 'zod';
+import { StepError } from './contract.js';
+import { unique, type Control } from './controls.js';
+import { readLines } from './ocr.js';
+import { identical, type Frame } from './view.js';
+
+const title = z.string().trim().min(1).max(100).regex(/^[^\p{Cc}]+$/u);
+const selection = z.strictObject({ select: title });
+const fill = z.strictObject({ field: title, text: z.string().min(1).max(1024).regex(/^[^\p{Cc}]+$/u) });
+const condition = z.union([selection, fill]);
+const flow = z.strictObject({ flow: z.array(condition).min(1).max(6) });
+export type Condition = z.infer<typeof condition>;
+
+/** A strict, whole-request grammar, not fuzzy intent detection. Only window-local
+ * tab selection can precede the first cloud call. No buttons, text or partial matches. */
+export function directTab(goal: string, frame: Frame): Condition | undefined {
+  const match = /^(?:switch to|select|open) (?:the )?"([^"\r\n]{1,80})" tab[.!]?$/i.exec(goal) ??
+    /^(?:切換到|切換至|選取|點選|開啟)「([^「」\r\n]{1,80})」(?:分頁|頁籤)[。！]?$/.exec(goal);
+  const label = match?.[1];
+  if (!label) return;
+  const item = unique(frame.controls, label);
+  if (item?.selectable && item.role === 'TabItem' && item.selected === false) return { select: label };
+}
+
+/** Plans are data. No loops, code, arbitrary button presses, key events or stored parameters. */
+export function parseFlow(value: unknown, goal: string) {
+  if (!value || typeof value !== 'object' || !('flow' in value)) return;
+  const parsed = flow.safeParse(value);
+  if (!parsed.success) throw new StepError('A flow can only select named tabs/tree items, then optionally fill one named field.');
+  const items = parsed.data.flow;
+  for (const [index, item] of items.entries()) {
+    if ('text' in item && (index !== items.length - 1 || !goal.includes(item.text))) {
+      throw new StepError('Only a final field may take literal text from the request.');
+    }
+  }
+  return items;
+}
+
+export function resolveCondition(step: Condition, frame: Frame) {
+  const field = 'field' in step;
+  const item = field ? unique(frame.controls, step.field, 'Edit') : unique(frame.controls, step.select);
+  if (!item || (!field && (!item.selectable || item.selected))) {
+    throw new StepError('The next flow target is absent, ambiguous or already selected. Replan from the current screenshot.');
+  }
+  return field ? { type: step.text, at: { ref: item.ref } } : { click: { ref: item.ref } };
+}
+
+export function selected(item: Control, before: Frame, after: Frame) {
+  const match = unique(after.controls, item.label, item.role);
+  return before.controls?.app === after.controls?.app && before.controls?.title === after.controls?.title &&
+    match?.selected && match.selectable && !identical(before.grid, after.grid);
+}
+
+const result = z.strictObject({ prefix: title.max(48), digits: z.int().min(1).max(18).optional() });
+export type Readback = z.infer<typeof result>;
+
+export function parseReadback(raw: unknown, goal: string) {
+  if (!raw || typeof raw !== 'object' || !('readNumber' in raw)) return;
+  const spec = result.safeParse(raw.readNumber).data;
+  if (!spec || !goal.toLowerCase().includes(spec.prefix.toLowerCase()) || !/[\p{L}]/u.test(spec.prefix)) {
+    throw new StepError('Read a number only after an exact label given by the user.');
+  }
+  return spec;
+}
+
+function matching(lines: string[], spec: Readback) {
+  const trim = (s: string) => s.replace(/\s+/gu, '').toLowerCase();
+  const prefix = trim(spec.prefix);
+  const hits = lines.map(trim).filter(s => s.startsWith(prefix));
+  if (hits.length !== 1) return;
+  const number = hits[0]?.slice(prefix.length).replace(/^[:：=]/, '');
+  if (number && /^[0-9]{1,18}$/.test(number) && (!spec.digits || number.length === spec.digits)) return number;
+}
+
+/** Only a new, unique static label confirmed independently in pixels is eligible.
+ * Never accept UIA alone, an edit value, a changed focus border, or a guessed answer. */
+export async function readNumber(spec: Readback, before: Frame, after: Frame, refresh: () => Promise<Frame>, signal: AbortSignal) {
+  const a = before.controls, b = after.controls;
+  if (!a || !b || a.app !== b.app || a.title !== b.title || identical(before.grid, after.grid)) return;
+  const number = matching(b.texts, spec);
+  if (!number || matching(a.texts, spec) === number) return;
+  const lines = await readLines(after, signal);
+  if (matching(lines, spec) !== number) return;
+  const current = await refresh();
+  if (current.controls?.app === b.app && current.controls.title === b.title &&
+      matching(current.controls.texts, spec) === number && identical(current.grid, after.grid)) return number;
+}

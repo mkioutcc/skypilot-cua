@@ -62,6 +62,8 @@ export class Hand {
     if (this.left && !this.touched && distance(this.device.cursor(), this.left) === 0 && distance(this.left, origin)) this.place(origin);
   }
 
+  focus() { return this.device.focus(); }
+
   private checkFocus() {
     if (this.target && this.device.focus() !== this.target) throw new Changed('The target lost focus. Check any input already sent.');
   }

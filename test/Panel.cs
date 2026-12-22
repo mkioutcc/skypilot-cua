@@ -50,6 +50,12 @@ sealed class Trial : Form {
     Trial() {
         KeyPreview = true;
         KeyDown += delegate(object sender, KeyEventArgs e) {
+            if (e.Control && e.KeyCode == Keys.Home || e.Shift && e.KeyCode == Keys.End) {
+                result.Text = "Cursor " + e.KeyCode;
+                Console.WriteLine("move " + e.KeyCode);
+                e.Handled = true;
+                return;
+            }
             if (e.KeyCode != Keys.F8 || !e.Control || !e.Shift) return;
             e.Handled = true;
             result.Text = "Shortcut received";
@@ -71,7 +77,18 @@ sealed class Trial : Form {
         AddChoice(mint, "MINT", left, Color.FromArgb(0, 117, 96));
         AddChoice(plum, "PLUM", 380 - left, Color.FromArgb(119, 62, 135));
         var args = Environment.GetCommandLineArgs();
-        if (args.Length == 2) {
+        if (args.Length == 2 && args[1] == "conflict") {
+            mint.Click += delegate { result.AccessibleName = "Verified 000000"; };
+        } else if (args.Length == 2 && args[1] == "wide") {
+            ClientSize = new Size(1620, 920);
+            mint.SetBounds(1390, 430, 130, 54);
+            plum.SetBounds(1390, 512, 130, 54);
+            Paint += delegate(object sender, PaintEventArgs e) {
+                for (int i=0; i<39; i++) {
+                    e.Graphics.DrawString("Row " + (i+1) + "   |   " + (10009*i) + "   |  " + Math.Sqrt(i+1) + "    |    weekly report", Font, Brushes.DarkSlateGray, 50, 135+i*19);
+                }
+            };
+        } else if (args.Length == 2) {
             string mode = args[1];
             Controls.Clear();
             var tabs = new TabControl { Dock = DockStyle.Fill, SizeMode = TabSizeMode.Fixed, ItemSize = new Size(130, 44) };
@@ -79,6 +96,12 @@ sealed class Trial : Form {
             tabs.TabPages.Add(mode == "moved" ? "Details" : "Overview");
             tabs.TabPages.Add(mode == "moved" ? "Overview" : "Details");
             if (mode == "duplicate") tabs.TabPages.Add("Overview");
+            if (mode == "form") {
+                var entry = new TextBox { AccessibleName = "City" };
+                entry.SetBounds(75, 95, 260, 36);
+                entry.TextChanged += delegate { Console.WriteLine("city " + entry.Text); };
+                tabs.TabPages[1].Controls.Add(entry);
+            }
             tabs.TabPages[mode == "moved" ? 1 : 2].Controls.Add(result);
             result.Text = "Verified  " + code;
             tabs.Selecting += delegate(object sender, TabControlCancelEventArgs e) {

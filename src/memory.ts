@@ -87,6 +87,24 @@ export class Memory {
     } catch { /* Never execute a malformed route. */ }
   }
 
+  /** The graph is a projection of live, successful routes. Forgetting a route
+   * removes its edges too; there is no second store of private navigation data. */
+  graph(app: string) {
+    const edges = new Map<string, { transition: Route[number]; owner: string }[]>();
+    try {
+      const rows = this.db.prepare('SELECT task,steps FROM routes WHERE app=? AND failures=0 ORDER BY uses DESC, updated DESC LIMIT 256').all(app);
+      for (const row of rows) {
+        if (typeof row.steps !== 'string' || typeof row.task !== 'string') continue;
+        for (const transition of program.parse(JSON.parse(row.steps))) {
+          const outbound = edges.get(transition.before) ?? [];
+          outbound.push({ transition, owner: row.task });
+          edges.set(transition.before, outbound);
+        }
+      }
+    } catch { edges.clear(); }
+    return edges;
+  }
+
   current() {
     try { return !!this.db.prepare('SELECT 1 FROM settings WHERE enabled=1 AND epoch=?').get(this.epoch); }
     catch { return false; }

@@ -28,7 +28,7 @@ export type Input =
   | { kind: 'drag'; path: [Point, Point, ...Point[]]; hold: Modifier[] }
   | { kind: 'scroll'; at: Point; direction: 'up' | 'down' | 'left' | 'right'; amount: number }
   | { kind: 'type'; text: string; at?: Point }
-  | { kind: 'key'; chord: Chord };
+  | { kind: 'key'; chord: Chord; following?: Chord[] };
 
 export type Mark =
   | { kind: 'point'; at: Point; label: string }
@@ -111,6 +111,15 @@ const verbs = {
   scroll: z.object({ scroll: point, direction: z.enum(['up', 'down', 'left', 'right']).default('down'), amount: z.number().min(1).max(50).default(3) })
     .transform(v => ({ kind: 'scroll' as const, at: v.scroll, direction: v.direction, amount: Math.round(v.amount) })),
   type: z.object({ type: z.string().min(1).max(12000), at: point.optional() }).transform(v => ({ kind: 'type' as const, text: v.type.replace(/\r\n?/g, '\n'), at: v.at })),
+  // One bounded foreground lease, not a general macro language. No text, delete,
+  // submit, clipboard, system shortcuts, app switching or unbounded key repeats.
+  keys: z.strictObject({ keys: z.array(z.string().min(1).max(48)).min(2).max(6) }).transform(({ keys }) => {
+    const chords = keys.map(parseChord);
+    if (chords.some(({ key, hold }) => hold.some(m => m !== 'ctrl' && m !== 'shift') ||
+        (!['home','end','up','down','left','right','pageup','pagedown'].includes(key) &&
+         !(key === 'a' && hold.length === 1 && hold[0] === 'ctrl')))) throw new StepError('Only cursor movements and text selection can share a lease.');
+    return { kind: 'key' as const, chord: chords[0]!, following: chords.slice(1) };
+  }),
   key: z.object({ key: z.string().min(1).max(60) }).transform(v => ({ kind: 'key' as const, chord: parseChord(v.key) })),
   open: z.object({ open: z.string().trim().min(1).max(2000), new: z.boolean().default(false) }).transform(v => ({ kind: 'open' as const, app: v.open, fresh: v.new })),
   switch: z.object({ switch: aliasSchema }).transform(v => ({ kind: 'switch' as const, target: v.switch })),

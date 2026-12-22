@@ -88,7 +88,19 @@ export async function dispatch(hand: Hand, step: Input, place: (at: Point) => Po
     case 'right_click': return await hand.click(place(step.at), signal, { hold: step.hold, button: 'right' });
     case 'hover': return await hand.hover(place(step.at), signal, step.hold);
     case 'scroll': return await hand.scroll(place(step.at), step.direction, step.amount, signal);
-    case 'key': return await hand.key(step.chord, signal);
+    case 'key': {
+      if (!step.following) return hand.key(step.chord, signal);
+      const start = performance.now();
+      const front = hand.focus();
+      for (const chord of [step.chord, ...step.following]) {
+        signal.throwIfAborted();
+        if (hand.focus() !== front || performance.now() - start > 2400 || hand.touched) {
+          throw new Changed('Focus lease ended. Inspect the selection before continuing.');
+        }
+        await hand.key(chord, signal);
+      }
+      return;
+    }
     case 'type':
       if (step.at) await hand.click(place(step.at), signal);
       return await hand.type(step.text, signal);
