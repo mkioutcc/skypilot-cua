@@ -9,7 +9,7 @@ import { Hand } from '../hand.js';
 import type { Message } from '../model.js';
 import type { Preferences } from '../preferences.js';
 import { Session, type Result } from '../session.js';
-import { Apps, wantsNew, WindowWorld } from '../targets.js';
+import { Apps, WindowWorld } from '../targets.js';
 import { desktopReachable, device, foreground, raise, refusesInput, windowAt, windowExists, windowRect } from '../win32.js';
 import type { Stage, World } from '../world.js';
 import { LiveEye } from './eye.js';
@@ -28,7 +28,7 @@ export class Conductor {
   private readonly driver = new Driver();
   private readonly hand: Hand;
   private readonly eye: LiveEye;
-  private readonly body: Body;
+  private readonly body: Omit<Body, 'apps'>;
   private talk: Message[] = [];
   private session?: Session;
   private spoken?: Session;
@@ -47,7 +47,7 @@ export class Conductor {
       if (paused) this.moodBefore = this.mood;
       this.feel(paused ? 'paused' : this.moodBefore);
     });
-    this.body = { eye: this.eye, hand: this.hand, shell: this.shell(), apps: new Apps(this.driver) };
+    this.body = { eye: this.eye, hand: this.hand, shell: this.shell() };
   }
 
   get busy() {
@@ -132,19 +132,20 @@ export class Conductor {
   }
 
   private async arrive({ goal, apps = [], foreground: visible, plan }: Request, signal: AbortSignal): Promise<World> {
+    const body = { ...this.body, apps: new Apps(this.driver) };
     const front = async (window: { pid: number; window?: number }, inner: AbortSignal) => {
       if (window.window && !raise(window.window)) await this.driver.call('bring_to_front', { pid: window.pid, window_id: window.window }, inner);
       await delay(150, undefined, { signal: inner });
-      return new DesktopWorld(this.body, goal);
+      return new DesktopWorld(body, goal);
     };
-    if (!apps.length) return new DesktopWorld(this.body, goal);
-    if (!visible) return await WindowWorld.forApps(this.body.apps, goal, apps, { launch: !plan, desktop: front }, signal);
+    if (!apps.length) return new DesktopWorld(body, goal);
+    if (!visible) return await WindowWorld.forApps(body.apps, goal, apps, { launch: !plan, desktop: front }, signal);
     let world: World | undefined;
-    for (const { app, title } of apps.toReversed()) {
-      const window = await this.body.apps.show(app, { title, goal, fresh: wantsNew(goal, app), launch: !plan }, signal);
+    for (const wanted of apps.toReversed()) {
+      const window = await body.apps.prepare(wanted, goal, !plan, signal);
       world = await front({ pid: window.pid, window: window.window_id }, signal);
     }
-    return world ?? new DesktopWorld(this.body, goal);
+    return world ?? new DesktopWorld(body, goal);
   }
 
   private async run(request: Request, talk: Message[], gone: AbortSignal): Promise<Result> {

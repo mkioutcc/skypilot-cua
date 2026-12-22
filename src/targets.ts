@@ -79,8 +79,20 @@ export const wantsNew = (goal: string, app: string) => {
   return family(app).names.some(name => new RegExp(`(?:新的?|new)\\s*(?:視窗的?|window of)?\\s*(?:microsoft\\s*)?${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`, 'iu').test(text));
 };
 
+/** The apps of one task. */
 export class Apps {
+  /** Windows started for this task before the model saw anything. */
+  private readonly ready = new Map<string, number>();
+
   constructor(readonly driver: Driver) {}
+
+  /** Brings up an app the task names. The model often asks for the same new window again, and then gets this one. */
+  async prepare({ app, title }: App, goal: string, launch: boolean, signal: AbortSignal) {
+    const before = await this.driver.windows(signal);
+    const window = await this.show(app, { title, goal, fresh: wantsNew(goal, app), launch }, signal);
+    if (!before.some(w => w.window_id === window.window_id)) this.ready.set(family(app).names[0] ?? app, window.window_id);
+    return window;
+  }
 
   private async launch(app: string, signal: AbortSignal) {
     const { names, start } = family(app);
@@ -95,6 +107,10 @@ export class Apps {
   async show(app: string, options: { title?: string; goal: string; fresh: boolean; launch: boolean }, signal: AbortSignal): Promise<WindowInfo> {
     const wanted = { app, title: options.title };
     const before = await this.driver.windows(signal);
+    const key = family(app).names[0] ?? app;
+    const ready = options.fresh && before.find(w => w.window_id === this.ready.get(key));
+    if (options.fresh) this.ready.delete(key);
+    if (ready) return ready;
     const open = pickWindow(wanted, options.goal, before);
     if (open && !options.fresh) return open;
     if (!options.launch || options.title) throw new AgentError(`No open window matches ${app}${options.title ? ` with the title ${options.title}` : ''}.`);
@@ -143,8 +159,8 @@ export class WindowWorld implements World {
   static async forApps(apps: Apps, goal: string, requested: App[], options: WindowOptions, signal: AbortSignal) {
     const world = new WindowWorld(apps, goal, options);
     try {
-      for (const { app, title } of requested) {
-        const row = await apps.show(app, { title, goal, fresh: wantsNew(goal, app), launch: options.launch }, signal);
+      for (const wanted of requested) {
+        const row = await apps.prepare(wanted, goal, options.launch, signal);
         await world.add(appName(row.app_name), { pid: row.pid, window: row.window_id }, signal);
       }
       return world;

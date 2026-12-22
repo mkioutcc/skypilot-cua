@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { namedApps, pickWindow, wantsNew } from '../dist/targets.js';
+import { Apps, namedApps, pickWindow, wantsNew } from '../dist/targets.js';
 
 const open = (id, name, title, z = id, minimized = false) => ({ pid: id * 10, window_id: id, app_name: name, title, is_on_screen: true, minimized, z_index: z });
 const windows = [
@@ -47,4 +47,43 @@ test('only an explicit wish opens another window', () => {
   assert.equal(wantsNew('Open a new Paint window', 'mspaint'), true);
   assert.equal(wantsNew('打開小畫家', 'Paint'), false);
   assert.equal(wantsNew('在小畫家輸入「新的小畫家」', 'Paint'), false);
+});
+
+/** A computer where every launch opens one more Paint window. */
+function computer(open = 0) {
+  const rows = Array.from({ length: open }, (_, i) => ({ ...windows[0], app_name: 'mspaint.exe', title: '未命名 - 小畫家', pid: 500 + i, window_id: 900 + i, z_index: i, minimized: false }));
+  const driver = {
+    windows: async () => [...rows],
+    call: async name => {
+      assert.equal(name, 'launch_app');
+      const i = rows.length;
+      rows.push({ ...windows[0], app_name: 'mspaint.exe', title: '未命名 - 小畫家', pid: 500 + i, window_id: 900 + i, z_index: i, minimized: false });
+      return { structuredContent: { pid: 500 + i } };
+    },
+  };
+  return { rows, apps: new Apps(driver) };
+}
+const never = new AbortController().signal;
+
+test('one request for a new window opens one window, even when the model asks for it again', async () => {
+  for (const [open, goal] of [[0, '打開一個新的小畫家，畫一隻貓'], [1, '打開一個新的小畫家，畫一隻貓'], [0, '打開小畫家，畫一隻貓']]) {
+    const { rows, apps } = computer(open);
+    const first = await apps.prepare({ app: 'mspaint' }, goal, true, never);
+    const again = await apps.show('Paint', { goal, fresh: true, launch: true }, never);
+    assert.equal(again.window_id, first.window_id, goal);
+    assert.equal(rows.length, open + 1, goal);
+    // Asking once more is a wish for a second window.
+    const second = await apps.show('Paint', { goal, fresh: true, launch: true }, never);
+    assert.notEqual(second.window_id, first.window_id);
+    assert.equal(rows.length, open + 2);
+  }
+});
+
+test('a window the user already had is never handed out as a new one', async () => {
+  const { rows, apps } = computer(1);
+  const users = await apps.prepare({ app: 'Paint' }, '在小畫家畫一隻貓', true, never);
+  assert.equal(users.window_id, 900);
+  const fresh = await apps.show('Paint', { goal: '', fresh: true, launch: true }, never);
+  assert.notEqual(fresh.window_id, 900);
+  assert.equal(rows.length, 2);
 });
