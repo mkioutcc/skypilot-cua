@@ -1,5 +1,7 @@
 # SkyPilot CUA
 
+[MIT 授權](LICENSE) · Copyright © 2026 mkioutcc
+
 SkyPilot 是獨立的桌面視覺代理。CLI 與 stdio MCP 使用同一個執行核心，不需要 Pi、瀏覽器擴充或特定模型供應商。服務只把目前視窗的圖片、任務、修正與有限的操作摘要送到你指定的 OpenAI Responses 相容端點。模型看不到 DOM、CDP、可存取性樹、其他視窗清單或 Cua 控制代碼。
 
 這版以 Windows 和背景操作為主。它持續接收 Cua 的畫面更新通知，模型則逐回合看圖。這不是雙向影音模型，也沒有麥克風、全域熱鍵或全桌面接管。
