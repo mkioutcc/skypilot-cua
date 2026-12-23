@@ -579,7 +579,7 @@ test('a first-time user sets up the model in the settings and the next request u
 });
 
 const speech = process.env.SKYPILOT_TEST_SPEECH ?? join(homedir(), '.skypilot', 'speech', 'paraformer-zh-en');
-const wav = resolve('.audit/say0.wav');
+const wav = resolve(process.env.SKYPILOT_TEST_WAV ?? '.audit/say0.wav');
 test('speech becomes a request while the user is still talking', { ...options, skip: options.skip || (!(existsSync(speech) && existsSync(wav)) && 'Needs the speech model and a recording.') }, async () => {
   await withApp((res, _n, data) => stream(res, told(data).includes('still speaking') ? [{ wait: 0 }] : [{ done: '聽到了。' }]), async ({ env, requests, dir, bar }) => {
     await mkdir(join(dir, 'speech'));
