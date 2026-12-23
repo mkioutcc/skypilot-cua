@@ -131,7 +131,7 @@ async function begin(background: boolean) {
   const openSettings = () => {
     if (settings && !settings.isDestroyed()) return settings.focus();
     settings = new BrowserWindow({
-      width: 640, height: 760, minWidth: 460, minHeight: 480, title: `SkyPilot ${text.settings}`, icon: asset('icon.png'), show: false, backgroundColor: '#101114',
+      width: 800, height: 704, minWidth: 460, minHeight: 480, title: `SkyPilot ${text.settings}`, icon: asset('icon.png'), show: false, backgroundColor: '#101722',
       webPreferences: { preload: fileURLToPath(new URL('preload.cjs', import.meta.url)), sandbox: true },
     });
     settings.once('ready-to-show', () => settings?.show());

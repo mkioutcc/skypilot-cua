@@ -6,11 +6,12 @@ import type { Apps } from './targets.js';
 import { targetMoved, type Frame, type Grid } from './view.js';
 import { Changed, Taken, type Surface, type WindowTarget, type World } from './world.js';
 
-export type Screen = { name: string; area: Rect; displayId?: number; primary?: boolean };
+export type Screen = { name: string; area: Rect; workArea?: Rect; displayId?: number; primary?: boolean };
 
 export function requestedScreen(goal: string, screens: readonly Screen[]) {
   const number = /(?:螢幕|屏幕|顯示器|显示器|screen|monitor|display)\s*#?(\d+)(?!\d)/iu.exec(goal)?.[1];
   if (number) return screens.find(s => s.name === `screen${number}`);
+  if (/主(?:螢幕|屏幕|顯示器|显示器)|primary (?:screen|display|monitor)/iu.test(goal)) return screens.find(s => s.primary);
   if (screens.length === 2 && /副(?:螢幕|屏幕|顯示器|显示器)|第二(?:個|台)?(?:螢幕|屏幕)|(?:second|secondary) (?:screen|display|monitor)/iu.test(goal)) {
     return screens.find(s => s.primary === false);
   }
@@ -149,6 +150,7 @@ const isFile = (target: string) => /^([a-z]:[\\/]|\\\\)/i.test(target);
 /** Everything the user can see, operated with the real pointer and keyboard. */
 export class DesktopWorld implements World {
   readonly kind = 'desktop';
+  get destination() { return this.body.apps.destination; }
   readonly views: ReadonlyMap<string, Surface>;
   private readonly screens: Screen[];
 
@@ -160,7 +162,7 @@ export class DesktopWorld implements World {
     const requested = requestedScreen(goal, screens);
     this.screens = requested ? [requested, ...screens.filter(s => s !== requested)] : screens;
     this.views = new Map(this.screens.map(screen => [screen.name, new ScreenView(body, screen, this)]));
-    if (initial) this.target = this.anchor = initial;
+    if (initial && (!requested || screenFor(screens, body.shell.area(initial.window_id)) === requested)) this.target = this.anchor = initial;
     else if (!requested) this.track(body.shell.foreground());
   }
 

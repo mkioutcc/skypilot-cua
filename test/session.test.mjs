@@ -109,11 +109,11 @@ test('long investigations keep the goal, later corrections and early findings af
   const { result, requests } = await play([
     (_res, session) => { session.steer(correction); },
     [{ say: finding }, { key: 'pagedown' }],
-    ...Array.from({ length: 70 }, () => [{ key: 'pagedown' }]),
+    ...Array.from({ length: 125 }, () => [{ key: 'pagedown' }]),
     [{ done: '上游服務未啟動。', proof: finding }],
-  ], new Fake(), { goal, options: { maxTurns: 80 } });
+  ], new Fake(), { goal, options: { maxTurns: undefined, timeoutMs: undefined } });
   assert.equal(result.kind, 'done');
-  assert.equal(result.metrics.dispatched, 71);
+  assert.equal(result.metrics.dispatched, 126);
   for (const request of requests.slice(2)) {
     const context = request.input.map(m => m.content[0].text).join('\n');
     assert.ok(context.includes(goal), 'original goal missing');
@@ -123,10 +123,21 @@ test('long investigations keep the goal, later corrections and early findings af
   assert.equal(result.evidence, finding);
 });
 
+test('task budgets are opt-in and do not replace manual cancellation', async () => {
+  const steps = [[{ key:'pagedown' }], [{ key:'pagedown' }], [{ done:'ok' }]];
+  const limited = await play(steps, new Fake(), {options:{maxTurns:2,timeoutMs:undefined}});
+  assert.equal(limited.result.kind,'blocked');
+  assert.match(limited.result.reason,/Turn budget/);
+  assert.equal(limited.requests.length,2);
+  const timed = await play([[{wait:2000}]],new Fake(),{options:{maxTurns:undefined,timeoutMs:100}});
+  assert.equal(timed.result.kind,'stopped');
+  assert.match(timed.result.reason,/Time budget/);
+});
+
 test('stop ends a running step at once and nothing follows', async () => {
   const world = new Fake('desktop', async (_step, signal) => { await delay(10000, undefined, { signal }); });
   const started = performance.now();
-  const { result } = await play([[{ click: [5, 5] }, { click: [6, 6] }]], world, { during: async session => {
+  const { result } = await play([[{ click: [5, 5] }, { click: [6, 6] }]], world, { options:{maxTurns:undefined,timeoutMs:undefined}, during: async session => {
     await delay(300);
     session.stop();
   } });

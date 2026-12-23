@@ -2,7 +2,7 @@ import { imageSize } from 'image-size';
 import { z } from 'zod';
 import { AgentError, StepError, appSchema, type App } from './contract.js';
 import { Driver } from './cua.js';
-import { access, type Access } from './input.js';
+import { access, batchName, type Access } from './input.js';
 import { pageUrl } from './page.js';
 import { Apps } from './targets.js';
 import type { Frame } from './view.js';
@@ -135,6 +135,7 @@ Use a focused get_window_state (pid, window_id, query, tree_format:"elements") o
     this.desktop = false;
     if ('describe' in step) {
       const tool = this.tools.get(step.describe);
+      this.stage?.activity?.(tool ? `describe · ${tool.name}` : 'describe')(!!tool);
       this.result = tool ? bounded(tool) : 'Tool unavailable. Choose from the advertised names.';
       return noInput;
     }
@@ -144,6 +145,7 @@ Use a focused get_window_state (pid, window_id, query, tree_format:"elements") o
       const app = step.app ?? (this.hints.apps?.length === 1 ? this.hints.apps[0]?.app : undefined);
       const title = step.title ?? this.hints.apps?.find(a => a.app === app)?.title;
       let dispatched = false;
+      const finish = this.stage?.activity?.('locate');
       const beforeSelect = async (window: number) => {
         await this.hints.yieldInput?.(turn, { channel: 'background', window });
         dispatched = true;
@@ -157,11 +159,14 @@ Use a focused get_window_state (pid, window_id, query, tree_format:"elements") o
         signal.throwIfAborted();
         if (!(error instanceof AgentError)) throw error;
         this.result = bounded({verified:false, reason:error.message});
+      } finally {
+        finish?.(this.observed);
       }
       return {dispatched};
     }
     const tool = this.tools.get(step.cua);
     if (!tool) {
+      this.stage?.activity?.('unknown')(false);
       this.result = 'No such tool was advertised. Nothing sent. Check the name.';
       return noInput;
     }
@@ -179,6 +184,10 @@ Use a focused get_window_state (pid, window_id, query, tree_format:"elements") o
     turn.throwIfAborted();
     if (use) this.stage?.foreground?.(use.channel !== 'background', use.channel === 'keyboard');
     this.calls++;
+    const batch = tool.name === 'run_steps' && Array.isArray(step.args.steps) ? step.args.steps : [];
+    const names = batch.slice(0, 4).map(batchName).filter(name => name && this.tools.has(name));
+    const finish = this.stage?.activity?.(names.length ? `run_steps · ${names.join(' → ')}${batch.length > 4 ? ' …' : ''}` : tool.name);
+    let returned = false;
     try {
       const reply = await this.driver.call(step.cua,step.args,readOnly ? turn : signal,120000);
       const blocks = z.array(z.unknown()).parse(reply.content);
@@ -205,6 +214,7 @@ Use a focused get_window_state (pid, window_id, query, tree_format:"elements") o
         details:data && failed ? messages : undefined});
       this.observed = !failed && !!(picture || data || messages.length);
       const confirmed = state?.ok === true || state?.status === 'ok';
+      returned = !failed;
       return {dispatched:!readOnly && !refused, more:step.more && !failed && (readOnly || confirmed)};
     } catch (error) {
       signal.throwIfAborted();
@@ -212,6 +222,7 @@ Use a focused get_window_state (pid, window_id, query, tree_format:"elements") o
       this.result = 'Observation unavailable. Inspect the current target or use another read method.';
       return noInput;
     } finally {
+      finish?.(returned);
       if (use) this.stage?.foreground?.(false);
     }
   }

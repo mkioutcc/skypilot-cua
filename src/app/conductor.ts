@@ -8,8 +8,8 @@ import { DesktopWorld, requestedScreen, screenFor, type Body, type Shell } from 
 import { doubleEscape, Hand } from '../hand.js';
 import type { Message } from '../model.js';
 import type { Preferences } from '../preferences.js';
-import { Session, type Result } from '../session.js';
-import { Apps, soleTarget, WindowWorld } from '../targets.js';
+import { Session, type Limits, type Result } from '../session.js';
+import { Apps, displayLaunch, soleTarget, WindowWorld } from '../targets.js';
 import { belongsTo, desktopReachable, device, foreground, identify, ownedBy, raise, refusesInput, windowAt, windowExists, windowRect, wake } from '../win32.js';
 import type { Stage, WindowTarget, World } from '../world.js';
 import { LiveEye } from './eye.js';
@@ -18,7 +18,7 @@ import type { Text } from './text.js';
 import type { Bar, Overlay } from './windows.js';
 
 type Setup = { bar: Bar; overlay: Overlay; text: Text; preferences: () => Preferences; model: () => Promise<ModelConfig>; restyle: (look: { background?: string; text?: string }) => void };
-type Request = { backgroundOnly?: boolean; goal: string; apps?: App[]; foreground: boolean; plan?: boolean; speaking?: boolean; from?: string };
+type Request = Limits & { backgroundOnly?: boolean; goal: string; apps?: App[]; foreground: boolean; plan?: boolean; speaking?: boolean; from?: string };
 
 const stopWords = /^(停|停止|停下來?|先停|不要動|取消|stop|cancel|abort)[。.!！]?$/iu;
 const noise = /^(嗯+|啊+|呃+|喔+|哦+|欸+|誒+|um+|uh+|hm+|ah+|oh+)[。.!！]?$/iu;
@@ -140,6 +140,11 @@ export class Conductor {
   private stage(): Stage {
     const { bar, overlay } = this.setup;
     return {
+      activity: name => {
+        const start = performance.now();
+        bar.send({ type: 'activity', name });
+        return returned => bar.send({ type: 'activity', name, returned, ms: Math.round(performance.now() - start) });
+      },
       view: (target, screen) => {
         this.target = target;
         this.locate(screen);
@@ -184,22 +189,26 @@ export class Conductor {
   }
 
   private async arrive({ goal, apps: named, foreground: visible, backgroundOnly, plan }: Request, signal: AbortSignal): Promise<World> {
-    const apps = new Apps(this.driver);
     const auto = !plan && !backgroundOnly && { hand: this.hand, shield: this.body.shell.shield };
     const displays = this.eye.screens();
+    const requestedDisplay = requestedScreen(goal, displays);
     let initial: WindowInfo | undefined;
-    if (auto && displays.length > 1 && (visible || !named?.length)) {
+    let destination;
+    if (!plan && displays.length > 1 && (requestedDisplay || (auto && (visible || !named?.length)))) {
       try {
         const rows = await this.driver.windows(signal);
-        initial = soleTarget(goal, rows, named?.length ? named : undefined);
+        if (requestedDisplay) destination = displayLaunch(goal, rows, displays, this.body.shell);
+        const candidates = requestedDisplay ? rows.filter(w => screenFor(displays, windowRect(w.window_id)) === requestedDisplay) : rows;
+        initial = soleTarget(goal, candidates, named?.length ? named : undefined, !visible && !requestedDisplay);
       } catch { signal.throwIfAborted(); }
     }
+    const apps = new Apps(this.driver, destination);
     if (visible && !plan) {
       return new DesktopWorld({ ...this.body, apps }, goal, initial);
     }
 
     const requested = named ?? [];
-    const first = requestedScreen(goal, displays) ?? (initial && screenFor(displays, windowRect(initial.window_id)));
+    const first = requestedDisplay ?? (initial && screenFor(displays, windowRect(initial.window_id)));
     if (first) displays.sort((a, b) => Number(b === first) - Number(a === first));
     // Annotations need screen coordinates, not pixels relative to a background window.
     if (/圈出|標註|標示|指出|在哪裡|在哪裏|怎么|怎麼|where is|show me|point (?:at|to)|highlight/i.test(goal)) initial = undefined;
@@ -228,7 +237,7 @@ export class Conductor {
     this.task = request;
     this.oldMarks = true;
     const session = new Session(
-      { model: this.setup.model, execute: !request.plan, instructions, maxTurns: 120, timeoutMs: 30 * 60000,
+      { model: this.setup.model, execute: !request.plan, instructions, maxTurns: request.maxTurns, timeoutMs: request.timeoutMs,
         computer: request.plan || request.backgroundOnly ? undefined : {apps:request.apps, foreground:request.foreground, yieldInput: this.hand.yield.bind(this.hand)} }, request.goal,
       { stage: this.stage(), talk, speaking: request.speaking });
     this.session = session;
@@ -284,11 +293,11 @@ export class Conductor {
   }
 
   /** A task from a coding agent. It has its own conversation, on the same desktop. */
-  async delegate({ goal, apps, foreground: visible, backgroundOnly, plan, from }: Delegated, gone: AbortSignal): Promise<Result | { kind: 'busy'; reason: string }> {
+  async delegate({ goal, apps, foreground: visible, backgroundOnly, plan, from, maxTurns, timeoutMs }: Delegated, gone: AbortSignal): Promise<Result | { kind: 'busy'; reason: string }> {
     if (this.session) return { kind: 'busy', reason: 'SkyPilot is working on another task. Try again when it has finished.' };
     const { bar } = this.setup;
     if (!bar.visible) bar.show(false, true);
-    const result = await this.run({ goal, apps, foreground: visible, backgroundOnly, plan, from }, [], gone);
+    const result = await this.run({ goal, apps, foreground: visible, backgroundOnly, plan, from, maxTurns, timeoutMs }, [], gone);
     this.report(result);
     return result;
   }

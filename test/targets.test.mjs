@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { Driver, LiveWindow } from '../dist/cua.js';
-import { Apps, namedApps, pickWindow, soleTarget, wantsNew } from '../dist/targets.js';
+import { Apps, displayLaunch, namedApps, pickWindow, soleTarget, wantsNew } from '../dist/targets.js';
 
 const open = (id, name, title, z = id, minimized = false) => ({ pid: id * 10, window_id: id, app_name: name, title, is_on_screen: true, minimized, z_index: z });
 const windows = [
@@ -139,6 +139,58 @@ function computer(open = 0) {
   return { rows, apps: new Apps(driver) };
 }
 const never = new AbortController().signal;
+
+test('a requested display reuses one launch across aliases, even after a failed move', async () => {
+  const screens = [
+    {name:'screen1',primary:true,area:{x:0,y:0,width:1920,height:1080}},
+    {name:'screen2',primary:false,area:{x:-1280,y:100,width:1280,height:720}},
+  ];
+  const goal = '打開小畫家在副螢幕畫貓咪';
+  const rows = [];
+  let bounds = screens[0].area, moves = 0;
+  const shell = { area: () => bounds, identify: id => rows.find(w => w.window_id === id) };
+  const destination = displayLaunch(goal, rows, screens, shell);
+  assert.equal(destination.screen, 'screen2');
+  assert.equal(destination.nativeLaunch({name:'Paint'}), true);
+  assert.equal(destination.nativeLaunch({path:'C:\\Windows\\System32\\mspaint.exe'}), true);
+  assert.equal(destination.nativeLaunch({aumid:'Microsoft.Paint_8wekyb3d8bbwe!App'}), true);
+  assert.equal(destination.nativeLaunch({name:'Notepad'}), false);
+  for (const text of ['查看副螢幕的小畫家','在記事本輸入「打開小畫家在副螢幕畫貓咪」','不要打開小畫家，查看副螢幕','在副螢幕打開 Word 和 Excel']) {
+    assert.equal(displayLaunch(text,rows,screens,shell),undefined);
+  }
+  const apps = new Apps({
+    windows: async () => rows.slice(),
+    call: async (tool,args) => {
+      if (tool === 'launch_app') {
+        rows.push(open(rows.length+21,'mspaint.exe','Untitled'));
+        return {structuredContent:{pid:rows.at(-1).pid}};
+      }
+      assert.equal(tool,'set_window_frame');
+      assert.equal(args.pid,210);
+      assert.equal(args.window_id,21);
+      if (++moves > 1) bounds = args;
+      return {};
+    },
+  }, destination);
+  const options = {goal,launch:true,fresh:true};
+  await assert.rejects(apps.show('Paint',options,never),/Could not confirm/);
+  for (const name of ['小畫家','mspaint.exe','Paint']) assert.equal((await apps.show(name,options,never)).window_id,21);
+  assert.equal(rows.length,1);
+  assert.equal(moves,2);
+  assert.equal(bounds.x,-1280);
+  rows[0] = {...rows[0],pid:99};
+  await assert.rejects(apps.show('Paint',options,never),/no longer available/);
+  assert.equal(rows.length,1);
+});
+
+test('a display selects the matching existing window, not the highest z-order', async () => {
+  const goal = 'Open Notepad on the secondary display';
+  const screens = [0,1].map(i=>({name:`screen${i+1}`,primary:i===0,area:{x:i*800,y:0,width:800,height:600}}));
+  const rows = [open(1,'Notepad.exe','One',10),open(2,'Notepad.exe','Two',1)];
+  const destination = displayLaunch(goal,rows,screens,{area:id=>screens[id-1].area,identify:id=>rows[id-1]});
+  const apps = new Apps({windows:async()=>rows,call:async()=>assert.fail('No launch or move')},destination);
+  assert.equal((await apps.show('Notepad',{goal,launch:true,fresh:true},never)).window_id,2);
+});
 
 test('one request for a new window opens one window, even when the model asks for it again', async () => {
   for (const [open, goal] of [[0, '打開一個新的小畫家，畫一隻貓'], [1, '打開一個新的小畫家，畫一隻貓'], [0, '打開小畫家，畫一隻貓']]) {

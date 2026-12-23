@@ -5,6 +5,7 @@ import { z } from 'zod';
 import { AgentError, pidSchema, StepError, type App, type Targets, type WindowMatch } from './contract.js';
 import { diagnostics, isShell, nativeConsole, projectLookup, remoteTask, routingText, webRemote } from './terminal.js';
 import { Driver, LiveWindow, type WindowInfo } from './cua.js';
+import { requestedScreen, screenFor, type Screen, type Shell } from './desktop.js';
 import { findPage } from './page.js';
 import type { Surface, World } from './world.js';
 
@@ -136,12 +137,13 @@ export function pickWindow({ app, title }: App, goal: string, windows: WindowInf
 }
 
 /** Unlike an explicit open, an inferred first view must never use z-order to break a tie. */
-export function soleTarget(goal: string, windows: WindowInfo[], hints = namedApps(goal, windows)) {
+export function soleTarget(goal: string, windows: WindowInfo[], hints = namedApps(goal, windows), canRestore = false) {
   const [hint] = hints;
   if (!hint || hints.length !== 1 || wantsNew(goal, hint.app)) return;
   const rows = windows.filter(w => matchesApp(hint.app, w) &&
     (!hint.title || normalize(w.title).includes(normalize(hint.title))));
-  if (rows.length === 1 && !rows[0]!.minimized && rows[0]!.is_on_screen) return rows[0];
+  const [row] = rows;
+  if (row && rows.length === 1 && (row.minimized ? canRestore : row.is_on_screen)) return row;
 }
 
 export const wantsNew = (goal: string, app: string) => {
@@ -153,6 +155,53 @@ type OpenOptions = WindowMatch & { goal: string; fresh: boolean; launch: boolean
 type Binding = { pid: number; window: number; owner: string; prepared: boolean };
 const identity = (w: WindowInfo) => w.pid + ':' + w.window_id;
 const boundTo = (b: Binding, w: WindowInfo) => w.pid === b.pid && w.window_id === b.window && windowName(w) === b.owner;
+
+/** A display is a destination only for an explicit, single-app launch. Merely
+ * asking about a display must never move a window. */
+export function displayLaunch(goal: string, windows: WindowInfo[], screens: Screen[], shell: Pick<Shell, 'area' | 'identify'>) {
+  const text = routingText(withoutQuotes(goal));
+  const display = requestedScreen(text, screens);
+  if (!display || screens.length < 2 || !/(?:打開|開啟|啟動|打开|开启|启动|\b(?:open|launch|start)\b)/iu.test(text) ||
+      /(?:不要|別|勿|不用|禁止|不要再|don't|do not|never)\s*(?:打開|開啟|啟動|打开|开启|启动|open|launch|start)/iu.test(text)) return;
+  const names = namedApps(text, windows);
+  const app = names[0]?.app;
+  if (!app || names.length !== 1 || remoteTask(text)) return;
+  const matches = (name: string) => family(name).names[0] === app;
+  const onScreen = (w: WindowInfo) => screenFor(screens, shell.area(w.window_id)) === display;
+  return {
+    app, screen: display.name, matches, onScreen,
+    nativeLaunch(args: Record<string, unknown>) {
+      const name = args.path ?? args.aumid ?? args.bundle_id ?? args.name;
+      if (typeof name !== 'string') return false;
+      const id = family(app).start?.aumid;
+      if (!(typeof id === 'string' && normalize(id) === normalize(name)) && !matches(name.split(/[\\/]/).at(-1)!)) return false;
+      if (args.additional_arguments || args.urls) throw new StepError('Use open for the requested display, then open the document in that window.');
+      return true;
+    },
+    async place(driver: Driver, row: WindowInfo, signal: AbortSignal) {
+      const { pid, window_id } = row;
+      const owns = () => shell.identify?.(window_id)?.pid === pid;
+      if (row.minimized && process.platform === 'win32') {
+        const { wake } = await import('./win32.js');
+        signal.throwIfAborted();
+        if (!owns()) throw new StepError('The minimized window changed owners.');
+        wake(window_id);
+        await delay(350, undefined, { signal });
+        if (!(await driver.windows(signal, {pid})).some(w => w.window_id === window_id && w.pid === pid && !w.minimized)) {
+          throw new StepError('The requested window is still minimized.');
+        }
+      }
+      const rect = shell.area(window_id);
+      if (!owns() || !rect) throw new StepError('The requested window is unavailable.');
+      if (onScreen(row)) return;
+      const area = display.workArea ?? display.area;
+      const width = Math.min(area.width, rect.width), height = Math.min(area.height, rect.height);
+      const x = area.x + Math.floor((area.width - width) / 2), y = area.y + Math.floor((area.height - height) / 2);
+      await driver.call('set_window_frame', { pid, window_id, x, y, width, height }, signal);
+      if (!owns() || !onScreen(row)) throw new StepError(`Could not confirm the window on ${display.name}. Do not launch another instance.`);
+    },
+  };
+}
 
 // Serialize the observation AND launch. Two callers can otherwise both read an
 // empty list before either has registered its launch. Share only launch state
@@ -170,7 +219,7 @@ export class Apps {
   private readonly bindings = new Map<string, Binding>();
   private readonly launches: Launches;
 
-  constructor(readonly driver: Driver) {
+  constructor(readonly driver: Driver, readonly destination?: ReturnType<typeof displayLaunch>) {
     this.launches = launches.get(driver) ?? new Launches();
     launches.set(driver, this.launches);
   }
@@ -239,7 +288,16 @@ export class Apps {
   }
 
   show(app: string, options: OpenOptions, signal: AbortSignal): Promise<WindowInfo> {
-    const next = this.launches.ready.then(() => this.select(app, options, signal));
+    const next = this.launches.ready.then(async () => {
+      const dest = this.destination;
+      if (!dest?.matches(app)) return this.select(app, options, signal);
+      const bound = this.bindings.get(dest.app);
+      const fresh = !bound && wantsNew(options.goal, dest.app);
+      if (fresh && options.existing) throw new StepError('A separate window was requested.');
+      const row = await this.select(app, { ...options, fresh }, signal);
+      await dest.place(this.driver, row, signal);
+      return row.minimized ? { ...row, minimized: false } : row;
+    });
     this.launches.ready = next.then(() => {}, () => {});
     return next;
   }
@@ -312,6 +370,15 @@ export class Apps {
     const remote = diagnostics(options.goal, key) && remoteTask(options.goal);
     const local = nativeConsole(key) && !options.title && !remote;
     if (!options.title && nativeConsole(key)) candidates = candidates.filter(w => remoteWindow(w, false) === remote);
+    const dest = this.destination;
+    if (dest?.matches(app) && !options.fresh) {
+      if (binding && !candidates.some(w => boundTo(binding, w))) throw new StepError('The target is no longer available. No replacement was launched.');
+      if (!binding && !options.title) {
+        const here = candidates.filter(dest.onScreen);
+        if (here.length) candidates = here;
+        if (candidates.length > 1) throw new StepError('Several windows match. Specify the window title before continuing.');
+      }
+    }
     if (binding && !options.title && (!options.fresh || binding.prepared)) {
       const bound = candidates.find(w => boundTo(binding, w));
       if (bound) {
@@ -379,6 +446,7 @@ type WindowOptions = {
 /** Up to a handful of app windows, each controlled in the background. */
 export class WindowWorld implements World {
   readonly kind = 'window';
+  get destination() { return this.apps?.destination; }
   readonly views = new Map<string, Surface>();
   private readonly sources = new Map<string, { pid: number; window?: number; view: LiveWindow }>();
 

@@ -15,6 +15,13 @@ const keyboard = new Set(['press_key', 'hotkey', 'type_text', 'set_value']);
 const page = new Set(['browser_click', 'browser_type', 'browser_pointer', 'browser_select', 'browser_navigate']);
 const unknown: Access = { channel: 'pointer' };
 
+export function batchName(step: unknown) {
+  if (!object(step)) return;
+  const names = Object.keys(step).filter(k => !['wait_for', 'expect', 'timeout_ms'].includes(k));
+  if (!names.length) return null;
+  return typeof step.tool === 'string' ? step.tool : names.length === 1 ? names[0] : undefined;
+}
+
 /** A batch is only as isolated as its least isolated step. CUA accepts three step spellings. */
 export function access(tool: string, args: Args): Access | undefined {
   if (tool === 'start_session' || tool === 'end_session' || tool === 'get_session') return;
@@ -24,9 +31,8 @@ export function access(tool: string, args: Args): Access | undefined {
     let batch: Access | undefined;
     for (const step of steps) {
       if (!object(step)) return unknown;
-      const names = Object.keys(step).filter(k => !['wait_for', 'expect', 'timeout_ms'].includes(k));
-      if (!names.length) continue;
-      const name = typeof step.tool === 'string' ? step.tool : names.length === 1 ? names[0] : undefined;
+      const name = batchName(step);
+      if (name === null) continue;
       if (!name || name === 'run_steps') return unknown;
       const options = step.tool ? step.args ?? step : step[name];
       if (!object(options)) return unknown;

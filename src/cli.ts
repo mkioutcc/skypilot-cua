@@ -30,7 +30,7 @@ Targets: name an app in your task or use --app NAME [--title TEXT].
          --pid N or --target name=PID pins a process (plan only unless --execute).
 Model:   SKYPILOT_MODEL, SKYPILOT_BASE_URL and SKYPILOT_API_KEY
          or --model ID [--config FILE [--provider ID] [--key-env NAME]] [--effort low]
-Limits:  --max-turns 60 (2-200), --timeout 900 (seconds, 5-3600)
+Optional limits: --max-turns N (2-200), --timeout SECONDS (5-3600). No task limits by default.
 
 --plan shows the next steps without input. Windows starts in the background and borrows
 focus when needed. Use --background to forbid that, or --foreground to start on screen.
@@ -70,7 +70,7 @@ function argumentsFromHost() {
       'mcp-only': { type: 'boolean' }, 'skill-only': { type: 'boolean' }, 'update-skill': { type: 'boolean' },
       pid: { type: 'string' }, target: { type: 'string', multiple: true },
       'key-env': { type: 'string' }, model: { type: 'string' }, config: { type: 'string' }, provider: { type: 'string' }, effort: { type: 'string' },
-      'max-turns': { type: 'string', default: '60' }, timeout: { type: 'string', default: '900' }, patience: { type: 'string', default: '100' },
+      'max-turns': { type: 'string' }, timeout: { type: 'string' }, patience: { type: 'string', default: '100' },
     } });
   } catch {
     throw new AgentError('Invalid option. Run skypilot --help.');
@@ -135,7 +135,8 @@ async function main() {
     backgroundOnly: values.background,
     targets, model: () => loadModel(values), foreground: values.foreground ?? false, execute: !values.plan && (!targets || Boolean(values.execute)),
     ownModel: Boolean(values.model ?? values.config ?? values.provider ?? values.effort),
-    maxTurns: limit(values['max-turns'], 2, 200), timeoutMs: 1000 * limit(values.timeout, 5, 3600),
+    maxTurns: values['max-turns'] === undefined ? undefined : limit(values['max-turns'], 2, 200),
+    timeoutMs: values.timeout === undefined ? undefined : 1000 * limit(values.timeout, 5, 3600),
   };
   if (command === 'mcp') return serve(settings, shutdown.signal, 1000 * limit(values.patience, 1, 3600));
   const goal = goalSchema.safeParse(args.join(' '));

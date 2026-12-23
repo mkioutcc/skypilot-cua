@@ -1,9 +1,19 @@
 <!doctype html>
 <html>
 <meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' file:; style-src 'self' file:">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' file:; style-src 'self' file:; img-src 'self' file:">
 <title>SkyPilot</title>
 <link rel="stylesheet" href="settings.css">
+<aside>
+  <header><img src="icon.png" width="32" height="32" alt="">SkyPilot</header>
+  <nav>
+    <button aria-controls="model"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m12 2 9 5v10l-9 5-9-5V7zM3 7l9 5 9-5M12 12v10M7.5 4.5l9 5"/></svg><span></span></button>
+    <button aria-controls="work"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 3l16 8-7 2-3 8zM15 15l5 5"/></svg><span></span></button>
+    <button aria-controls="memory"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="6" cy="6" r="3"/><circle cx="18" cy="18" r="3"/><path d="M9 6h8a3 3 0 0 1 0 6H7a3 3 0 0 0 0 6h8"/></svg><span></span></button>
+    <button aria-controls="general"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7h4m6 0h8M3 17h8m6 0h4"/><circle cx="10" cy="7" r="3"/><circle cx="14" cy="17" r="3"/></svg><span></span></button>
+  </nav>
+  <small id="version"></small>
+</aside>
 <main id="form"></main>
 <p id="toast" role="status"></p>
 <script type="module" src="../dist/app/settings.js"></script>

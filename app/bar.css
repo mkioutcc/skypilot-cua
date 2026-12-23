@@ -98,6 +98,28 @@ textarea {
 #status b { height: 12px; width: 2px; background: var(--accent); border-radius: 4px; &:first-child, &:last-child { height: 7px; } }
 #mood { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #hint { margin-left: auto; white-space: nowrap; color: var(--muted); }
+#activity {
+  flex: none; margin: 0 1px 8px; font-size: 12px; color: var(--soft); cursor: auto;
+  border-radius: 10px; background: #92cfff0c; box-shadow: inset 0 0 0 1px #b4ddff14;
+  summary { display: flex; gap: 8px; align-items: center; cursor: pointer; padding: 7px 10px; border-radius: inherit; }
+  summary::before { content: ''; width: 6px; height: 6px; border-right: 1.5px solid; border-bottom: 1.5px solid; rotate: -45deg; }
+  &[open] summary::before { rotate: 45deg; }
+  summary:hover { background: #92cfff10; }
+  summary:focus-visible, #steps:focus-visible { outline: 2px solid var(--sky); outline-offset: -2px; }
+  #activity-label { flex: none; color: var(--sky); }
+  #latest, code { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+  #latest { margin-left: auto; }
+  #steps { max-height: 100px; overflow: auto; scrollbar-width: thin; user-select: text; padding: 0 10px 4px; }
+  [role=listitem] { display: grid; grid-template-columns: minmax(0,1fr) auto 62px; gap: 8px; padding: 6px 0; border-top: 1px solid #d1eaff14; color: var(--mint); }
+  code { color: var(--ink); font: 12px/18px Consolas, monospace; }
+  [data-state=pending] { color: var(--sky); }
+  [data-state=uncertain] { color: var(--amber); }
+  #steps span { text-align: end; font-variant-numeric: tabular-nums; color: var(--soft); }
+}
+.compact #activity, main:has(#review.open) #activity { display: none; }
+@media (prefers-reduced-motion: no-preference) {
+  #activity summary::before { transition: rotate .16s var(--ease); }
+}
 #feed { flex: 0 1 auto; min-block-size: 0; cursor: auto; }
 #feed > div { background: var(--note); color: var(--note-text); border-radius: 13px; }
 ol { list-style: none; padding: 4px 5px 14px; max-block-size: min(222px,100%); overflow-y: auto; display: flex; flex-direction: column; gap: 11px; user-select: text; scrollbar-width: thin; scrollbar-color: #92adca66 transparent; }

@@ -23,7 +23,7 @@ export class LiveEye implements Eye {
   private sources(): Source[] {
     const primary = screen.getPrimaryDisplay().id;
     return screen.getAllDisplays().map((display, i) => ({ name: `screen${i + 1}`, area: physicalArea(display),
-      display, displayId: display.id, primary: display.id === primary }));
+      workArea: screen.dipToScreenRect(null, display.workArea), display, displayId: display.id, primary: display.id === primary }));
   }
 
   location(window: number) {

@@ -6,6 +6,7 @@ export type Mood = 'idle' | 'listening' | 'thinking' | 'acting' | 'paused' | 're
 export type Microphone = { state: 'off' } | { state: 'starting' } | { state: 'on' } | { state: 'downloading'; share: number } | { state: 'failed'; reason: 'denied' | 'missing' | 'download' | 'engine' };
 
 export type ToBar =
+  | { type: 'activity'; name: string; returned?: boolean; ms?: number }
   | { type: 'hello'; locale: string; shortcut: string; look: Look; microphone: string; welcome: boolean; autoHide: boolean; background: boolean }
   | { type: 'mood'; mood: Mood; busy: boolean; task?: string; from?: string; foreground?: boolean; location?: { screen: string; app?: string } }
   | { type: 'say'; kind: 'reply' | 'answer' | 'question' | 'problem' | 'notice'; text: string }

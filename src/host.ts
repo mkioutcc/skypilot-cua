@@ -20,7 +20,7 @@ export type Settings = Limits & {
   execute: boolean;
   foreground: boolean;
 };
-export type Task = Omit<Delegated, 'op' | 'plan'>;
+export type Task = Omit<Delegated, 'op' | 'plan' | keyof Limits>;
 export type Running = { status: () => unknown; stop: () => void; steer: (text: string) => void };
 
 const require = createRequire(import.meta.url);
@@ -102,7 +102,8 @@ export async function perform(settings: Settings, task: Task, signal: AbortSigna
     if (await reachable() || (executable && await startApp(executable, ['--background']))) {
       started({ status: () => ask({ op: 'status' }), stop: () => void ask({ op: 'stop' }), steer: text => void ask({ op: 'steer', text }) });
       const backgroundOnly = settings.backgroundOnly || task.backgroundOnly;
-      const result = await ask({ op: 'run', ...task, backgroundOnly, foreground: !backgroundOnly && (settings.foreground || task.foreground), plan: !settings.execute }, signal);
+      const result = await ask({ op: 'run', ...task, backgroundOnly, foreground: !backgroundOnly && (settings.foreground || task.foreground),
+        plan: !settings.execute, maxTurns: settings.maxTurns, timeoutMs: settings.timeoutMs }, signal);
       if (result) return result;
     }
   }

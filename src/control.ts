@@ -14,7 +14,8 @@ const request = z.discriminatedUnion('op', [
   z.object({ op: z.literal('show') }),
   z.object({ op: z.literal('quit') }),
   z.object({ op: z.literal('steer'), text: goalSchema }),
-  z.object({ op: z.literal('run'), goal: goalSchema, apps: z.array(appSchema).max(4).optional(), foreground: z.boolean(), backgroundOnly: z.boolean().optional(), plan: z.boolean(), from: z.string().max(80) }),
+  z.object({ op: z.literal('run'), goal: goalSchema, apps: z.array(appSchema).max(4).optional(), foreground: z.boolean(), backgroundOnly: z.boolean().optional(), plan: z.boolean(), from: z.string().max(80),
+    maxTurns: z.int().min(2).max(200).optional(), timeoutMs: z.int().min(5000).max(3600000).optional() }),
 ]);
 export type ControlRequest = z.infer<typeof request>;
 export type Delegated = Extract<ControlRequest, { op: 'run' }>;

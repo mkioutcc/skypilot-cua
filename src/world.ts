@@ -48,6 +48,7 @@ export interface Surface {
 
 export interface World {
   readonly kind: 'window' | 'desktop';
+  readonly destination?: { app: string; screen: string; nativeLaunch(args: Record<string, unknown>): boolean };
   readonly views: ReadonlyMap<string, Surface>;
   follow?(alias: string): string;
   select?(alias: string, signal: AbortSignal): Promise<void>;
@@ -61,10 +62,24 @@ export type Phase = 'starting' | 'looking' | 'thinking' | 'acting' | 'listening'
 /** Where the user follows along. */
 export interface Stage {
   phase(phase: Phase): void;
+  /** Only a known action name crosses into the UI, never arguments or tool output. */
+  activity?(name: string): (returned: boolean) => void;
   view?(target?: WindowTarget, screen?: string): void;
   foreground?(active: boolean, keyboard?: boolean): void;
   taken?(): void;
   show(step: Guidance, frame: Frame): void;
   /** Resolves when the user had time to object. */
   review(text: string, signal: AbortSignal): Promise<void>;
+}
+
+export async function followAction<T>(stage: Stage, name: string, run: () => Promise<T>) {
+  const finish = stage.activity?.(name);
+  try {
+    const result = await run();
+    finish?.(true);
+    return result;
+  } catch (error) {
+    finish?.(false);
+    throw error;
+  }
 }

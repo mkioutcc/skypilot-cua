@@ -12,6 +12,8 @@ const mode = find('mode', HTMLButtonElement);
 const target = find('target', HTMLElement);
 const pin = find('pin', HTMLButtonElement);
 const lines = find('lines', HTMLOListElement);
+const log = find('activity', HTMLDetailsElement);
+const steps = find('steps', HTMLElement);
 const review = find('review', HTMLElement);
 const clear = find('clear', HTMLButtonElement);
 const unfold = find('unfold', HTMLButtonElement);
@@ -32,6 +34,26 @@ let idle: ReturnType<typeof setTimeout> | undefined;
 let fading: ReturnType<typeof setTimeout> | undefined;
 
 const open = (id: string, on: boolean) => find(id, HTMLElement).classList.toggle('open', on);
+
+function record({ name, ms, returned }: Extract<ToBar, { type: 'activity' }>) {
+  log.hidden = false;
+  const follow = steps.scrollHeight - steps.scrollTop - steps.clientHeight < 8;
+  const row = steps.querySelector<HTMLElement>('[data-state="pending"]') ?? document.createElement('div');
+  const state = returned === undefined ? 'pending' : returned ? 'returned' : 'uncertain';
+  row.dataset.state = state;
+  row.setAttribute('role', 'listitem');
+  const duration = ms === undefined ? '' : ms < 1000 ? `${ms} ms` : `${(ms / 1000).toFixed(1)} s`;
+  const title = document.createElement('code');
+  title.textContent = title.title = name;
+  const time = document.createElement('span');
+  time.textContent = duration;
+  row.replaceChildren(title, text[state], time);
+  if (!row.isConnected) steps.append(row);
+  if (steps.childElementCount > 50) steps.firstElementChild?.remove();
+  find('latest', HTMLElement).textContent = `${name} · ${text[state]}`;
+  if (follow) steps.scrollTop = steps.scrollHeight;
+}
+log.addEventListener('toggle', () => { if (log.open) steps.scrollTop = steps.scrollHeight; });
 
 function activity() {
   clearTimeout(idle);
@@ -142,6 +164,8 @@ function hello(message: Extract<ToBar, { type: 'hello' }>) {
   label(pin, autoHide ? text.pin : text.unpin);
   label(orb, text.move);
   label(find('settings', HTMLButtonElement), text.settings);
+  find('activity-label', HTMLElement).textContent = text.activity;
+  log.title = text.activityHint;
   find('settings-label', HTMLElement).textContent = text.settings;
   label(find('hide', HTMLButtonElement), text.hide);
   label(unfold, text.unfold);
@@ -224,8 +248,11 @@ function showReview(words: string, ms: number) {
 sky.on((message: ToBar) => {
   switch (message.type) {
     case 'hello': return hello(message);
+    case 'activity': return record(message);
     case 'mood':
       if (!busy && message.busy) {
+        log.hidden = true;
+        steps.replaceChildren();
         caller = message.from ?? '';
         if (caller && message.task) line('you', message.task);
         else nextForeground = undefined;
@@ -340,7 +367,7 @@ let grip: { start: PointerEvent; moving: boolean } | undefined;
 card.addEventListener('pointerdown', event => {
   const target = event.target;
   if (grip || !event.isPrimary || event.button !== 0 || !(target instanceof Element)) return;
-  if (target.closest('#feed, #review, button:not(#orb)')) return;
+  if (target.closest('#feed, #review, #activity, button:not(#orb)')) return;
   if (target === input && input.value) return;
   event.preventDefault();
   card.setPointerCapture(event.pointerId);

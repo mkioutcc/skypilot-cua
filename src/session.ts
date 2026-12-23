@@ -16,10 +16,10 @@ import { instructions } from './prompt.js';
 import { dragEffect, identical, mostlySame, sameView, type Frame } from './view.js';
 import { AddressBlocked, opensTab } from './address.js';
 import { Progress } from './progress.js';
-import { Changed, NeedsDesktop, Taken, Unsent, type Phase, type Stage, type Surface, type World } from './world.js';
+import { Changed, NeedsDesktop, Taken, Unsent, followAction, type Phase, type Stage, type Surface, type World } from './world.js';
 import { channel } from './input.js';
 
-export type Limits = { maxTurns: number; timeoutMs: number };
+export type Limits = { maxTurns?: number; timeoutMs?: number };
 export type Options = Limits & { computer?: ComputerHints; model: () => Promise<ModelConfig>; execute: boolean; instructions: string };
 
 type Outcome =
@@ -124,8 +124,8 @@ export class Session {
   }
 
   async run(caller: AbortSignal, arrive: (signal: AbortSignal) => Promise<World>): Promise<Result> {
-    const timeout = AbortSignal.timeout(this.options.timeoutMs);
-    const signal = AbortSignal.any([caller, timeout, this.stopping.signal]);
+    const timeout = this.options.timeoutMs === undefined ? undefined : AbortSignal.timeout(this.options.timeoutMs);
+    const signal = AbortSignal.any([caller, this.stopping.signal, ...(timeout ? [timeout] : [])]);
     let world: World | undefined;
     let outcome: Outcome | { kind: 'stopped' | 'failed'; reason: string };
     try {
@@ -145,7 +145,7 @@ export class Session {
       outcome = await this.loop(world, signal);
       signal.throwIfAborted();
     } catch (error) {
-      if (signal.aborted) outcome = { kind: 'stopped', reason: timeout.aborted ? 'Time budget exhausted. Check any input already sent.' : 'Stopped. Check any input already sent.' };
+      if (signal.aborted) outcome = { kind: 'stopped', reason: timeout?.aborted ? 'Time budget exhausted. Check any input already sent.' : 'Stopped. Check any input already sent.' };
       else if (error instanceof NeedsDesktop) outcome = { kind: 'blocked', reason: `${error.message} Check any input already sent. No unconfirmed input was repeated in the foreground.` };
       else outcome = { kind: 'failed', reason: error instanceof AgentError ? error.message : `Unexpected problem: ${error instanceof Error ? error.message : 'unknown'}` };
     }
@@ -232,11 +232,11 @@ export class Session {
       this.stage.foreground?.(active, active);
     };
     try {
-      const result = await surface.terminal(query, signal, () => {
+      const result = await followAction(this.stage, 'terminal', () => surface.terminal!(query, signal, () => {
         this.stats.terminalSubmissions++;
         this.dispatched++;
         sent();
-      }, focus);
+      }, focus));
       this.stats.terminalWaitMs += result.waitMs;
       this.stats.terminalReadback = result.source;
       if (result.ready) this.stats.terminalReady++;
@@ -287,7 +287,8 @@ export class Session {
     const displays = screens.length > 1 ? `\n[Multiple displays. Primary: ${primary}. Each image covers only one view. Use {"switch":"screen2"} with the desired listed view to inspect another display. Never reuse coordinates across views.]` : '';
     const target = !native && this.computer && this.surface(world).target;
     const pinned = target ? `\n[Tracked window: pid=${target.pid}, window_id=${target.window_id}. Prefer get_window_state for this exact window, even if focus moves elsewhere.]` : '';
-    const talk = context(this.talk, this.words.final ? this.words.text : '', this.corrections, this.reports, now + displays + pinned + (this.computer?.context ?? ''));
+    const destination = world.destination ? `\n[Requested display: ${world.destination.screen}. Use {"open":${JSON.stringify(world.destination.app)}} to place or reuse the window there. Do not launch another instance to change displays.]` : '';
+    const talk = context(this.talk, this.words.final ? this.words.text : '', this.corrections, this.reports, now + displays + destination + pinned + (this.computer?.context ?? ''));
     if (!this.model) throw new AgentError('No model is set up.');
     const rules = (this.computer ? this.computer.instructions + '\n' : '') +
       instructions(world, this.options.instructions, Boolean(frame.screen), !this.computer && !!frame.controls?.items.length, !!native) +
@@ -346,6 +347,7 @@ export class Session {
   }
 
   private async loop(world: World, signal: AbortSignal): Promise<Outcome> {
+    const maxTurns = this.options.maxTurns ?? Infinity;
     this.active = world.views.keys().next().value ?? '@cua';
     let told = '';
     let toldAll = false;
@@ -379,7 +381,7 @@ export class Session {
         this.navigation = await Navigation.start(this.surface(world), frame, this.words.text, this.options.instructions, signal,
           task?.fields?.map(f => f.field));
       }
-      if (task?.route && task.route.length <= this.options.maxTurns) remaining.push(...task.route);
+      if (task?.route && task.route.length <= maxTurns) remaining.push(...task.route);
       this.stats.uiaMs += Math.round(performance.now() - start);
     }
     while (true) {
@@ -414,7 +416,7 @@ export class Session {
       for (const correction of this.corrections.slice(delivered)) this.tell('user', correction);
       delivered = this.corrections.length;
 
-      if (this.turns >= this.options.maxTurns) return { kind: 'blocked', reason: 'Turn budget exhausted. The task may be incomplete.' };
+      if (this.turns >= maxTurns) return { kind: 'blocked', reason: 'Turn budget exhausted. The task may be incomplete.' };
       this.turns++;
       const revision = this.revision.signal;
       const stale = new AbortController();
@@ -432,7 +434,7 @@ export class Session {
       const written: string[] = [];
       const steps: Step[] = [];
       const continuation = remaining.shift();
-      let reuse = !continuation && this.turns < this.options.maxTurns ? this.navigation?.next() : undefined;
+      let reuse = !continuation && this.turns < maxTurns ? this.navigation?.next() : undefined;
       const local = !!(reuse || continuation);
       let condition = continuation;
       let expected: Control | undefined;
@@ -455,7 +457,7 @@ export class Session {
       const watching = this.active !== '@cua' && !local && final && renewed < 2 ? this.outdated(world, seen, AbortSignal.any([turn, begun.signal]), signal).then(late => { if (late) stale.abort(); }) : undefined;
       try {
         const source = reuse ? [reuse] : continuation ? [{}] : this.reply(world, seen, turn, lens);
-        for await (const raw of source) {
+        for await (let raw of source) {
           if (!written.length) {
             begun.abort();
             await watching;
@@ -464,7 +466,13 @@ export class Session {
           // A stroke has its own readback. A later, non-drag operation needs
           // the new view and its own references before it can be planned.
           if (checkpoint && !(raw && typeof raw === 'object' && 'drag' in raw)) break;
-          const command = computerAction(raw);
+          let command = computerAction(raw);
+          // Native launches otherwise bypass window reuse and monitor selection.
+          if (command && 'cua' in command && command.cua === 'launch_app' && world.destination?.nativeLaunch(command.args)) {
+            if (!final || acted || nativeStep) break;
+            raw = { open: world.destination.app };
+            command = undefined;
+          }
           if (nativeStep && !command) break;
           if (command) {
             if (!this.computer) throw new StepError('Native tools are not available in this restricted session. Use the scoped visual view.');
@@ -572,7 +580,8 @@ export class Session {
             if (condition && 'field' in condition) writing = resolved.item;
             if (world.kind === 'desktop') this.stage.foreground?.(true, channel(step) === 'keyboard');
             try {
-              assisted = await this.act(this.surface(world), step, turn, signal, !!reuse, acted ? [] : unconfirmed, resolved.item, !!writing);
+              assisted = await followAction(this.stage, reuse ? 'navigate' : step.kind, () =>
+                this.act(this.surface(world), step, turn, signal, !!reuse, acted ? [] : unconfirmed, resolved.item, !!writing));
             } finally {
               if (world.kind === 'desktop') this.stage.foreground?.(false);
             }
@@ -620,7 +629,8 @@ export class Session {
             this.enter('acting');
             this.stats.firstActionMs ??= Math.round(performance.now() - this.start);
             const previous = this.active;
-            this.active = await world.open(step.app, step.fresh, turn, { title: step.title, existing: step.existing, elevated: step.elevated });
+            this.active = await followAction(this.stage, step.kind, () =>
+              world.open(step.app, step.fresh, turn, { title: step.title, existing: step.existing, elevated: step.elevated }));
             if (world.kind === 'window' && this.active === previous) {
               fact = 'The requested window is already the current view. No additional window was opened. Use this view or find a different existing window. Reopening does not elevate privileges.';
             } else {
@@ -631,13 +641,13 @@ export class Session {
             break;
           } else if (step.kind === 'switch') {
             if (!world.views.has(step.target)) throw new StepError(`Unknown view ${step.target}.`);
-            await world.select?.(step.target, turn);
+            await followAction(this.stage, step.kind, async () => world.select?.(step.target, turn));
             this.active = step.target;
             fact = `Now showing ${step.target}.`;
             break;
           } else if (step.kind === 'wait') {
             waited = true;
-            await delay(step.ms, undefined, { signal: turn });
+            await followAction(this.stage, step.kind, () => delay(step.ms, undefined, { signal: turn }));
           } else if (step.kind === 'review') {
             if (!this.options.execute) continue;
             this.enter('reviewing');
@@ -699,7 +709,7 @@ export class Session {
       }
       if (plan.length) return { kind: 'planned', actions: plan };
       if (finish && final && !acted && !interrupted && !revision.aborted && !recovered &&
-          this.turns < this.options.maxTurns && missingView(finish.kind === 'ask' ? finish.text : finish.answer)) {
+          this.turns < maxTurns && missingView(finish.kind === 'ask' ? finish.text : finish.answer)) {
         const target = this.surface(world).target;
         const next = Array.from(world.views).find(([name, surface]) => surface.primaryDisplay !== undefined && !inspected.has(name))?.[0];
         let retry = false;

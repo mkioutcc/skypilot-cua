@@ -3,8 +3,11 @@ import { find } from './bridge.js';
 import type { SettingsState, ToMain } from './messages.js';
 
 const zh = {
+  settings: '設定', general: '一般', memory: '導覽記憶', autoSave: '變更會自動儲存', connection: '模型連線',
+  empty: '還沒有記住的路徑', emptyHint: '在同一個背景視窗切換分頁或選取樹狀項目，確認成功後才能記住。一般點擊、繪圖和終端指令不會記錄。',
+  offHint: '開啟後才會學習與重用路徑。關閉不會刪除已記住的路徑。', uses: '重用次數', paths: '已記住的路徑',
   model: '模型', modelName: '模型名稱', baseUrl: 'API 網址', key: 'API 金鑰', keySaved: '已加密儲存。留空表示不變更。', keyInherit: '留空則使用 Windows 環境變數。金鑰只會加密存在這台電腦。',
-  inherited: '目前使用環境變數：{name}（{host}）', none: '尚未設定模型。', save: '儲存', forget: '移除金鑰', test: '測試連線', testing: '測試中…', works: '連線正常，回應 {detail}',
+  inherited: '環境變數提供的預設值：{name}（{host}）', none: '尚未設定模型。', save: '儲存', forget: '移除金鑰', test: '儲存並測試連線', testing: '測試中…', works: '連線正常，回應 {detail}',
   modelSpeed: '模型速度', default: '預設', fastest: '最快', fastestNote: '「最快」會要求優先處理並減少思考，費用通常較高。',
   work: '操作', actionSpeed: '動作速度', deliberate: '從容', balanced: '平衡', fast: '快速', quiet: '手動任務優先在背景執行', quietNote: '必要時暫用滑鼠或鍵盤，再回到背景。關閉後，手動任務直接在前景執行。', instructions: '自訂指示', instructionsHint: '例如：寄信一律用 Outlook。',
   learning: '記住已驗證的導覽步驟', routes: '本機導覽記憶（{count}）', removeRoute: '忘記',
@@ -15,8 +18,11 @@ const zh = {
   notes: '螢幕註記', background: '背景', text: '文字', sample: '看這裡', saved: '已儲存', version: '版本 {version}',
 };
 const en: typeof zh = {
+  settings: 'Settings', general: 'General', memory: 'Memory', autoSave: 'Changes save automatically', connection: 'Model connection',
+  empty: 'No saved routes yet', emptyHint: 'SkyPilot learns verified tab or tree selections in a single background window. It never records ordinary clicks, drawings or terminal commands.',
+  offHint: 'Turn this on to learn and reuse routes. Turning it off keeps saved routes.', uses: 'Reuses', paths: 'Saved routes',
   model: 'Model', modelName: 'Model name', baseUrl: 'API address', key: 'API key', keySaved: 'Stored encrypted. Leave empty to keep it.', keyInherit: 'Leave empty to use the Windows environment variables. The key is only stored encrypted on this computer.',
-  inherited: 'From environment variables: {name} ({host})', none: 'No model is set up yet.', save: 'Save', forget: 'Remove key', test: 'Test connection', testing: 'Testing…', works: 'Connected, answered in {detail}',
+  inherited: 'Environment defaults: {name} ({host})', none: 'No model is set up yet.', save: 'Save', forget: 'Remove key', test: 'Save and test', testing: 'Testing…', works: 'Connected in {detail}',
   modelSpeed: 'Model speed', default: 'Default', fastest: 'Fastest', fastestNote: 'Fastest asks for priority processing and less thinking. It usually costs more.',
   work: 'Actions', actionSpeed: 'Action speed', deliberate: 'Deliberate', balanced: 'Balanced', fast: 'Fast', quiet: 'Start manual tasks in the background', quietNote: 'SkyPilot briefly uses the mouse or keyboard when needed, then returns to the background. Turn this off to start in the foreground.', instructions: 'Custom instructions', instructionsHint: 'For example: Always use Outlook for email.',
   learning: 'Remember verified navigation steps', routes: 'Local routes ({count})', removeRoute: 'Forget',
@@ -65,41 +71,80 @@ async function save(values: Extract<ToMain, { type: 'save' }>['values']) {
 
 function field(label: string, control: HTMLElement, note = '') {
   control.id ||= `f${Math.random().toString(36).slice(2)}`;
-  return el('div', { class: 'field' }, el('label', { for: control.id }, label), control, ...(note ? [el('small', {}, note)] : []));
+  const hint = el('small', { id: `${control.id}-hint` }, note);
+  if (note) control.setAttribute('aria-describedby', hint.id);
+  return el('div', { class: 'field' }, el('label', { for: control.id }, label), control, ...(note ? [hint] : []));
 }
 function choices<T extends string>(legend: string, name: string, options: [T, string][], current: T, pick: (value: T) => void) {
   return el('fieldset', {}, el('legend', {}, legend), el('div', { class: 'choices' }, ...options.map(([value, label]) =>
     el('label', {}, el('input', { type: 'radio', name, value, checked: value === current, change: () => pick(value) }), label))));
 }
-const section = (title: string, ...children: (Node | string)[]) => el('section', {}, el('h2', {}, title), ...children);
+const group = (...children: Node[]) => el('div', { class: 'group' }, ...children);
+type Page = 'model' | 'work' | 'memory' | 'general';
+let current: Page = 'model';
+const section = (id: Page, ...children: Node[]) => el('section', { id, 'aria-labelledby': `${id}-heading` },
+  el('div', { class: 'heading' }, el('h1', { id: `${id}-heading` }, id === 'model' ? t.connection : t[id]),
+    ...(id === 'model' ? [] : [el('small', {}, t.autoSave)])), ...children);
+
+function selectPage(page: Page) {
+  current = page;
+  for (const button of document.querySelectorAll<HTMLButtonElement>('nav button')) {
+    const id = button.getAttribute('aria-controls') as Page;
+    const active = id === page;
+    button.setAttribute('aria-current', active ? 'page' : 'false');
+    find(id, HTMLElement).hidden = !active;
+  }
+  find('form', HTMLElement).scrollTop = 0;
+}
 
 function modelSection() {
   const { model } = state;
   const name = el('input', { value: model.name, placeholder: model.inherited?.name ?? 'gpt-6.1-terra', spellcheck: 'false' });
   const url = el('input', { value: model.baseUrl, placeholder: 'https://api.openai.com/v1', spellcheck: 'false', type: 'url' });
   const key = el('input', { type: 'password', autocomplete: 'off', placeholder: model.hasKey ? '••••••••••••' : '' });
-  const result = el('span', { class: 'result', role: 'status' });
+  const result = el('div', { class: 'result', role: 'status' });
+  const hint = el('small');
+  const source = el('small', { class: 'source' });
+  const remove = el('button', { class: 'act remove', type: 'button', click: () => void store('') }, t.forget);
+  const refresh = () => {
+    const { hasKey, inherited } = state.model;
+    remove.hidden = hasKey === false;
+    key.value = '';
+    key.placeholder = hasKey ? '••••••••••••' : '';
+    hint.textContent = hasKey ? t.keySaved : t.keyInherit;
+    source.hidden = hasKey;
+    source.textContent = inherited ? fill(t.inherited, inherited) : t.none;
+  };
+  refresh();
   const store = async (secret = key.value || undefined) => {
+    result.textContent = '';
     const reply = await ask({ type: 'model', name: name.value, baseUrl: url.value, ...(secret === undefined ? {} : { key: secret }) });
-    if (reply.ok) toast(t.saved);
+    if (reply.ok) {
+      refresh();
+      toast(t.saved);
+    }
     return reply.ok;
   };
   const test = el('button', { class: 'act', type: 'button', click: () => void (async () => {
     test.disabled = true;
     result.className = 'result';
-    result.textContent = t.testing;
     if (await store()) {
+      result.textContent = t.testing;
       const reply = await sky.ask({ type: 'test' });
       result.className = `result ${reply.ok ? 'good' : 'bad'}`;
       result.textContent = reply.ok ? fill(t.works, { detail: reply.detail ?? '' }) : reply.detail;
     } else result.textContent = '';
     test.disabled = false;
   })() }, t.test);
-  const source = model.hasKey ? [] : [el('small', {}, model.inherited ? fill(t.inherited, model.inherited) : t.none)];
-  return section(t.model, ...source, field(t.modelName, name), field(t.baseUrl, url), field(t.key, key, model.hasKey ? t.keySaved : t.keyInherit),
-    el('div', { class: 'actions' }, el('button', { class: 'act main', type: 'button', click: () => void store().then(ok => { if (ok) render(); }) }, t.save), test,
-      ...(model.hasKey ? [el('button', { class: 'act', type: 'button', click: () => void store('').then(render) }, t.forget)] : []), result),
-    choices(t.modelSpeed, 'speed', [['default', t.default], ['fastest', t.fastest]], state.speed, speed => void save({ speed })), el('small', {}, t.fastestNote));
+  const credentials = field(t.key, key);
+  hint.id = 'key-hint';
+  key.setAttribute('aria-describedby', hint.id);
+  credentials.append(hint);
+  const connection = group(source, field(t.modelName, name), field(t.baseUrl, url), credentials,
+    el('div', { class: 'actions' }, el('button', { class: 'act main', type: 'button', click: () => void store() }, t.save), test, remove), result);
+  connection.addEventListener('input', () => { result.textContent = ''; });
+  return section('model', connection, group(
+    choices(t.modelSpeed, 'speed', [['default', t.default], ['fastest', t.fastest]], state.speed, speed => void save({ speed })), el('small', {}, t.fastestNote)));
 }
 
 /** Electron's names for the pressed keys, once a real shortcut is complete. */
@@ -150,13 +195,18 @@ function noteSection() {
     return el('label', {}, input, label);
   };
   paint();
-  return section(t.notes, el('div', { class: 'colors' }, color(t.background, 'background'), color(t.text, 'text'), sample));
+  return group(el('h2', {}, t.notes), el('div', { class: 'colors' }, color(t.background, 'background'), color(t.text, 'text'), sample));
 }
 
 function memoryField() {
   const enabled = el('input', { id: 'learn-routes', type: 'checkbox', disabled: true });
   const summary = el('summary');
   const rows = el('div', { class: 'routes' });
+  const count = el('strong', {}, '–');
+  const uses = el('strong', {}, '–');
+  const stats = el('div', { class: 'stats' }, el('div', {}, count, t.paths), el('div', {}, uses, t.uses));
+  const empty = el('div', { class: 'empty', hidden: true }, el('h2', {}, t.empty), el('small', {}, t.emptyHint));
+  const note = el('small');
   const details = el('details', { hidden: true }, summary, rows);
   let revision = 0;
   const update = async (action: 'list' | 'on' | 'off' | 'forget', id?: number) => {
@@ -170,6 +220,10 @@ function memoryField() {
     const memory = reply.memory;
     enabled.disabled = false;
     enabled.checked = memory.enabled;
+    note.textContent = memory.enabled ? t.learnHint : t.offHint;
+    count.textContent = String(memory.routes.length);
+    uses.textContent = String(memory.routes.reduce((sum, route) => sum + route.uses, 0));
+    empty.hidden = memory.routes.length > 0;
     details.hidden = !memory.routes.length;
     summary.textContent = fill(t.routes, { count: String(memory.routes.length) });
     rows.replaceChildren(...memory.routes.map(route => {
@@ -185,14 +239,14 @@ function memoryField() {
     } else if (action !== 'list') toast(t.saved);
   };
   enabled.addEventListener('change', () => void update(enabled.checked ? 'on' : 'off'));
-  const field = el('div', { class: 'field' }, el('label', { class: 'switch' }, t.learning, enabled), el('small', {}, t.learnHint), details);
+  const field = group(el('label', { class: 'switch' }, t.learning, enabled), note, stats, empty, details);
   void update('list');
   window.onfocus = () => { if (field.isConnected) void update('list'); };
   return field;
 }
 
 function render() {
-  const instructions = el('textarea', { placeholder: t.instructionsHint });
+  const instructions = el('textarea', { placeholder: t.instructionsHint, maxlength: '8000' });
   instructions.value = state.instructions;
   instructions.addEventListener('change', () => void save({ instructions: instructions.value }));
   const select = el('select', {}, el('option', { value: '' }, t.systemMic));
@@ -204,17 +258,25 @@ function render() {
   background.addEventListener('change', () => void save({ background: background.checked }));
   find('form', HTMLElement).replaceChildren(
     modelSection(),
-    section(t.work, choices(t.actionSpeed, 'pace', [['deliberate', t.deliberate], ['balanced', t.balanced], ['fast', t.fast]], state.pace, pace => void save({ pace })),
-      el('div', { class: 'field' }, el('label', { class: 'switch' }, t.quiet, background), el('small', {}, t.quietNote)), memoryField(), field(t.instructions, instructions)),
-    section(t.open, shortcutField(), el('label', { class: 'switch' }, t.startWithWindows, start)),
-    section(t.voice, field(t.microphone, select, t.voiceNote)),
-    noteSection(),
-    el('small', {}, fill(t.version, { version: state.version })),
+    section('work', group(choices(t.actionSpeed, 'pace', [['deliberate', t.deliberate], ['balanced', t.balanced], ['fast', t.fast]], state.pace, pace => void save({ pace })),
+      el('div', { class: 'field' }, el('label', { class: 'switch' }, t.quiet, background), el('small', {}, t.quietNote))),
+      group(field(t.instructions, instructions))),
+    section('memory', memoryField()),
+    section('general', group(el('h2', {}, t.open), shortcutField(), el('label', { class: 'switch' }, t.startWithWindows, start)),
+      group(el('h2', {}, t.voice), field(t.microphone, select, t.voiceNote)), noteSection()),
   );
+  selectPage(current);
 }
 
 void ask({ type: 'load' }).then(() => {
   t = /^zh/i.test(state.locale) ? zh : en;
   document.documentElement.lang = state.locale;
+  document.title = `SkyPilot · ${t.settings}`;
+  find('version', HTMLElement).textContent = fill(t.version, { version: state.version });
+  for (const button of document.querySelectorAll<HTMLButtonElement>('nav button')) {
+    const page = button.getAttribute('aria-controls') as Page;
+    button.querySelector('span')!.textContent = t[page];
+    button.addEventListener('click', () => selectPage(page));
+  }
   render();
 });

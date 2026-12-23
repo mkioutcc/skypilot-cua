@@ -168,6 +168,8 @@ test('the desktop host learns a verified route and rebinds it to moved tabs on t
     await invoke(['app'], env);
     await bar("document.getElementById('settings').click()");
     await until(async () => await settings("document.querySelector('#learn-routes:enabled')?.checked === false"), 'opt-in navigation');
+    await settings(`document.querySelector('button[aria-controls="memory"]').click()`);
+    assert.equal(await settings(`document.querySelector('#memory .empty').checkVisibility()`), true);
     await settings("document.querySelector('#learn-routes').click()");
     await until(async () => JSON.parse((await invoke(['memory','list'], env)).output).enabled, 'navigation learning');
     await settings('window.close()').catch(() => {});
@@ -184,11 +186,14 @@ test('the desktop host learns a verified route and rebinds it to moved tabs on t
     await invoke(['app'], env);
     await bar("document.getElementById('settings').click()");
     await until(async () => await settings("document.querySelector('#learn-routes:checked') && !!document.querySelector('.route')"), 'saved route');
+    await settings(`document.querySelector('button[aria-controls="memory"]').click()`);
+    assert.deepEqual(await settings(`Array.from(document.querySelectorAll('.stats strong'), n => n.textContent)`), ['1', '1']);
     await settings("document.querySelector('summary').click(); document.querySelector('#learn-routes').scrollIntoView({block:'center'})");
     await delay(260);
     await capture('settings', 'local-routes.png');
     await settings("document.querySelector('.route button').click()");
     await until(async () => await settings("!document.querySelector('.route')"), 'forget route');
+    assert.equal(await settings(`document.querySelector('#memory .empty').checkVisibility()`), true);
     await settings("document.querySelector('#learn-routes').click()");
     await until(async () => !(JSON.parse((await invoke(['memory','list'], env)).output).enabled), 'disable learning');
     await delay(270);
@@ -291,6 +296,70 @@ test('marks of an earlier request stay for a follow-up question and go once the 
   });
 });
 
+test('desktop delegations run past 120 turns, isolate history and honor opt-in CLI limits', options, async () => {
+  await withPanel(async ({pid}) => {
+    let phase = 'long';
+    await withApp((res, n) => {
+      if (phase === 'timeout') return;
+      return stream(res, [phase === 'limited' || n <= 121 ? {describe:'get_window_state'} :
+        n === 122 ? {cua:'list_windows',args:{pid}} : {done:'checked',proof:'list'}]);
+    }, async ({env, requests}) => {
+      const run = async (...args) => JSON.parse((await invoke(['run','--app','SkyPilotFixture',...args],env)).output);
+      const result = await run('long-independent-task');
+      assert.equal(result.kind,'done',result.reason);
+      assert.equal(result.metrics.turns,123);
+      phase = 'limited';
+      const limited = await run('--max-turns','2','second-independent-task');
+      assert.equal(limited.kind,'blocked');
+      assert.equal(limited.metrics.turns,2);
+      assert.doesNotMatch(JSON.stringify(requests.at(-1).input), /long-independent-task/);
+      phase = 'timeout';
+      const timed = await run('--timeout','5','third-independent-task');
+      assert.equal(timed.kind,'stopped');
+      assert.match(timed.reason,/Time budget/);
+    });
+  });
+});
+
+test('an explicit display binds both native and visual launches to one real window', options, async t => {
+  const { default: koffi } = await import('koffi');
+  const user = koffi.load('user32.dll');
+  if (user.func('int __stdcall GetSystemMetrics(int)')(80) !== 2) return t.skip('Needs two displays');
+  const monitor = user.func('intptr_t __stdcall MonitorFromWindow(intptr_t, uint32_t)');
+  const { Driver } = await import('../dist/cua.js');
+  await withPanel(async ({ pid }) => {
+    const driver = new Driver();
+    const windows = async () => (await driver.windows(AbortSignal.timeout(5000))).filter(w => w.app_name === 'SkyPilotFixture.exe');
+    try {
+      const first = (await windows()).find(w => w.pid === pid);
+      assert.ok(first);
+      const primary = monitor(0, 1);
+      const screen = monitor(first.window_id, 0) === primary ? '副螢幕' : '主螢幕';
+      const minimized = minimize(pid);
+      assert.equal(minimized(), true);
+      await withApp((res, n) => stream(res, [
+        n === 1 ? { open: 'SkyPilotFixture' } :
+        n === 2 ? { cua: 'launch_app', args: { name: 'SkyPilotFixture' } } :
+        n === 3 ? { open: 'SkyPilotFixture', new: true } : { done: '看到了', proof: 'MINT' },
+      ]), async ({ env, requests }) => {
+        await withMcp([], env, async (_, call) => {
+          const result = (await call('desktop_run', { goal: `打開 SkyPilotFixture 在${screen}查看按鈕` })).structuredContent;
+          const current = await windows();
+          assert.deepEqual(current.map(w => [w.pid, w.window_id]), [[pid, first.window_id]]);
+          assert.equal(minimized(), false);
+          assert.equal(monitor(first.window_id, 0) === primary, screen === '主螢幕');
+          assert.equal(result.kind, 'done', result.reason);
+          assert.equal(requests.length, 4);
+          for (const request of requests.slice(1)) {
+            assert.match(told(request), /View: skypilotfixture,/);
+            assert.match(told(request), new RegExp(`pid=${pid}, window_id=${first.window_id}`));
+          }
+        });
+      });
+    } finally { await driver.close(); }
+  });
+});
+
 test('a primary-only native screenshot never stands for the full dual-monitor desktop', options, async t=>{
   const {default:koffi}=await import('koffi');
   const metrics=koffi.load('user32.dll').func('int __stdcall GetSystemMetrics(int)');
@@ -331,8 +400,10 @@ test('a text-only lookup recovers the named window before giving up without borr
         const pending=call('desktop_run',{goal:'查看 SkyPilotFixture 的 MINT 按鈕',apps:[{app:'SkyPilotFixture'}]});
         await until(async()=>release,'a new observation of the same window');
         const label=await bar('document.getElementById("target").textContent');
+        const steps=await bar(`Array.from(document.querySelectorAll('#steps code'), e=>e.textContent)`);
         release();
         const result=(await pending).structuredContent;
+        assert.deepEqual(steps,['list_windows','describe · get_window_state','get_window_state']);
         if (label) assert.match(label,/螢幕 \d+ · SkyPilotFixture/i);
         assert.equal(result.kind,'done');
         assert.equal(result.metrics.recoveredViews,1);
@@ -365,6 +436,9 @@ test('background work on a named app runs inside the app, and others wait their 
         release();
         assert.equal((await pending).structuredContent.kind, 'done');
         assert.equal(events.filter(e => e.startsWith('click MINT')).length, 1);
+        await until(async () => await bar(`document.querySelector('#steps [data-state=returned] code')?.textContent === 'click'`), 'visual action receipt');
+        assert.equal(await bar('document.getElementById("activity").open'), false);
+        assert.match(await bar('document.getElementById("steps").textContent'), /^click已回傳[\d.]+ (ms|s)$/);
         assert.ok(!events.includes('activated'));
       });
     });
@@ -483,12 +557,17 @@ test('a first-time user sets up the model in the settings and the next request u
     await invoke(['app'], env);
     await bar(`document.getElementById('settings').click()`);
     await until(async () => await settings(`document.querySelectorAll('input').length > 5`), 'the settings');
+    assert.equal(await settings(`document.querySelector('nav [aria-current=page]').getAttribute('aria-controls')`), 'model');
     // An address without a key says so instead of quietly using another service.
     await settings(`(() => { document.querySelectorAll('section:first-child .field input')[1].value = 'https://elsewhere.example/v1'; document.querySelector('.act.main').click(); })()`);
     await until(async () => /API 金鑰/.test(await settings(`document.getElementById('toast').textContent`)), 'the hint about the key');
+    await settings(`document.querySelector('[aria-controls="general"]').click(); document.querySelector('[aria-controls="model"]').click()`);
+    assert.equal(await settings(`document.querySelector('#model [type=url]').value`), 'https://elsewhere.example/v1');
     await settings(`(() => { const [name, url, key] = document.querySelectorAll('section:first-child .field input');
       name.value = 'chosen-model'; url.value = ${JSON.stringify(env.SKYPILOT_BASE_URL)}; key.value = 'fixture-only'; document.querySelector('.act.main').click(); })()`);
     await until(async () => JSON.parse(await readFile(join(dir, 'settings.json'), 'utf8')).model.name === 'chosen-model', 'the saved model');
+    await until(async () => await settings(`!document.querySelector('#model [type=password]').value && document.querySelector('.remove').checkVisibility()`), 'encrypted key indicator');
+    await settings(`document.querySelector('[aria-controls="work"]').click()`);
     await settings(`(() => { const t = document.querySelector('textarea'); t.value = '寄信一律用 Outlook。'; t.dispatchEvent(new Event('change')); document.querySelector('input[name=pace][value=fast]').click(); })()`);
     const saved = await until(async () => { const raw = await readFile(join(dir, 'settings.json'), 'utf8'); return raw.includes('Outlook') && raw.includes('"fast"') && raw; }, 'the saved preferences');
     assert.ok(!saved.includes('fixture-only'), 'The key must not be readable in the file.');

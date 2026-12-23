@@ -1,4 +1,6 @@
 const zh = {
+  activity: '動作紀錄', pending: '執行中', returned: '已回傳', uncertain: '未確認',
+  activityHint: '只保留本次任務最近 50 筆。已回傳不代表任務成功。',
   display: '螢幕 {number}',
   placeholder: '想做什麼？打字或直接說', placeholderBusy: '補充或修正…', send: '送出', stop: '停止', mic: '開始聆聽', mute: '關閉麥克風',
   settings: '設定', hide: '收起', unfold: '展開對話', remove: '從畫面移除', clear: '清除標記', quit: '結束 SkyPilot', open: '開啟 SkyPilot',
@@ -18,6 +20,8 @@ const zh = {
 };
 export type Text = typeof zh;
 const en: Text = {
+  activity: 'Activity', pending: 'Running', returned: 'Returned', uncertain: 'Unconfirmed',
+  activityHint: 'Last 50 calls for this task only. A returned call does not prove task success.',
   display: 'Display {number}',
   placeholder: 'What should we do? Type or just speak', placeholderBusy: 'Add or correct…', send: 'Send', stop: 'Stop', mic: 'Start listening', mute: 'Mute microphone',
   settings: 'Settings', hide: 'Collapse', unfold: 'Show conversation', remove: 'Remove from screen', clear: 'Clear marks', quit: 'Quit SkyPilot', open: 'Open SkyPilot',

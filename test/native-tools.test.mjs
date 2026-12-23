@@ -19,14 +19,15 @@ test('recovery checks both window identifiers, respects refusals and never repea
   const calls = [];
   let available = target, refused = false;
   const driver = {
-    tools:async()=>['get_window_state','list_windows','click'].map(name=>({name,annotations:{readOnlyHint:name!=='click'}})),
+    tools:async()=>['get_window_state','list_windows','click','run_steps'].map(name=>({name,annotations:{readOnlyHint:!['click','run_steps'].includes(name)}})),
     windows:async()=>[available],
     call:async(name,args)=>{
       calls.push([name,args]);
       return {content:[], structuredContent:refused ? {status:'refused'} : {...target,ok:true}};
     },
   };
-  const computer = new Computer({}, driver);
+  const activity = [];
+  const computer = new Computer({}, driver, { activity: name => returned => activity.push([name, returned]) });
   const run = (cua,args)=>computer.execute({cua,args},signal,signal);
   await computer.start(signal);
   await run('get_window_state',{...target,session:'work'});
@@ -47,6 +48,13 @@ test('recovery checks both window identifiers, respects refusals and never repea
   await run('get_window_state',target);
   assert.equal(await computer.recover(signal),false);
   assert.equal(calls.length,5);
+  await run('unadvertised-private-text', {});
+  await run('run_steps', {steps:[{tool:'click',args:{text:'private'}},{click:{}},{tool:'private'}]});
+  assert.deepEqual(activity, [
+    ['get_window_state',true],['click',true],['list_windows',true],['describe · click',true],
+    ['get_window_state',true],['get_window_state',false],['unknown',false],
+    ['run_steps · click → click',false],
+  ]);
 });
 
 test('only task controls are published, regardless of the internal driver capabilities', async () => {

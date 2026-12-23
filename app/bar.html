@@ -21,6 +21,10 @@
   <div id="status" class="fold"><div>
     <p><i aria-hidden="true"><b></b><b></b><b></b><b></b></i><span id="mood" role="status"></span><span id="hint"></span></p>
   </div></div>
+  <details id="activity" hidden>
+    <summary><span id="activity-label"></span><span id="latest"></span></summary>
+    <div id="steps" role="list" tabindex="0" aria-labelledby="activity-label"></div>
+  </details>
   <section id="feed" class="fold" aria-live="polite"><div><ol id="lines"></ol></div></section>
   <section id="review" class="fold" aria-live="assertive"><div>
     <p><strong id="review-title"></strong><span id="review-text"></span></p>
