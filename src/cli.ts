@@ -17,7 +17,8 @@ const help = `SkyPilot ${version} • talk to your computer, watch it work
   skypilot doctor                      Check driver, model and app without capturing a screen
   skypilot run "Read the result in Excel"
   skypilot run --app Notepad "Type Hello"
-  skypilot memory on | off | list | forget ID | clear   Manage local navigation learning (off by default)
+  skypilot run --app ego-lite --title "space:Research/p1" "往下捲動"
+  skypilot memory on | off | list | forget ID | forget-method ID | clear   Local learning (off by default)
   skypilot status | stop               Inspect or interrupt the current task
   skypilot mcp                         Start the MCP server over stdio
 

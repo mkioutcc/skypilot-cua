@@ -8,6 +8,7 @@ import type { ModelConfig } from './config.js';
 import { ask, hold, reachable, reserveInput, type Delegated } from './control.js';
 import { AgentError, type Targets } from './contract.js';
 import { Driver } from './cua.js';
+import { egoRequest, EgoWorld } from './ego.js';
 import { Session, type Limits } from './session.js';
 import { Apps, WindowWorld } from './targets.js';
 
@@ -61,11 +62,12 @@ export async function startApp(executable: string, args: string[] = []) {
 }
 
 async function here(settings: Settings, task: Task, signal: AbortSignal, started: (running: Running) => void) {
-  const automatic = settings.execute && !settings.targets && !settings.backgroundOnly && !task.backgroundOnly;
+  const page = settings.targets ? undefined : egoRequest(task.goal,task.apps);
+  const automatic = !page && settings.execute && !settings.targets && !settings.backgroundOnly && !task.backgroundOnly;
   const controls = automatic && process.platform === 'win32' ? (await import('./assist.js')).standalone() : undefined;
   const computer = automatic ? { apps: task.apps, foreground: settings.foreground || task.foreground,
     yieldInput: controls?.hand.yield.bind(controls.hand) } : undefined;
-  const session = new Session({ computer, model: settings.model, execute: settings.execute, instructions: '', maxTurns: settings.maxTurns, timeoutMs: settings.timeoutMs }, task.goal);
+  const session = new Session({ computer, model: settings.model, execute: settings.execute, instructions: '', maxTurns: settings.maxTurns, timeoutMs: settings.timeoutMs }, page?.goal ?? task.goal);
   started(session);
   const release = await hold(async request => {
     if (request.op === 'stop') session.stop();
@@ -78,6 +80,7 @@ async function here(settings: Settings, task: Task, signal: AbortSignal, started
   try {
     unlock = await reserveInput();
     return await session.run(signal, async inner => {
+      if (page) return new EgoWorld(page.target);
       const options = { foreground: !settings.backgroundOnly && !task.backgroundOnly && (settings.foreground || task.foreground), launch: settings.execute,
         auto: controls ?? automatic };
       if (settings.targets) return await WindowWorld.forTargets(settings.targets, options, inner);

@@ -5,7 +5,10 @@ import type { Point, Rect, Size } from './contract.js';
 /** Average brightness per 8×8 pixel cell. Enough to tell whether part of a view changed. */
 export type Grid = { columns: number; rows: number; light: Uint8Array };
 /** screen is the area of the desktop, in physical pixels, that a whole-screen image covers. */
-export type Frame = Size & { data: string; mimeType: string; grid: Grid; screen?: Rect; window?: number; controls?: Controls };
+/** A state-only read can prove a named condition. It cannot authorize a pixel action. */
+export type Observation = Size & { screen?: Rect; window?: number; controls?: Controls;
+  scroll?: { y: number; max: number }; document?: number };
+export type Frame = Observation & { data: string; mimeType: string; grid: Grid };
 
 export const cell = 8;
 const visible = 9;

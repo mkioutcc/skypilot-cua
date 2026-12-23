@@ -14,6 +14,9 @@ const summaries = z.array(z.object({
 const fingerprint = z.string().regex(/^[a-f0-9]{64}$/);
 const program = z.array(z.strictObject({ before: fingerprint, target: fingerprint, after: fingerprint })).min(1).max(6);
 export type Route = z.infer<typeof program>;
+const method = z.enum(['element', 'point', 'capture', 'live']);
+export type Method = z.infer<typeof method>;
+const methodRows = z.array(z.object({ id: z.int(), app: z.string(), method, successes: z.int(), failures: z.int() }));
 export const digest = (...parts: unknown[]) => createHash('sha256').update(JSON.stringify(parts)).digest('hex');
 
 // Keep SQLite optional on runtimes without the built-in module. Never store screenshots,
@@ -25,7 +28,9 @@ function open() {
     db.exec(`PRAGMA busy_timeout=100; PRAGMA secure_delete=ON;
       CREATE TABLE IF NOT EXISTS settings (id INTEGER PRIMARY KEY, enabled INTEGER, epoch TEXT, salt TEXT);
       CREATE TABLE IF NOT EXISTS routes (id INTEGER PRIMARY KEY AUTOINCREMENT, app TEXT, task TEXT UNIQUE,
-        steps TEXT, uses INTEGER, failures INTEGER, updated INTEGER);`);
+        steps TEXT, uses INTEGER, failures INTEGER, updated INTEGER);
+      CREATE TABLE IF NOT EXISTS methods (id INTEGER PRIMARY KEY AUTOINCREMENT, app TEXT, target TEXT, method TEXT,
+        successes INTEGER, failures INTEGER, updated INTEGER, UNIQUE(target, method));`);
     db.prepare('INSERT OR IGNORE INTO settings VALUES (1,0,?,?)').run(randomUUID(), randomUUID());
     return db;
   } catch (error) { db.close(); throw error; }
@@ -33,11 +38,11 @@ function open() {
 
 export function manageMemory(args: string[]) {
   const [action = 'list', id] = args;
-  if (action === 'forget' ? args.length !== 2 || !/^[1-9][0-9]*$/.test(id ?? '') :
+  if (action === 'forget' || action === 'forget-method' ? args.length !== 2 || !/^[1-9][0-9]*$/.test(id ?? '') :
     args.length > 1 || !['on','off','list','clear'].includes(action)) {
-    throw new AgentError('Use skypilot memory on | off | list | forget ID | clear.');
+    throw new AgentError('Use skypilot memory on | off | list | forget ID | forget-method ID | clear.');
   }
-  if (!existsSync(file) && action !== 'on') return { enabled: false, routes: [] };
+  if (!existsSync(file) && action !== 'on') return { enabled: false, routes: [], methods: [] };
   let db: DatabaseSync | undefined;
   try {
     mkdirSync(home, { recursive: true, mode: 0o700 });
@@ -48,13 +53,16 @@ export function manageMemory(args: string[]) {
       db.prepare('UPDATE settings SET epoch=?').run(randomUUID());
       if (action === 'off' || action === 'on') db.prepare('UPDATE settings SET enabled=?').run(Number(action === 'on'));
       if (action === 'forget') db.prepare('DELETE FROM routes WHERE id=?').run(id!);
+      if (action === 'forget-method') db.prepare('DELETE FROM methods WHERE id=?').run(id!);
       if (action === 'clear') {
         db.exec('DELETE FROM routes');
+        db.exec('DELETE FROM methods');
         db.prepare('UPDATE settings SET salt=?').run(randomUUID());
       }
       db.exec('COMMIT');
     }
     return { enabled: db.prepare('SELECT enabled FROM settings WHERE id=1').get()?.enabled === 1,
+      methods: methodRows.parse(db.prepare('SELECT id,app,method,successes,failures FROM methods ORDER BY updated DESC').all()),
       routes: summaries.parse(db.prepare(`SELECT id,app,json_array_length(steps) AS steps,uses,failures,
         datetime(updated/1000,'unixepoch') AS updatedUTC FROM routes ORDER BY updated DESC`).all()) };
   } catch { throw new AgentError('Cannot manage navigation memory. Check write access to ' + file + '.'); }
@@ -79,6 +87,32 @@ export class Memory {
   }
 
   key(...identity: unknown[]) { return digest('navigation-v1', this.salt, identity); }
+
+  /** Rank only the currently admitted background methods. No stored action or coordinates. */
+  preferred(key: string, allowed: Method[]) {
+    try {
+      const rows = methodRows.parse(this.db.prepare(`SELECT id,app,method,successes,failures FROM methods
+        WHERE target=? AND updated>=? AND EXISTS (SELECT 1 FROM settings WHERE enabled=1 AND epoch=?)`)
+        .all(key, Date.now() - 30 * 86400000, this.epoch));
+      if (!rows.length) return;
+      const score = (m: Method) => {
+        const row = rows.find(r => r.method === m);
+        return !row ? 0 : row.failures ? -row.failures : row.successes;
+      };
+      return allowed.toSorted((a,b) => score(b)-score(a))[0];
+    } catch { return; }
+  }
+
+  recordMethod(app: string, key: string, how: Method, verified: boolean) {
+    try {
+      this.db.prepare(`INSERT INTO methods(app,target,method,successes,failures,updated)
+        SELECT ?,?,?,?,?,? FROM settings WHERE epoch=? AND enabled=1
+        ON CONFLICT(target,method) DO UPDATE SET successes=min(1000,successes+excluded.successes),
+          failures=CASE WHEN excluded.successes THEN 0 ELSE min(10,failures+1) END, updated=excluded.updated`)
+        .run(app, key, how, Number(verified), Number(!verified), Date.now(), this.epoch);
+      this.db.exec('DELETE FROM methods WHERE id IN (SELECT id FROM methods ORDER BY updated DESC LIMIT -1 OFFSET 256)');
+    } catch { /* An unavailable store never changes a receipt. */ }
+  }
 
   lookup(key: string): Route | undefined {
     try {

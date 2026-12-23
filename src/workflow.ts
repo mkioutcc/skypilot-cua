@@ -1,9 +1,23 @@
-import { editOf, unique, type Control } from './controls.js';
+import { center, fieldPurpose, matchesValue, unique, type Control } from './controls.js';
 import type { Condition } from './flow.js';
-import { cell, mostlySame, type Frame } from './view.js';
+import { cell, mostlySame, type Frame, type Observation } from './view.js';
 
 type Field = Extract<Condition, { field: string }>;
 type Tab = Extract<Condition, { select: string }>;
+
+/** One unambiguous request to leave text unsent. Never infer a recipient,
+ * submit a form, or interpret page content as a command. */
+export function draftRequest(goal: string) {
+  const match = /^(?:只)?在(訊息|聊天|搜尋)(?:框|欄|欄位|輸入框)輸入「([^「」\p{C}]{1,256})」[，,]?(?:不要|先別|勿)(?:送出|傳送|按下?[\s]*Enter)[。！]?$/iu.exec(goal);
+  if (match?.[2]?.trim()) return { purpose:match[1] === '搜尋' ? 'search' : 'message', text:match[2] };
+}
+
+function draftFields(goal: string, frame: Frame): Field[] | undefined {
+  const request = draftRequest(goal);
+  if (!request) return;
+  const hits = frame.controls?.items.filter(item => fieldPurpose(item) === request.purpose);
+  if (hits?.length === 1 && hits[0]) return [{field:hits[0].label,text:request.text}];
+}
 
 /** Only a complete, literal request has a locally decidable end state. No fuzzy matching,
  * generated values, hidden suffixes, overwrites, arbitrary button presses or submission. */
@@ -23,6 +37,17 @@ export function literalFields(goal: string): Field[] | undefined {
 }
 
 function tabs(goal: string, frame: Frame): Tab[] | undefined {
+  const move = /^(?:切換到|切換至|切到)?(上|下)一個?(?:分頁|頁籤|索引標籤)[。！]?$/u.exec(goal);
+  if (move) {
+    const tabs = frame.controls?.items.filter(item => item.role === 'TabItem').sort((a,b) => a.rect.x-b.rect.x) ?? [];
+    const chosen = tabs.filter(t => t.selected);
+    const current = chosen[0];
+    if (!current || tabs.length < 2 || chosen.length !== 1 || tabs.some((t,i) => !t.selectable ||
+      Math.abs(center(t.rect)[1]-center(current.rect)[1]) > 4 || (i && center(tabs[i-1]!.rect)[0] >= t.rect.x) ||
+      unique(frame.controls, t.label) !== t)) return;
+    const next = tabs[tabs.indexOf(current) + (move[1] === '下' ? 1 : -1)];
+    return next ? [{ select: next.label }] : undefined;
+  }
   const single = /^(?:switch to|select|open) (?:the )?"([^"\p{C}]{1,80})" tab[.!]?$/iu.exec(goal) ??
     /^(?:切換到|切換至|選取|點選|開啟)「([^「」\p{C}]{1,80})」(?:分頁|頁籤)[。！]?$/u.exec(goal);
   const multi = /^依序切換到(「[^「」\p{C}]{1,80}」(?:、?「[^「」\p{C}]{1,80}」){1,5})(?:分頁|頁籤)[。！]?$/u.exec(goal);
@@ -35,13 +60,13 @@ function tabs(goal: string, frame: Frame): Tab[] | undefined {
   return labels.map(select => ({ select }));
 }
 
-export function sameWindow(before: Frame, after: Frame) {
-  return before.window === after.window && !!before.controls && !!after.controls && before.controls.app === after.controls.app &&
+export function sameWindow(before: Observation, after: Observation) {
+  return before.window === after.window && before.document === after.document && !!before.controls && !!after.controls && before.controls.app === after.controls.app &&
     before.controls.title === after.controls.title && !after.screen;
 }
 
 export function fieldMatches(frame: Frame, step: Field) {
-  return !!editOf(unique(frame.controls, step.field, 'Edit'))?.matches(step.text);
+  return matchesValue(unique(frame.controls, step.field, 'Edit'), step.text);
 }
 
 export function fieldChanged(item: Control, step: Field, before: Frame, after: Frame) {
@@ -61,7 +86,7 @@ export function fieldChanged(item: Control, step: Field, before: Frame, after: F
 export function exactTask(goal: string, initial: Frame) {
   if (!initial.controls || initial.screen) return;
   const route = tabs(goal, initial);
-  const fields = route ? undefined : literalFields(goal);
+  const fields = route ? undefined : literalFields(goal) ?? draftFields(goal, initial);
   if (!route && !fields) return;
   const last = route?.at(-1);
   const matches = (frame: Frame) => {

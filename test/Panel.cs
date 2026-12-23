@@ -107,6 +107,35 @@ sealed class Trial : Form {
             };
             Controls.Add(pad);
             Controls.Add(toggle);
+        } else if (args.Length == 2 && args[1].StartsWith("toggle")) {
+            string mode = args[1];
+            Controls.Clear();
+            var box = new CheckBox { Text = "Preview", Checked = mode == "toggleOn", AutoCheck = mode != "toggleRefuse" };
+            box.SetBounds(mode == "toggleMoved" ? 380 : 64, 90, 180, 55);
+            box.Click += delegate { Console.WriteLine("preview " + box.Checked); };
+            if (mode == "toggleRevert") box.CheckedChanged += delegate {
+                if (box.Checked) BeginInvoke(new Action(delegate { box.Checked = false; Console.WriteLine("reverted"); }));
+            };
+            Controls.Add(box);
+            var other = new CheckBox { Text = mode == "toggleDuplicate" ? "Preview" : "Details" };
+            other.SetBounds(64, 180, 180, 55);
+            other.Click += delegate { Console.WriteLine("other"); };
+            Controls.Add(other);
+        } else if (args.Length == 2 && args[1].StartsWith("composer")) {
+            Controls.Clear();
+            var draft = new TextBox { AccessibleName = "訊息", Multiline = true, AcceptsReturn = true };
+            draft.SetBounds(60, 70, 420, 90);
+            if (args[1] == "composerOccupied") draft.Text = "Existing";
+            if (args[1] == "composerReject") draft.MaxLength = 2;
+            draft.TextChanged += delegate { Console.WriteLine("draft " + draft.Text); };
+            draft.KeyDown += delegate(object sender, KeyEventArgs e) {
+                if (e.KeyCode == Keys.Enter) { e.SuppressKeyPress = true; Console.WriteLine("submitted"); }
+            };
+            Controls.Add(draft);
+            Controls.Add(new Label { Text = "訊息", Left = 60, Top = 38 });
+            var send = new Button { Text = "傳送", Left = 400, Top = 187 };
+            send.Click += delegate { Console.WriteLine("submitted"); };
+            Controls.Add(send);
         } else if (args.Length == 2 && args[1] == "conflict") {
             mint.Click += delegate { result.AccessibleName = "Verified 000000"; };
         } else if (args.Length == 2 && args[1] == "wide") {

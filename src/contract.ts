@@ -13,7 +13,7 @@ export type Target = { alias: string; pid: number; window?: number };
 export type Targets = [Target, ...Target[]];
 export const appSchema = z.strictObject({
   app: z.string().trim().min(1).max(120).describe('Name of a requested app, e.g. Paint, Notepad or Excel.'),
-  title: z.string().trim().min(1).max(240).optional().describe('Optional title fragment from the user, for multiple windows.'),
+  title: z.string().trim().min(1).max(240).optional().describe('Window title fragment supplied by the user. For an explicitly named ego-lite agent page, use space:Task Name/p1.'),
 });
 export type App = z.infer<typeof appSchema>;
 

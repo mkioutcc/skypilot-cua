@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { StepError } from './contract.js';
-import { editOf, unique, type Control } from './controls.js';
+import { matchesValue, unique, type Control } from './controls.js';
 import { literalFields, sameWindow } from './workflow.js';
 import { readLines } from './ocr.js';
 import { identical, type Frame } from './view.js';
@@ -36,7 +36,7 @@ export function resolveCondition(step: Condition, frame: Frame) {
   if (!item || (!field && (!item.selectable || item.selected))) {
     throw new StepError('The next flow target is absent, ambiguous or already selected. Replan from the current screenshot.');
   }
-  if (field && !editOf(item)?.matches('')) throw new StepError('The field is not empty or cannot be verified. Do not overwrite it.');
+  if (field && !matchesValue(item, '')) throw new StepError('The field is not empty or cannot be verified. Do not overwrite it.');
   return field ? { type: step.text, at: { ref: item.ref } } : { click: { ref: item.ref } };
 }
 

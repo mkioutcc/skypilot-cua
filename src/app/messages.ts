@@ -53,7 +53,7 @@ export type SettingsState = Omit<Preferences, 'model' | 'welcomed' | 'hidden'> &
   model: { name: string; baseUrl: string; hasKey: boolean; inherited?: { name: string; host: string } };
 };
 export type ToMain =
-  | { type: 'memory'; action: 'list' | 'on' | 'off' | 'forget'; id?: number }
+  | { type: 'memory'; action: 'list' | 'on' | 'off' | 'forget' | 'forget-method'; id?: number }
   | { type: 'load' }
   | { type: 'save'; values: Partial<Omit<Preferences, 'model' | 'welcomed' | 'hidden'>> }
   | { type: 'model'; name: string; baseUrl: string; key?: string }

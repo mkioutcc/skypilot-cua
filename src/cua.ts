@@ -9,6 +9,7 @@ import { z } from 'zod';
 import { AgentError, pidSchema, type Input, type Point } from './contract.js';
 import { setTimeout as delay } from 'node:timers/promises';
 import { center, clickHandle, controls, editOf, pixelArea, sameControl, toggleAt, unique, type Control } from './controls.js';
+import { Methods } from './methods.js';
 import { navigationMap } from './navigation.js';
 import { version } from './version.js';
 import { changedCells, identical, pngGrid, sameView, targetMoved, type Frame } from './view.js';
@@ -213,6 +214,11 @@ export class LiveWindow implements Surface {
   private dirty = false;
   private readonly watchers = new Set<() => void>();
   private readonly totals = { captures: 0, reusedFrames: 0, accessibilityMs: 0, decodeMs: 0 };
+  private readonly methods = new Methods();
+
+  feedback(item: Control, verified: boolean) {
+    this.methods.feedback(item, verified);
+  }
   private responseMs = 80;
   private updates = 0;
   private receiptVersion = -1;
@@ -220,7 +226,7 @@ export class LiveWindow implements Surface {
   private readonly unreliable = new Set<string>();
   private readonly controls?: () => Promise<Assistance>;
 
-  counters() { return { ...this.totals }; }
+  counters() { return { ...this.totals, ...this.methods.counts }; }
   private current?: LiveFrame;
   private seen?: WindowFrame;
   private liveStarted = false;
@@ -235,7 +241,8 @@ export class LiveWindow implements Surface {
   }
   unchangedToggle(target: Control) {
     if (!target.toggle || this.options.foreground) return;
-    const route = this.useElement(target) ? 'element:' : 'pixel:';
+    const actual = this.methods.current(target);
+    const route = (actual ? actual === 'element' : this.useElement(target)) ? 'element:' : 'pixel:';
     this.unreliable.add(route + toggleKey(target));
   }
   preferFocus(step: Input, target?: Control) {
@@ -251,6 +258,7 @@ export class LiveWindow implements Surface {
   get freshTab() { return !!this.seen && !!this.address?.freshTab(this.seen); }
   get changedView() { return !!this.current && !!this.seen && !sameView(this.current, this.seen); }
   readonly terminal?: Surface['terminal'];
+  readonly promptVisible?: Surface['promptVisible'];
 
   get target() {
     const window_id = this.seen?.window ?? this.options.window;
@@ -259,6 +267,15 @@ export class LiveWindow implements Surface {
 
   constructor(private readonly options: { pid: number; window?: number; app?: string; title?: string; launched?: boolean; foreground?: boolean; driver?: Driver; auto?: boolean | Assistance; input?: 'native' | 'physical' }) {
     const { pid, window, auto } = options;
+    const { driver, title } = options;
+    if (options.input === 'native' && driver && window && title && process.platform === 'win32') {
+      this.promptVisible = async signal => {
+        const { visiblePrompt } = await import('./console.js');
+        const bound = async () => (await driver.windows(signal, {pid})).some(w =>
+          w.pid === pid && w.window_id === window && w.title === title && w.is_on_screen && !w.minimized);
+        return await bound() && await visiblePrompt(window,signal) && await bound();
+      };
+    }
     if (auto && window && process.platform === 'win32') {
       this.input = options.input;
       let fallback: Assistance | undefined;
@@ -418,8 +435,18 @@ export class LiveWindow implements Surface {
     } catch { signal.throwIfAborted(); return false; }
   }
 
-  async observe(signal: AbortSignal, settle = false) {
-    try { return await this.readFrame(signal, settle); }
+  async readState(signal: AbortSignal) {
+    const {driver, pid, window, foreground, launched, title, input} = this.options;
+    if (!driver || !window || foreground || launched || input || process.platform !== 'win32') return;
+    const { standaloneWindow } = await import('./win32.js');
+    if (!standaloneWindow(window, pid)) return;
+    const map = controls(await this.tree(signal), pid, window, ++snapshotSerial);
+    if (!map || (title && map.title !== title) || !standaloneWindow(window,pid)) return;
+    return { window, controls:map, width:map.width, height:map.height };
+  }
+
+  async observe(signal: AbortSignal, settle = false, preferSnapshot = false) {
+    try { return await this.readFrame(signal, settle, preferSnapshot); }
     catch (error) {
       const { driver, pid, window } = this.options;
       if (!(error instanceof NeedsDesktop) || !driver || !window || this.options.foreground) throw error;
@@ -448,13 +475,13 @@ export class LiveWindow implements Surface {
     }
   }
 
-  private async readFrame(signal: AbortSignal, settle: boolean): Promise<WindowFrame> {
+  private async readFrame(signal: AbortSignal, settle: boolean, preferSnapshot = false): Promise<WindowFrame> {
     let pending: Promise<unknown> | undefined;
     if (!this.liveStarted) {
       const attempt = this.snapshot(signal);
       // Do not serialize a slow accessibility walk ahead of live capture.
       // Only the initial read can race. A post-action observation must finish.
-      const preview = this.seen ? await attempt : await Promise.race([attempt, delay(160, 'slow' as const, { ref: false })]);
+      const preview = this.seen || preferSnapshot ? await attempt : await Promise.race([attempt, delay(160, 'slow' as const, { ref: false })]);
       if (preview === 'slow') pending = attempt;
       else if (preview) {
         signal.throwIfAborted();
@@ -622,15 +649,29 @@ export class LiveWindow implements Surface {
     for (let i = 0; i < actions.length; i += 12) {
       await this.admit(seen.window, signal, step);
       const bound = i === 0 && target;
-      if (bound && bound.role === 'TabItem' && bound.selectable && bound.selected === false &&
-          step.kind === 'click' && !step.hold.length && this.previewOnly && this.options.driver) {
+      const plain = bound && step.kind === 'click' && !step.hold.length && this.options.driver && !this.options.foreground && !this.options.input && seen.controls;
+      const method = plain && bound && bound.toggle ? this.methods.choose(plain, bound, !this.useElement(bound) ? ['point'] :
+        this.unreliable.has('pixel:' + toggleKey(bound)) ? ['element'] : ['element','point']) :
+        plain && bound && bound.role === 'TabItem' && bound.selectable && bound.selected === false ?
+          this.methods.choose(plain, bound, this.previewOnly ? ['capture','live'] : ['live']) : undefined;
+      if (bound && (method === 'capture' || (method === 'element' && this.previewOnly)) &&
+          step.kind === 'click' && this.options.driver) {
         const fresh = await this.snapshot(signal);
         const match = unique(fresh?.frame.controls, bound.label);
-        if (!fresh || !match?.selectable || !sameView(seen, fresh.frame) || !sameControl(match, bound) ||
+        if (!fresh || !match || !sameView(seen, fresh.frame) || !sameControl(match, bound) ||
             fresh.frame.controls?.title !== seen.controls?.title || center(match.rect).some((v, axis) => v !== step.at[axis]) ||
             targetMoved(seen.grid, fresh.frame.grid, step.at) || (learned && !identical(seen.grid, fresh.frame.grid))) {
-          throw new Changed('The tab changed before input. Inspect the new view.');
+          throw new Changed('The control changed before input. Inspect the new view.');
         }
+        if (method === 'element') {
+          const handle = clickHandle(match);
+          if (!handle || toggleAt(fresh.frame.controls, step.at) !== match) throw new Changed('The toggle action changed.');
+          signal.throwIfAborted();
+          await this.options.driver.clickElement(this.options.pid, seen.window, handle, receipt);
+          this.methods.sent(bound);
+          return;
+        }
+        if (!match.selectable) throw new Changed('The tab cannot be selected.');
         // SelectionPattern alone may miss an app event. Use the exact capture once;
         // Session requires a changed image AND the named tab selected before continuing.
         signal.throwIfAborted();
@@ -641,6 +682,7 @@ export class LiveWindow implements Surface {
         if (result.isError || !posted.safeParse(result.structuredContent).success) {
           throw new NeedsDesktop('The driver could not confirm tab delivery. Check the selected tab.');
         }
+        this.methods.sent(bound);
         return;
       }
       const [now, tree] = await Promise.all([
@@ -660,7 +702,7 @@ export class LiveWindow implements Surface {
           if (bound.toggle && (toggleAt(map, step.at) !== match || this.useElement(match) !== this.useElement(bound))) {
             throw new Changed('The toggle target or its available action changed.');
           }
-          if (!bound.toggle || this.useElement(match)) handle = clickHandle(match);
+          if (!bound.toggle || (method !== 'point' && this.useElement(match))) handle = clickHandle(match);
         }
       }
       if (learned && (!now.grid.columns || !identical(now.grid, seen.grid))) throw new Changed('The learned view changed before input.');
@@ -675,10 +717,12 @@ export class LiveWindow implements Surface {
           this.dirty = true;
           this.receiptVersion = -1;
           await this.options.driver.clickElement(this.options.pid, now.window, handle, receipt);
+          if (method && bound) this.methods.sent(bound);
           this.address?.sent(step, seen);
           return;
         }
         this.current = await this.capture({ view: now.view, actions: actions.slice(i, i + 12), wait_for: 'change', wait_ms: this.responseMs }, receipt);
+        if (method && bound) this.methods.sent(bound);
         this.receiptVersion = this.updates;
         this.responseMs = identical(now.grid, this.current.grid) ? Math.min(180, this.responseMs + 40) : Math.max(48, this.responseMs - 16);
       } catch (error) {
@@ -759,6 +803,7 @@ export class LiveWindow implements Surface {
   }
 
   async close() {
+    this.methods.close();
     if (this.current) await this.client.callTool({ name: 'computer', arguments: { stop: true } }, undefined, { timeout: 800 }).catch(() => {});
     await this.client.close();
   }

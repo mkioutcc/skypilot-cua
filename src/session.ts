@@ -5,8 +5,10 @@ import { AgentError, brief, isGuidance, isInput, parseStep, StepError, type Inpu
 import { Computer, computerAction, type ComputerHints } from './computer.js';
 import { think, type Message } from './model.js';
 import { parseFlow, parseReadback, readNumber, resolveCondition, selected, type Condition, type Readback } from './flow.js';
-import { describe, editOf, ground, pixelArea, toggleAt, toggleState, unique, type Control } from './controls.js';
-import { exactTask, fieldChanged, fieldMatches, sameWindow } from './workflow.js';
+import { describe, fieldPurpose, matchesValue, ground, pixelArea, toggleAt, toggleState, unique, type Control } from './controls.js';
+import { localIntent, pageHint, queryHint, toggleHint, type Intent } from './intent.js';
+import { windowRequest } from './targets.js';
+import { draftRequest, exactTask, fieldChanged, fieldMatches, sameWindow } from './workflow.js';
 import { context, trimHistory } from './history.js';
 import { focusImage, type Lens } from './lens.js';
 import type { ResponsesSocket } from './socket.js';
@@ -64,6 +66,7 @@ export class Session {
     directSteps: 0, flowSteps: 0, verifiedNumbers: 0, readbackMs: 0,
     terminalSubmissions: 0, terminalReady: 0, terminalWaitMs: 0, terminalReadback: '' as '' | 'uia' | 'ocr',
     localCompletions: 0, verifiedFields: 0, conditionWaits: 0, eventWakeups: 0, batchedKeys: 0,
+    verifiedActions: 0, methodHits: 0, methods: {} as Record<string, number>,
     learnedRoutes: 0, reusedSteps: 0, verifiedSelections: 0, unexpectedSelections: 0,
     dragsWithLocalChange: 0, unconfirmedDrags: 0, uncertainInputs: 0, strategyChanges: 0,
   };
@@ -166,6 +169,10 @@ export class Session {
         this.stats.reusedFrames += counts.reusedFrames;
         this.stats.uiaMs += counts.accessibilityMs;
         this.stats.decodeMs += counts.decodeMs;
+        this.stats.methodHits += counts.methodHits ?? 0;
+        for (const [name, count] of Object.entries(counts.methods ?? {})) {
+          this.stats.methods[name] = (this.stats.methods[name] ?? 0) + count;
+        }
       }
     }
     await world?.close().catch(() => {});
@@ -260,13 +267,13 @@ export class Session {
     }
   }
 
-  private async look(world: World, signal: AbortSignal, settle = false) {
+  private async look(world: World, signal: AbortSignal, settle = false, preferSnapshot = false) {
     this.enter('looking');
     const start = performance.now();
     if (this.active !== '@cua' && world.follow) this.active = world.follow(this.active);
     const surface = this.surface(world);
     try {
-      const frame = await surface.observe(signal, settle);
+      const frame = await surface.observe(signal, settle, preferSnapshot);
       this.stage.view?.(surface.target, frame.screen ? this.active : undefined);
       return frame;
     } catch (error) {
@@ -275,6 +282,18 @@ export class Session {
       if (!frame) throw error;
       this.stage.view?.(surface.target);
       return frame;
+    } finally { this.stats.observeMs += Math.round(performance.now() - start); }
+  }
+
+  private async state(world: World, signal: AbortSignal) {
+    const surface = this.surface(world);
+    if (!surface.readState) return;
+    const start = performance.now();
+    this.enter('looking');
+    try {
+      const observation = await surface.readState(signal);
+      if (observation) this.stage.view?.(surface.target);
+      return observation;
     } finally { this.stats.observeMs += Math.round(performance.now() - start); }
   }
 
@@ -295,8 +314,12 @@ export class Session {
     const destination = world.destination ? `\n[Requested display: ${world.destination.screen}. Use {"open":${JSON.stringify(world.destination.app)}} to place or reuse the window there. Do not launch another instance to change displays.]` : '';
     const talk = context(this.talk, this.words.final ? this.words.text : '', this.corrections, this.reports, now + displays + destination + pinned + (this.computer?.context ?? ''));
     if (!this.model) throw new AgentError('No model is set up.');
+    const items = frame.controls?.items ?? [];
+    const relevant = items.some(i => (i.selectable || i.role === 'Edit' || i.role === 'Button') && this.words.text.includes(i.label));
     const rules = (this.computer ? this.computer.instructions + '\n' : '') +
-      instructions(world, this.options.instructions, Boolean(frame.screen), !this.computer && !!frame.controls?.items.length, !!native) +
+      instructions(world, this.options.instructions, Boolean(frame.screen), !native && (this.computer ? relevant : !!items.length), !!native) +
+      (items.some(i => fieldPurpose(i) === 'message') ?
+        '\nA message field is visible. Treat Enter as possible submission. Verify the draft and recipient before any requested send. A cleared draft alone does not prove delivery.' : '') +
       (this.surface(world).terminal && !frame.screen && diagnostics(this.words.text, frame.controls?.app ?? this.active) ? terminalHint : '');
     return think(this.model, { instructions: rules, talk, image: image.data ? image : undefined }, signal,
       this.timing.record(this.turns, Buffer.byteLength(image.data, 'base64')), this.socket,
@@ -356,6 +379,59 @@ export class Session {
     }
   }
 
+  /** One exact goal, at most one background input, two independent state checks.
+   * No foreground loan and no retry when the operation might already have landed. */
+  private async direct(world: World, intent: Intent, signal: AbortSignal): Promise<Outcome | undefined> {
+    if ('blocked' in intent) return {kind:'blocked',reason:intent.blocked};
+    const surface = this.surface(world);
+    const revision = this.revision.signal;
+    const turn = AbortSignal.any([signal, revision]);
+    const { input, target, check } = intent;
+    this.turns++;
+    try {
+      if (input) {
+        this.enter('acting');
+        const start = performance.now();
+        this.stats.firstActionMs ??= Math.round(start - this.start);
+        try {
+          await followAction(this.stage, input.kind, () => surface.perform(input, turn, false, target, signal));
+        } finally { this.stats.inputMs += Math.round(performance.now() - start); }
+        this.dispatched++;
+        this.stats.directSteps++;
+        if (target) this.stats.grounded++;
+      }
+      const read = async () => check(await this.state(world,signal) ?? await this.look(world,signal));
+      let met = await read();
+      if (input && met === false) {
+        this.stats.conditionWaits++;
+        for (const ms of [50,110,220,420]) {
+          await delay(ms,undefined,{signal:turn});
+          met = await read();
+          if (met !== false) break;
+        }
+      }
+      if (revision.aborted) return;
+      if (met !== true) {
+        if (input && target && met === false) surface.feedback?.(target, false);
+        return { kind: 'blocked', reason: input ? '已送出一次，但未確認目標狀態，沒有重送。' : '畫面已改變，無法核對原本的狀態。' };
+      }
+      const stable = !input || await read();
+      if (revision.aborted) return;
+      if (!stable) return { kind: 'blocked', reason: '結果未能穩定讀回，沒有重送。' };
+      if (input && target) surface.feedback?.(target, true);
+      this.stats.verifiedActions++;
+      this.stats.localCompletions++;
+      this.tell('user', this.words.text);
+      this.tell('assistant', brief({ done: intent.answer, proof: intent.proof }));
+      return { kind: 'done', answer: intent.answer, evidence: intent.proof };
+    } catch (e) {
+      signal.throwIfAborted();
+      if (revision.aborted) return;
+      if (e instanceof Changed || e instanceof StepError || e instanceof NeedsDesktop) return { kind: 'blocked', reason: e.message };
+      throw e;
+    }
+  }
+
   private async loop(world: World, signal: AbortSignal): Promise<Outcome> {
     const maxTurns = this.options.maxTurns ?? Infinity;
     this.active = world.views.keys().next().value ?? '@cua';
@@ -371,6 +447,8 @@ export class Session {
     let editCandidate: { frame: Frame; at: Point } | undefined;
     let remaining: Condition[] = [];
     let task: ReturnType<typeof exactTask>;
+    let requested: ReturnType<typeof exactTask>;
+    let draftOnly = false;
     let direct = false;
     let fromMemory = false;
     let selectedPage: Control | undefined;
@@ -383,23 +461,93 @@ export class Session {
     let recovered = false;
     const plan: Input[] = [];
     const see = (settle = false) => this.look(world, signal, settle);
-    let frame = await see();
+    const initial = world.kind === 'window' && this.options.execute && this.words.final && !this.talk.length &&
+      !this.options.instructions.trim() && !this.corrections.length;
+    const eligible = (goal: string) => world.views.size === 1 || (goal !== this.words.text &&
+      Array.from(world.views.values()).filter(v => v.primaryDisplay === undefined).length === 1);
+    const focused = world.views.get(this.active);
+    if (initial && focused?.promptVisible && focused.target?.app_name) {
+      const name = windowRequest(this.words.text, focused.target.app_name, '');
+      if (eligible(name) && /^(?:確認|檢查)(?:目前)?(?:終端機|命令列)?(?:是否)?(?:已)?(?:回到|出現)(?:空白)?提示(?:字元|符號)[。？?]?$/u.test(name)) {
+        this.enter('looking');
+        this.stage.view?.(focused.target);
+        const start = performance.now();
+        const visible = await focused.promptVisible(signal);
+        this.stats.observeMs += Math.round(performance.now()-start);
+        if (visible && !this.corrections.length) {
+          this.turns++;
+          this.stats.terminalReadback = 'uia';
+          this.stats.verifiedActions++;
+          this.stats.localCompletions++;
+          const answer = '目前可見空白的命令提示字元。';
+          const proof = '已連續兩次讀取同一終端機的末行，未輸入指令。';
+          this.tell('user',this.words.text);
+          this.tell('assistant',brief({done:answer,proof}));
+          return {kind:'done',answer,evidence:proof};
+        }
+      }
+    }
+    // Native UIA state alone is read-only. A page can additionally re-resolve
+    // named DOM elements or its own viewport on the execution side.
+    if (initial && focused && (queryHint(this.words.text) || (focused.semanticInput && pageHint(this.words.text)))) {
+      const state = await this.state(world,signal);
+      if (state?.controls && !this.corrections.length && !diagnostics(this.words.text,state.controls.app)) {
+        const name = windowRequest(this.words.text,state.controls.app,state.controls.title);
+        const intent = eligible(name) && localIntent(name,state);
+        if (intent && ('blocked' in intent || !intent.input || focused.semanticInput)) {
+          const result = await this.direct(world,intent,signal);
+          if (result) return result;
+        }
+      }
+    }
+    let frame = await this.look(world,signal,false,initial && toggleHint(this.words.text));
     // No replay on plans, speech, follow-ups, cross-window tasks or a desktop overview.
-    if (world.kind === 'window' && world.views.size === 1 && !frame.screen && this.options.execute &&
+    const goal = frame.controls ? windowRequest(this.words.text, frame.controls.app, frame.controls.title) : this.words.text;
+    if (world.kind === 'window' && eligible(goal) && !frame.screen && this.options.execute &&
         this.words.final && !this.talk.length && !this.corrections.length) {
       const start = performance.now();
-      if (!this.options.instructions.trim()) task = exactTask(this.words.text, frame);
-      if (!diagnostics(this.words.text, frame.controls?.app ?? this.active)) {
+      const terminal = diagnostics(this.words.text, frame.controls?.app ?? this.active);
+      if (!this.options.instructions.trim() && !terminal) {
+        const intent = localIntent(goal, frame);
+        if (intent) {
+          const result = await this.direct(world, intent, signal);
+          if (result) return result;
+          frame = await see();
+        } else {
+          task = exactTask(goal, frame);
+          draftOnly = !!draftRequest(goal);
+          if (task?.fields && task.matches(frame)) {
+            const confirmed = await see();
+            if (!this.corrections.length && task.stable(frame,confirmed)) {
+              const answer = /[\u3400-\u9fff]/u.test(goal[0]!) ? '欄位內容已符合要求，未重複輸入或送出。' :
+                'The requested text was already in place. No input or submission was needed.';
+              this.stats.localCompletions++;
+              this.stats.verifiedFields += task.fields.length;
+              this.tell('user',this.words.text);
+              this.tell('assistant',brief({done:answer,proof:task.proof}));
+              return {kind:'done',answer,evidence:task.proof};
+            }
+            frame = confirmed;
+            task = undefined;
+          }
+          if (!this.corrections.length && draftOnly && (!this.surface(world).fill || !task?.fields?.every(f =>
+            matchesValue(unique(frame.controls,f.field,'Edit'),'')))) {
+            return {kind:'blocked',reason:'無法確認唯一且空白的輸入欄位，已保留原有內容，未送出。'};
+          }
+        }
+      }
+      if (!terminal && !this.corrections.length && world.views.size === 1) {
         this.navigation = await Navigation.start(this.surface(world), frame, this.words.text, this.options.instructions, signal,
           task?.fields?.map(f => f.field));
       }
       if (task?.route && task.route.length <= maxTurns) remaining.push(...task.route);
       else if (task?.fields && task.fields.length <= maxTurns && this.surface(world).fill &&
-          task.fields.every(f => editOf(unique(frame.controls, f.field, 'Edit'))?.matches(''))) {
+          task.fields.every(f => matchesValue(unique(frame.controls, f.field, 'Edit'), ''))) {
         // No navigation inference. Every named destination must already be visible and empty.
         remaining.push(...task.fields);
       }
       direct = remaining.length > 0;
+      if (direct) requested = task;
       this.stats.uiaMs += Math.round(performance.now() - start);
     }
     while (true) {
@@ -415,6 +563,8 @@ export class Session {
         editCandidate = undefined;
         remaining = [];
         task = undefined;
+        requested = undefined;
+        draftOnly = false;
         fromMemory = false;
         selectedPage = undefined;
         filled.length = 0;
@@ -456,10 +606,12 @@ export class Session {
       const continuation = remaining.shift();
       let reuse = !continuation && this.turns < maxTurns ? this.navigation?.next() : undefined;
       const local = !!(reuse || continuation);
+      if (draftOnly && !continuation) return {kind:'blocked',reason:'未能確認完整草稿，已停止，未送出。'};
       let condition = continuation;
       let expected: Control | undefined;
       let toggle: Control | undefined;
       let writing: Control | undefined;
+      let draft: { item: Control; field: string; text: string } | undefined;
       let readback: Readback | undefined;
       let acted = 0;
       let assisted = false;
@@ -563,7 +715,7 @@ export class Session {
             for (const f of remaining) {
               if (!('field' in f)) continue;
               const hits = seen.controls?.items.filter(c => c.role === 'Edit' && c.label === f.field) ?? [];
-              if (hits.length && (hits.length !== 1 || !editOf(hits[0])?.matches(''))) {
+              if (hits.length && (hits.length !== 1 || !matchesValue(hits[0], ''))) {
                 throw new StepError('The form contains an ambiguous or non-empty destination. Do not overwrite it.');
               }
             }
@@ -620,10 +772,15 @@ export class Session {
             }
             if (!local) this.timing.mark('firstInputMs');
             if (condition && 'field' in condition) writing = resolved.item;
+            if (!writing && step.kind === 'type' && target && fieldPurpose(target) === 'message') {
+              if (/[\r\n]/u.test(step.text)) throw new StepError('A line break could send the message. Enter the draft separately and inspect it first.');
+              if (matchesValue(target,'')) draft = {item:target,field:target.label,text:step.text};
+            }
+            const useValue = !!writing || (!!draft && text.includes(draft.text) && !!this.surface(world).fill);
             if (world.kind === 'desktop') this.stage.foreground?.(true, channel(step) === 'keyboard');
             try {
               assisted = await followAction(this.stage, reuse ? 'navigate' : step.kind, () =>
-                this.act(this.surface(world), step, turn, signal, !!reuse, acted ? [] : unconfirmed, target, !!writing));
+                this.act(this.surface(world), step, turn, signal, !!reuse, acted ? [] : unconfirmed, target, useValue));
             } finally {
               if (world.kind === 'desktop') this.stage.foreground?.(false);
             }
@@ -666,7 +823,8 @@ export class Session {
             if (step.kind === 'click' && resolved.item?.selectable && !resolved.item.selected) expected = resolved.item;
             if (plain && target?.toggle) toggle = target;
             readback = read;
-            if (this.surface(world).changedView || (assisted && step.kind !== 'drag') || reuse || condition || readback || expected || toggle) break;
+            if (this.surface(world).changedView || (assisted && step.kind !== 'drag') || reuse || condition || readback || expected || toggle ||
+                (step.kind === 'type' && target && fieldPurpose(target) === 'message')) break;
           } else if (step.kind === 'open') {
             if (!this.options.execute) return { kind: 'blocked', reason: `Planning only. The first step is to open ${step.app}.` };
             this.enter('acting');
@@ -715,7 +873,7 @@ export class Session {
           if (error instanceof Taken) this.stage.taken?.();
           interrupted = true;
           fact = error.message + ' Remaining actions were not sent. Inspect the new image for partial input before choosing another action.';
-        } else if (error instanceof NeedsDesktop && (condition || reuse || this.surface(world).assist)) {
+        } else if (error instanceof NeedsDesktop && (condition || draft || reuse || this.surface(world).assist)) {
           // The next decision belongs to the model, never to an automatic replay.
           writing = undefined;
           interrupted = true;
@@ -796,10 +954,14 @@ export class Session {
           frame = await this.until(world, frame, f => state(f) !== item.selected, revision, signal, [50, 110, 220, 420]);
         }
         const current = state(frame);
+        if (current !== undefined && !assisted && !revision.aborted) {
+          if (current === item.selected) this.surface(world).unchangedToggle?.(item);
+          this.surface(world).feedback?.(item, current !== item.selected);
+          if (current !== item.selected) this.stats.verifiedActions++;
+        }
         if (current === undefined) {
           fact = 'Click sent once. Toggle state unavailable. Inspect the new view. Do not replay uncertain input.';
         } else if (current === item.selected) {
-          if (!assisted && !revision.aborted) this.surface(world).unchangedToggle?.(item);
           fact = `Click sent once. The control is still ${current ? 'selected' : 'unselected'}. Check the intended state before choosing another action.`;
         } else {
           fact = `Control state verified: now ${current ? 'selected' : 'unselected'}. Check the actual result before reporting completion.`;
@@ -824,12 +986,28 @@ export class Session {
           frame = await this.until(world, frame, f => !!selected(expected!, seen, f), revision, signal, [50, 110, 220, 420]);
         }
         if (selected(expected, seen, frame)) {
+          if (!assisted && !revision.aborted) this.surface(world).feedback?.(expected, true);
+          this.stats.verifiedActions++;
           selectedPage = expected;
           fact = 'Selection verified. Check the content before reporting completion.';
         } else {
+          if (!assisted && !revision.aborted && sameWindow(seen,frame) &&
+              unique(frame.controls, expected.label, expected.role)?.selected === false) this.surface(world).feedback?.(expected, false);
           remaining = [];
           task = undefined;
           fact = 'The expected selection was not confirmed. Remaining steps were not sent. Inspect this frame.';
+        }
+      }
+      if (draft && !revision.aborted && (!interrupted || uncertainDelivery)) {
+        const message = draft;
+        const confirmed = (f: Frame) => fieldChanged(message.item,message,seen,f);
+        frame = await this.until(world,frame,confirmed,revision,signal,[50,120,240]);
+        if (!revision.aborted && !confirmed(frame)) {
+          return {kind:'blocked',reason:'無法核對訊息草稿的完整內容。請檢查輸入欄位，未再按 Enter。'};
+        }
+        if (!revision.aborted) {
+          this.stats.verifiedFields++;
+          fact = 'The message field contains the draft. Later steps were not sent. Check the recipient and whether sending was requested.';
         }
       }
       if (writing && condition && 'field' in condition && !revision.aborted) {
@@ -914,6 +1092,9 @@ export class Session {
         if (repeated >= 4 && steps.some(s => s.kind !== 'switch')) return { kind: 'blocked', reason: 'The same actions and views keep recurring without confirmed progress.' };
       }
       if (finish?.kind === 'done') {
+        if (requested && !acted && !requested.stable(seen,frame)) {
+          return {kind:'blocked',reason:'目前讀回的狀態與要求不符，無法確認完成。'};
+        }
         if (this.active === '@cua' && !this.computer?.observed) {
           this.tell('user', '[No successful observation yet. Inspect the target before reporting success or explain what is missing with ask.]');
           continue;

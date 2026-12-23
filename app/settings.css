@@ -85,7 +85,7 @@ fieldset + small, .switch + small { margin-top: -8px; }
   min-height: 38px; padding: 7px 16px; border-radius: 9px; background: #293a50; font-weight: 550;
   &:hover { background: #374e68; }
   &.main { background: var(--sky); color: #08233a; min-width: 84px; font-weight: 650; &:hover { background: #bdeaff; } }
-  &.remove, .route & { color: #ffb8b2; background: transparent; margin-left: auto; padding-inline: 8px; &:hover { background: #ff958f12; } }
+  &.remove, .routes & { color: #ffb8b2; background: transparent; margin-left: auto; padding-inline: 8px; &:hover { background: #ff958f12; } }
 }
 .result:empty { display: none; }
 .good { color: #80eedb; }
@@ -100,7 +100,7 @@ fieldset + small, .switch + small { margin-top: -8px; }
 .empty small { display: block; max-width: 360px; margin: 8px auto 0; }
 summary { color: var(--sky); padding-block: 6px; }
 .routes { max-height: 240px; overflow: auto; scrollbar-width: thin; }
-.route {
+.route, .method {
   display: flex; align-items: center; justify-content: space-between; gap: 12px; border-top: 1px solid var(--line); padding: 10px 2px; overflow-wrap: anywhere;
   small { display: block; }
   button { flex-shrink: 0; }

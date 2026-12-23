@@ -3,15 +3,17 @@ import { find } from './bridge.js';
 import type { SettingsState, ToMain } from './messages.js';
 
 const zh = {
-  settings: '設定', general: '一般', memory: '導覽記憶', autoSave: '變更會自動儲存', connection: '模型連線',
+  settings: '設定', general: '一般', memory: '操作記憶', autoSave: '變更會自動儲存', connection: '模型連線',
   empty: '還沒有記住的路徑', emptyHint: '在同一個背景視窗切換分頁或選取樹狀項目，確認成功後才能記住。一般點擊、繪圖和終端指令不會記錄。',
-  offHint: '開啟後才會學習與重用路徑。關閉不會刪除已記住的路徑。', uses: '重用次數', paths: '已記住的路徑',
+  offHint: '開啟後才會學習和重用路徑與操作方式。關閉後保留既有記錄。', uses: '路徑重用次數', paths: '已記住的路徑',
   model: '模型', modelName: '模型名稱', baseUrl: 'API 網址', key: 'API 金鑰', keySaved: '已加密儲存。留空表示不變更。', keyInherit: '留空則使用 Windows 環境變數。金鑰只會加密存在這台電腦。',
   inherited: '環境變數提供的預設值：{name}（{host}）', none: '尚未設定模型。', save: '儲存', forget: '移除金鑰', test: '儲存並測試連線', testing: '測試中…', works: '連線正常，回應 {detail}',
   modelSpeed: '模型速度', default: '預設', fastest: '最快', fastestNote: '「最快」會要求優先處理並減少思考，費用通常較高。',
   work: '操作', actionSpeed: '動作速度', deliberate: '從容', balanced: '平衡', fast: '快速', quiet: '手動任務優先在背景執行', quietNote: '必要時暫用滑鼠或鍵盤，再回到背景。關閉後，手動任務直接在前景執行。', instructions: '自訂指示', instructionsHint: '例如：寄信一律用 Outlook。',
-  learning: '記住已驗證的導覽步驟', routes: '本機導覽記憶（{count}）', removeRoute: '忘記',
-  learnHint: '重複任務時自動切換分頁或選取樹狀項目。記憶只存在本機，不保存畫面或指令原文。關閉後停止學習和重用。',
+  learning: '記住導覽路徑與操作方式', routes: '導覽路徑（{count}）', removeRoute: '忘記',
+  learnHint: '依各程式的驗證結果選擇操作方式，並重用已確認的路徑。記錄只存在本機，不含畫面、輸入內容或指令原文。',
+  methods: '各程式的操作方式（{count}）', element: '直接操作元件', point: '定位點選', capture: '快照定位', live: '即時畫面定位',
+  methodStats: '已確認 {successes} 次 · 連續未生效 {failures} 次', removedMethod: '已忘記這項操作記錄',
   routeStats: '{steps} 步 · 已重用 {uses} 次', retired: '已停用，等待重新學習', forgotten: '已忘記這組步驟',
   open: '開啟與停止', shortcut: '快捷鍵', press: '請按下新的組合鍵…', startWithWindows: '登入 Windows 時在背景啟動',
   voice: '語音', microphone: '麥克風', systemMic: '系統預設', voiceNote: '語音在這台電腦上辨識，聲音不會上傳。首次使用需下載約 237 MB。',
@@ -20,13 +22,15 @@ const zh = {
 const en: typeof zh = {
   settings: 'Settings', general: 'General', memory: 'Memory', autoSave: 'Changes save automatically', connection: 'Model connection',
   empty: 'No saved routes yet', emptyHint: 'SkyPilot learns verified tab or tree selections in a single background window. It never records ordinary clicks, drawings or terminal commands.',
-  offHint: 'Turn this on to learn and reuse routes. Turning it off keeps saved routes.', uses: 'Reuses', paths: 'Saved routes',
+  offHint: 'Turn this on to learn and reuse routes and methods. Turning it off keeps existing records.', uses: 'Route reuses', paths: 'Saved routes',
   model: 'Model', modelName: 'Model name', baseUrl: 'API address', key: 'API key', keySaved: 'Stored encrypted. Leave empty to keep it.', keyInherit: 'Leave empty to use the Windows environment variables. The key is only stored encrypted on this computer.',
   inherited: 'Environment defaults: {name} ({host})', none: 'No model is set up yet.', save: 'Save', forget: 'Remove key', test: 'Save and test', testing: 'Testing…', works: 'Connected in {detail}',
   modelSpeed: 'Model speed', default: 'Default', fastest: 'Fastest', fastestNote: 'Fastest asks for priority processing and less thinking. It usually costs more.',
   work: 'Actions', actionSpeed: 'Action speed', deliberate: 'Deliberate', balanced: 'Balanced', fast: 'Fast', quiet: 'Start manual tasks in the background', quietNote: 'SkyPilot briefly uses the mouse or keyboard when needed, then returns to the background. Turn this off to start in the foreground.', instructions: 'Custom instructions', instructionsHint: 'For example: Always use Outlook for email.',
-  learning: 'Remember verified navigation steps', routes: 'Local routes ({count})', removeRoute: 'Forget',
-  learnHint: 'Reuse tab and tree selections for the same task in the same app. Routes stay on this computer without screenshots or request text. Turn this off to stop learning and reuse.',
+  learning: 'Remember routes and action methods', routes: 'Saved routes ({count})', removeRoute: 'Forget',
+  learnHint: 'Choose methods by their results in each app and reuse verified routes. Records stay on this computer without screenshots, typed values or request text.',
+  methods: 'Methods by app ({count})', element: 'Direct control', point: 'Point click', capture: 'Snapshot', live: 'Live view',
+  methodStats: '{successes} verified · {failures} consecutive misses', removedMethod: 'Method history removed',
   routeStats: 'Steps: {steps} · Reuses: {uses}', retired: 'Paused until learned again', forgotten: 'Route removed',
   open: 'Open and stop', shortcut: 'Keyboard shortcut', press: 'Press the new shortcut…', startWithWindows: 'Start in the background when you sign in',
   voice: 'Voice', microphone: 'Microphone', systemMic: 'System default', voiceNote: 'Speech is recognized on this computer and never uploaded. The first use downloads about 237 MB.',
@@ -208,8 +212,11 @@ function memoryField() {
   const empty = el('div', { class: 'empty', hidden: true }, el('h2', {}, t.empty), el('small', {}, t.emptyHint));
   const note = el('small');
   const details = el('details', { hidden: true }, summary, rows);
+  const heading = el('summary');
+  const methods = el('div', { class: 'routes' });
+  const history = el('details', { hidden: true, id: 'method-history' }, heading, methods);
   let revision = 0;
-  const update = async (action: 'list' | 'on' | 'off' | 'forget', id?: number) => {
+  const update = async (action: Extract<ToMain, {type:'memory'}>['action'], id?: number) => {
     const call = ++revision;
     const reply = await ask({ type: 'memory', action, id });
     if (call !== revision) return;
@@ -233,13 +240,25 @@ function memoryField() {
         click: () => void update('forget', route.id) }, t.removeRoute);
       return el('div', { class: 'route' }, el('div', {}, name, el('small', {}, route.failures ? t.retired : stats)), forget);
     }));
-    if (action === 'forget') {
+    history.hidden = !memory.methods.length;
+    heading.textContent = fill(t.methods, { count: String(memory.methods.length) });
+    methods.replaceChildren(...memory.methods.map(row => {
+      const name = row.app + ' · ' + t[row.method] + ' · #' + row.id;
+      const result = fill(t.methodStats, { successes: String(row.successes), failures: String(row.failures) });
+      const forget = el('button', { type: 'button', class: 'act', 'aria-label': t.removeRoute + ' ' + name,
+        click: () => void update('forget-method', row.id) }, t.removeRoute);
+      return el('div', { class: 'method' }, el('div', {}, name, el('small', {}, result)), forget);
+    }));
+    if (action === 'forget-method') {
+      (history.hidden ? enabled : heading).focus();
+      toast(t.removedMethod);
+    } else if (action === 'forget') {
       (details.hidden ? enabled : summary).focus();
       toast(t.forgotten);
     } else if (action !== 'list') toast(t.saved);
   };
   enabled.addEventListener('change', () => void update(enabled.checked ? 'on' : 'off'));
-  const field = group(el('label', { class: 'switch' }, t.learning, enabled), note, stats, empty, details);
+  const field = group(el('label', { class: 'switch' }, t.learning, enabled), note, stats, details, history, empty);
   void update('list');
   window.onfocus = () => { if (field.isConnected) void update('list'); };
   return field;

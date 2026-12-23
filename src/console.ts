@@ -33,6 +33,19 @@ function shellIdentity(prompt: string) {
     /^([^\s:@]+@[^\s:]+):.*[$#]$/.exec(prompt)?.[1];
 }
 
+/** Read only the last visible line of one native terminal. No command is
+ * generated to test readiness. A custom prompt or multiple panes need review. */
+export async function visiblePrompt(window: number, signal: AbortSignal) {
+  const reader = lineReader(signal);
+  if (!reader) return false;
+  try {
+    const [first] = await reader.read({window});
+    if (!first || !idlePrompt(first) || !shellIdentity(first)) return false;
+    const [second] = await reader.read({window});
+    return second === first;
+  } finally { reader.close(); }
+}
+
 function difference(before: Frame, after: Frame) {
   if (!before.grid.columns || before.width !== after.width || before.height !== after.height) {
     throw new NeedsDesktop('The terminal changed size. Inspect it before continuing.');

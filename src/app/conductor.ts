@@ -10,6 +10,7 @@ import type { Message } from '../model.js';
 import type { Preferences } from '../preferences.js';
 import { Session, type Limits, type Result } from '../session.js';
 import { Apps, currentTarget, displayLaunch, refersToCurrent, soleTarget, WindowWorld } from '../targets.js';
+import { egoRequest, EgoWorld } from '../ego.js';
 import { belongsTo, desktopReachable, device, foreground, identify, ownedBy, raise, refusesInput, windowAt, windowRect, wake } from '../win32.js';
 import type { Stage, WindowTarget, World } from '../world.js';
 import { LiveEye } from './eye.js';
@@ -238,6 +239,7 @@ export class Conductor {
   }
 
   private async run(request: Request, talk: Message[], gone: AbortSignal): Promise<Result> {
+    const page = request.speaking ? undefined : egoRequest(request.goal,request.apps);
     const { instructions, pace } = this.setup.preferences();
     const origin = this.lastUserWindow() && request.from === undefined ? this.userWindow : undefined;
     this.hand.pace = pace;
@@ -245,7 +247,7 @@ export class Conductor {
     this.oldMarks = true;
     const session = new Session(
       { model: this.setup.model, execute: !request.plan, instructions, maxTurns: request.maxTurns, timeoutMs: request.timeoutMs,
-        computer: request.plan || request.backgroundOnly ? undefined : {apps:request.apps, foreground:request.foreground, yieldInput: this.hand.yield.bind(this.hand)} }, request.goal,
+        computer: page || request.plan || request.backgroundOnly ? undefined : {apps:request.apps, foreground:request.foreground, yieldInput: this.hand.yield.bind(this.hand)} }, page?.goal ?? request.goal,
       { stage: this.stage(), talk, speaking: request.speaking });
     this.session = session;
     if (request.speaking) this.spoken = session;
@@ -258,7 +260,7 @@ export class Conductor {
         if (!(error instanceof AgentError)) throw error;
         return { kind: 'blocked', reason: error.message, metrics: session.status() };
       }
-      return await session.run(gone, signal => this.arrive(request, signal, origin));
+      return await session.run(gone, signal => page ? Promise.resolve(new EgoWorld(page.target)) : this.arrive(request, signal, origin));
     } finally {
       unlock?.();
       clearInterval(watch);

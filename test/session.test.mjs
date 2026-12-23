@@ -118,6 +118,24 @@ test('a delayed, unchanged or missing toggle readback cancels dependent input an
   }
 });
 
+test('a correction during final readback supersedes local completion without another click',async()=>{
+  const world = new Fake('window');
+  const view = world.views.get('notepad'), observe=view.observe;
+  let session, reads=0;
+  view.observe = async()=>({...await observe(),window:2,controls:toolbar([pane,toggle])});
+  view.readState = async()=>{
+    if (++reads===2) session.steer('改成只報告目前狀態，別再按');
+    return {window:2,width:800,height:600,controls:toolbar([pane,{...toggle,selected:reads===1}])};
+  };
+  const {result,requests}=await play([[{done:'目前未啟用',proof:'讀回狀態'}]],world,
+    {goal:'啟用「Preview」',during:s=>{session=s}});
+  assert.equal(result.answer,'目前未啟用');
+  assert.deepEqual(sent(world),['click']);
+  assert.equal(result.metrics.localCompletions,0);
+  assert.equal(requests.length,1);
+  assert.match(JSON.stringify(requests[0].input),/改成只報告目前狀態/);
+});
+
 test('ineffective toggle routes do not change the input mode for another control, state or window', () => {
   const a = new LiveWindow({pid:1,window:2}), b = new LiveWindow({pid:1,window:3});
   const step = {kind:'click',at:[30,30],hold:[]};

@@ -181,6 +181,12 @@ test('the desktop host learns a verified route and rebinds it to moved tabs on t
         assert.deepEqual(shown.events.slice(1), ['tab Overview']);
         assert.equal(result.metrics.reusedSteps, layout === 'normal' ? 0 : 1, JSON.stringify(result));
       }, layout);
+      await withPanel(async shown => {
+        panel = shown;
+        const result = (await call('desktop_run', { goal: '啟用「Preview」', apps: [{app:'SkyPilotFixture'}] })).structuredContent;
+        assert.equal(result.kind,'done',JSON.stringify(result));
+        assert.deepEqual(shown.events.slice(1),['preview True']);
+      }, 'toggleMoved');
       assert.equal(requests.length, 3);
     });
     await invoke(['app'], env);
@@ -191,6 +197,15 @@ test('the desktop host learns a verified route and rebinds it to moved tabs on t
     await settings("document.querySelector('summary').click(); document.querySelector('#learn-routes').scrollIntoView({block:'center'})");
     await delay(260);
     await capture('settings', 'local-routes.png');
+    await settings("document.querySelector('summary').click(); document.querySelector('#method-history summary').click()");
+    await until(async () => await settings("document.querySelector('#method-history .method')?.checkVisibility()"), 'method history');
+    assert.equal(await settings("document.querySelector('#method-history').textContent.includes('Preview')"), false);
+    const count = await settings("document.querySelectorAll('.method').length");
+    await capture('settings','local-methods.png');
+    await settings("document.querySelector('.method button').click()");
+    await until(async () => await settings("document.querySelectorAll('.method').length") === count-1, 'forget method');
+    assert.equal(JSON.parse((await invoke(['memory','list'],env)).output).methods.length,count-1);
+    await settings("document.querySelector('summary').click()");
     await settings("document.querySelector('.route button').click()");
     await until(async () => await settings("!document.querySelector('.route')"), 'forget route');
     assert.equal(await settings(`document.querySelector('#memory .empty').checkVisibility()`), true);
@@ -442,6 +457,26 @@ test('background work on a named app runs inside the app, and others wait their 
         assert.ok(!events.includes('activated'));
       });
     });
+  });
+});
+
+if (process.env.SKYPILOT_TEST_EGO_SPACE) test('the desktop bar and a delegated task read only the specified ego-lite lab tab', options, async () => {
+  const space=process.env.SKYPILOT_TEST_EGO_SPACE;
+  const goal='「顯示預覽」是否已勾選？';
+  await withApp(res=>stream(res,[{ask:'Unexpected model request'}]),async ({env,requests,bar,capture})=>{
+    await invoke(['app'],env);
+    const words='在 ego-lite 工作區「'+space+'」的 p1，'+goal;
+    await bar(`(() => { const i=document.getElementById('input'); i.value=${JSON.stringify(words)};
+      i.dispatchEvent(new Event('input')); document.getElementById('form').requestSubmit(); })()`);
+    await until(async () => (await bar("document.getElementById('lines').innerText")).includes('未勾選'), 'verified page state');
+    await capture('bar','ego-page.png');
+    await withMcp([],env,async (_client,call)=>{
+      const result=(await call('desktop_run',{goal,apps:[{app:'ego-lite',title:'space:'+space+'/p1'}]})).structuredContent;
+      assert.equal(result.kind,'done',JSON.stringify(result));
+      assert.equal(result.metrics.dispatched,0);
+      assert.match(result.answer,/未勾選/);
+    });
+    assert.equal(requests.length,0);
   });
 });
 

@@ -2,7 +2,7 @@ import type { Guidance, Input, WindowMatch } from './contract.js';
 import type { Control } from './controls.js';
 import type { Query, TerminalResult } from './terminal.js';
 import type { NavigationMap } from './navigation.js';
-import type { Frame, Grid } from './view.js';
+import type { Frame, Grid, Observation } from './view.js';
 
 /** The view no longer matches what the model saw, so the step was not sent. */
 export class Changed extends Error {}
@@ -23,11 +23,18 @@ export interface Surface {
   /** First pixels are available, but the live change subscription still needs a read. */
   readonly previewOnly?: boolean;
   /** What it returns is what the model plans on until the next call. */
-  observe(signal: AbortSignal, settle?: boolean): Promise<Frame>;
+  observe(signal: AbortSignal, settle?: boolean, preferSnapshot?: boolean): Promise<Frame>;
+  /** A fresh read without pixels. Never used for a model turn or pointer input. */
+  readState?(signal: AbortSignal): Promise<Observation | undefined>;
+  /** Can re-resolve an element or viewport directly, without pixel coordinates from a model. */
+  readonly semanticInput?: boolean;
   /** A bounded, local-only UIA read, when bound to one named background window. */
   navigation?(frame: Frame, signal: AbortSignal): Promise<NavigationMap | undefined>;
   native?(frame: Frame, signal: AbortSignal): Promise<string | undefined>;
-  counters?(): { captures: number; reusedFrames: number; accessibilityMs: number; decodeMs: number };
+  counters?(): { captures: number; reusedFrames: number; accessibilityMs: number; decodeMs: number;
+    methodHits?: number; methods?: Record<string, number> };
+  /** Learn only from a fresh postcondition on the same target. */
+  feedback?(item: Control, verified: boolean): void;
   /** How the view looks right now, without a new image for the model. */
   peek(signal: AbortSignal): Promise<Grid>;
   /** Prefer a real focus lease when background insertion is unreliable. */
@@ -38,6 +45,7 @@ export interface Surface {
   readonly freshTab?: boolean;
   /** The driver selected a different surface in its last receipt. */
   readonly changedView?: boolean;
+  promptVisible?(signal: AbortSignal): Promise<boolean>;
   /** Optional one-line echo verification; ordinary input is always independent. */
   terminal?(query: Query, signal: AbortSignal, submitted: () => void, focus: (active: boolean) => void): Promise<TerminalResult>;
   /** Wake a read-only condition check on a repaint, with a bounded polling fallback. */
@@ -52,6 +60,8 @@ export interface Surface {
 
 export interface World {
   readonly kind: 'window' | 'desktop';
+  /** The caller granted one page, with no address bar or OS-level navigation. */
+  readonly pageOnly?: boolean;
   readonly destination?: { app: string; screen: string; nativeLaunch(args: Record<string, unknown>): boolean };
   readonly views: ReadonlyMap<string, Surface>;
   follow?(alias: string): string;

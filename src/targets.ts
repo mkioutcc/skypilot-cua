@@ -26,6 +26,7 @@ const families: Family[] = [
   { names: ['winword', 'word', 'microsoft word'] }, { names: ['excel', 'microsoft excel'] },
   { names: ['powerpnt', 'powerpoint', 'microsoft powerpoint'] }, { names: ['outlook', 'microsoft outlook'] },
   { names: ['msedge', 'edge', 'microsoft edge'] }, { names: ['chrome', 'google chrome'] },
+  { names: ['ego', 'ego-lite', 'ego lite', 'ego-browser', 'ego browser', 'egolite'] },
   { names: ['code', 'visual studio code', 'vs code', 'vscode'] },
 ];
 
@@ -45,7 +46,8 @@ function family(app: string): Family {
 }
 
 /** Store apps can run inside a shared frame process. Their window title is the app name. */
-const windowName = (w: WindowInfo) => appName(/^applicationframehost/i.test(w.app_name) ? w.title : w.app_name);
+const windowName = (w: Pick<WindowInfo,'app_name'|'title'>) => appName(/^applicationframehost/i.test(w.app_name) ? w.title : w.app_name);
+export const isEgo = (name: string) => familyOf(appName(name))?.names[0] === 'ego';
 
 const commonWords = new Set(['word', 'code', 'edge', 'paint', 'explorer', 'settings', 'photos', 'terminal', '設定', '相片', '照片', '设置']);
 
@@ -114,12 +116,12 @@ export function currentTarget(goal: string, windows: WindowInfo[], origin: Windo
 function remoteWindow(w: WindowInfo, web: boolean) {
   const app = windowName(w);
   if (/^(mstsc|msrdc)$/.test(app)) return true;
-  if (/^(chrome|msedge|firefox|brave|opera|vivaldi)$/.test(app)) return webRemote(w.title);
+  if (/^(chrome|msedge|firefox|brave|opera|vivaldi|ego)$/.test(family(app).names[0])) return webRemote(w.title);
   return !web && isShell(app) && (!nativeConsole(app) || /\bssh\b|\w+@[\w.-]+|\bprod(?:uction)?\b|正式站/iu.test(w.title));
 }
 
 function mentionedWindow(rows: WindowInfo[], goal: string) {
-  const words = normalize(goal).match(/[a-z0-9][a-z0-9_.-]{2,}/g)?.filter(s => !['cmd','rdp','ssh','terminal','windows','powershell','chrome','edge','uploads'].includes(s)) ?? [];
+  const words = normalize(goal).match(/[a-z0-9][a-z0-9_.-]{2,}/g)?.filter(s => !['cmd','rdp','ssh','terminal','windows','powershell','chrome','edge','ego','ego-lite','uploads'].includes(s)) ?? [];
   const hits = rows.filter(w => words.some(word => normalize(w.title).split(/[^a-z0-9_.-]/).includes(word)));
   return hits.length === 1 ? hits[0] : undefined;
 }
@@ -133,6 +135,19 @@ function matchesApp(app: string, w: WindowInfo) {
   if (key === 'windowsterminal' && managed(w)) return true;
   return actual === 'windowsterminal' && (key === 'powershell' && /\bpowershell\b/i.test(w.title) ||
     key === 'pwsh' && /\bpwsh\b/i.test(w.title) || key === 'cmd' && /\bcmd(?:\.exe)?\b|命令提示/i.test(w.title));
+}
+
+/** Only drop an app prefix after binding the exact window. Never strip unrelated clauses. */
+export function windowRequest(goal: string, app: string, title: string) {
+  const owner = windowName({ app_name: app, title });
+  const command = goal.replace(/^在\s+/u, '在');
+  for (const name of family(owner).names) {
+    const prefix = '在' + name;
+    if (!command.toLowerCase().startsWith(prefix)) continue;
+    const rest = command.slice(prefix.length).replace(/^\s*(?:中|裡)?[，,\s]*/u, '');
+    if (rest && !/^[a-z0-9_-]/iu.test(rest)) return rest;
+  }
+  return goal;
 }
 
 /** The window the user most likely means: the named document, otherwise the one in front. */

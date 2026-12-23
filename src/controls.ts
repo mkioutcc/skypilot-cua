@@ -27,6 +27,17 @@ export const contains = (r: Rect, [x, y]: Point) => x >= r.x && x < r.x + r.widt
 type ElementHandle = { token: string; revision: number };
 const clickable = new WeakMap<Control, ElementHandle>();
 export const clickHandle = (control: Control) => clickable.get(control);
+// Local evidence only. A document body or a site URL must not become an instruction,
+// a log entry or a persistent identifier in cleartext.
+const documents = new WeakMap<Controls, (text: string) => boolean>();
+const scopes = new WeakMap<Controls, string>();
+export const hasDocumentText = (map: Controls | undefined, text: string) => map && documents.get(map)?.(text);
+export const controlScope = (map: Controls) => scopes.get(map);
+const webFields = new WeakMap<Control, (value: string) => boolean>();
+export function bindPageField(item: Control, matches: (text: string) => boolean) { webFields.set(item, matches); }
+export function matchesValue(item: Control | undefined, value: string) {
+  return !!item && (editOf(item)?.matches(value) ?? webFields.get(item)?.(value) ?? false);
+}
 const controlAreas = new WeakMap<Controls, Rect[]>();
 export function pixelArea(map: Controls | undefined, at: Point) {
   return !!map && controlAreas.get(map)?.every(rect => !contains(rect, at)) === true;
@@ -35,11 +46,12 @@ const edits = new WeakMap<Control, { token: string; revision: number; matches: (
 export function editOf(item?: Control) { return item && edits.get(item); }
 
 /** Convert physical UIA screen rectangles to the exact window image. Never include field values. */
-export function controls(raw: unknown, pid: number, window: number, view: number, frame: Frame): Controls | undefined {
+export function controls(raw: unknown, pid: number, window: number, view: number, image?: Frame): Controls | undefined {
   const tree = snapshot.safeParse(raw).data;
-  if (!tree || tree.pid !== pid || tree.window_id !== window || !frame.grid.columns) return;
+  if (!tree || tree.pid !== pid || tree.window_id !== window || (image && !image.grid.columns)) return;
   const complete = tree.elements_complete && !tree.truncated;
   const area = tree.window_bounds;
+  const frame = image ?? area;
   const sx = frame.width / area.width, sy = frame.height / area.height;
   if (Math.abs(sx / sy - 1) > 0.02) return;
   const items: Control[] = [];
@@ -51,7 +63,7 @@ export function controls(raw: unknown, pid: number, window: number, view: number
   const tabs = tree.elements.filter(e => e.role === 'TabItem');
   const tab = tabs.length === 1 && tabs[0]?.selected ? tabs[0] : undefined;
   const newTab = tab && (typeof document?.value === 'string' ?
-    /^(?:chrome|edge):\/\/(?:new-tab-page|newtab)\/?$/i.test(document.value) :
+    /^(?:chrome|edge|ego|ego-lite):\/\/(?:new-tab-page|newtab)\/?$/i.test(document.value) :
     /^(?:新分頁|新索引標籤|新标签页|new tab)$/i.test(tab.label ?? ''));
   // Only a unique editable toolbar control outside the web document can be
   // the address bar. Never infer one from the app name or a page field's label.
@@ -105,7 +117,8 @@ export function controls(raw: unknown, pid: number, window: number, view: number
     // SelectionPattern can flip selected=true without firing the application's
     // change event. A toggle has its own independently readable state.
     if (toggle || e.actions?.includes('invoke')) clickable.set(item, handle);
-    if (e.role === 'Edit' && e.is_password === false && e.actions?.length === 1 && e.actions[0] === 'set_value' &&
+    if (e.role === 'Edit' && e !== bar && e.is_password === false && e.actions?.includes('set_value') &&
+        e.actions.every(action => action === 'set_value' || action === 'text') &&
         (e.value === undefined || typeof e.value === 'string') &&
         tree.elements.filter(o => o.role === 'Edit' && o.label?.trim() === item.label).length === 1) {
       const current = e.value ?? '';
@@ -116,6 +129,15 @@ export function controls(raw: unknown, pid: number, window: number, view: number
   const texts = !complete ? [] : (tree.observations ?? []).flatMap(o => o.role === 'Text' && o.label && o.label.length < 256 ? [o.label.trim()] : []);
   const map = { blankTab, app: tree.app_name, title: tree.window_title, width: area.width, height: area.height, items, texts };
   if (complete) controlAreas.set(map, areas);
+  const docs = tree.elements.filter(e => e.role === 'Document' && !e.offscreen);
+  const body = docs[0];
+  if (complete && docs.length === 1 && body && !body.password && !body.is_password && typeof body.value === 'string') {
+    const value = body.value;
+    if (URL.canParse(value)) scopes.set(map, new URL(value).origin);
+    else if (body.actions?.includes('text') && body.actions.includes('set_value') && value.length <= 64000) {
+      documents.set(map, text => value.includes(text));
+    }
+  }
   return map;
 }
 
@@ -132,6 +154,15 @@ export function describe(map: Controls | undefined, goal: string, project: (p: P
 export function unique(map: Controls | undefined, label: string, role?: string) {
   const hits = map?.items.filter(c => c.label === label && (!role || c.role === role));
   return hits?.length === 1 ? hits[0] : undefined;
+}
+
+/** Infer only the role of a visible field. A program can contain an editor,
+ * search box and conversation at the same time. Never pick by product name. */
+export function fieldPurpose(item: Control) {
+  if (item.role !== 'Edit' || item.addressBar) return;
+  const name = item.label.trim().replace(/[.…]+$/u,'').trim();
+  if (/^(?:搜尋|搜索|查詢|search)(?:欄|框|欄位|輸入框| box)?$/iu.test(name)) return 'search';
+  if (/^(?:輸入訊息|輸入消息|訊息|訊息內容|撰寫訊息|聊天訊息|message|type a message|write a message|compose message)$/iu.test(name)) return 'message';
 }
 
 function sameTarget(a: Control, b: Control) {
