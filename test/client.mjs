@@ -6,8 +6,8 @@ import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 
 const cli = fileURLToPath(new URL('../dist/cli.js', import.meta.url));
 
-export async function invoke(args, env = {}) {
-  const child = spawn(process.execPath, [cli, ...args], { env: { ...process.env, ...env }, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+export async function invoke(args, env = {}, entry = cli) {
+  const child = spawn(process.execPath, [entry, ...args], { env: { ...process.env, ...env }, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
   let output = '';
   let error = '';
   child.stdout.on('data', data => output += data);

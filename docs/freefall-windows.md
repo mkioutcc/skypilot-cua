@@ -1,5 +1,7 @@
 # Freefall 為何反應快，SkyPilot 在 Windows 能移植什麼
 
+後續實作與新一輪數據見 [Windows 與 ego-lite 操作實測](adaptive-windows.md)。下文保留原研究版本的範圍與數字。
+
 研究日期為 2026-12-23。比對 [Freefall 9c4912d](https://github.com/walidboulanouar/freefall/tree/9c4912dd4ae3ff9a6736c58af90fafb826fee931) 與 SkyPilot `16fe006`，另在 Windows 以同一組工作負載驗證 `176d7a2`。以下「實測」限這台電腦，雲端模型與自然語音的端到端速度尚未量測。
 
 **結論**　最值得移植的是讓不依賴彼此的等待重疊，並把能由本機判定結果的任務留在本機。常駐 MCP 下，具名單分頁約 0.47 秒、雙分頁約 0.63 秒、兩個已顯示的空白欄位約 0.57 秒完成。必須問模型兩次的任務，改善主要集中在第一個動作前。不能據此宣稱所有應用程式、人機協作或語音都已追平 Freefall。
