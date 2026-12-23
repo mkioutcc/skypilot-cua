@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { setTimeout as delay } from 'node:timers/promises';
 import { Session } from '../dist/session.js';
+import { LiveWindow } from '../dist/cua.js';
+import { controls, toggleAt } from '../dist/controls.js';
 import { Changed, NeedsDesktop } from '../dist/world.js';
 import { stream, told, withRouter } from './router.mjs';
 
@@ -47,6 +49,105 @@ async function play(replies, world, { goal = 'task', during, options = {}, stage
   return { result, requests, session };
 }
 const sent = world => world.sent.map(s => s.kind);
+
+test('unchanged text and an uncertain Enter are inspected rather than blindly repeated',async()=>{
+  for(const step of [{type:'cmd'},{key:'enter'}]){
+    let attempted=0;
+    const world=new Fake('window',()=>{
+      attempted++;
+      if(step.key)throw new NeedsDesktop('Missing receipt.');
+    });
+    world.effect=false;
+    world.views.get('notepad').assist=async()=>assert.fail('No automatic transfer');
+    const {result,requests}=await play([[step],[step,{key:'enter'}],[{ask:'Inspect'}]],world);
+    assert.equal(result.kind,'blocked',result.reason);
+    assert.equal(attempted,1);
+    assert.match(told(requests[2]),/identical input is unconfirmed/);
+  }
+});
+
+const pane = {role:'Pane', depth:2, actions:['scroll'], frame:{x:0,y:0,w:400,h:100}};
+const toggle = {role:'Button', label:'Preview', enabled:true, depth:4, actions:['toggle'], selected:false,
+  frame:{x:20,y:20,w:20,h:20}, element_token:'s12345678:3'};
+function toolbar(elements) {
+  return controls({pid:1,window_id:2,app_name:'Pad',window_title:'Sample',elements_complete:true,truncated:false,
+    window_bounds:{x:0,y:0,width:800,height:600},snapshot_id:'s12345678',ui_tree_revision:8,elements},
+    1,2,1,{width:800,height:600,grid:{columns:100}});
+}
+
+test('only a centered plain toggle inside its own scroll pane is inferred, never a neighboring or covered action', () => {
+  const map = toolbar([pane,toggle]);
+  assert.equal(toggleAt(map,[29,31]).selectable,false);
+  assert.equal(toggleAt(map,[21,30]),undefined);
+  assert.doesNotMatch(JSON.stringify(map),/s12345678/);
+  for (const elements of [[toggle,pane],[pane,{depth:2,role:'Group'},toggle],[{...pane,actions:['scroll','invoke']},toggle],
+    [pane,toggle,{...toggle,frame:{x:31,y:24,w:30,h:30}}],[pane,{...toggle,selected:null}],
+    [{...toggle,actions:['invoke']}],[{...toggle,actions:['select']}],[{...toggle,enabled:false}]]) {
+    assert.equal(toggleAt(toolbar(elements),[31,30]),undefined);
+  }
+});
+
+test('a delayed, unchanged or missing toggle readback cancels dependent input and never replays the click', async () => {
+  for (const outcome of ['delayed','unchanged','missing','different window','lost receipt']) {
+    const world = new Fake('window');
+    const view = world.views.get('notepad');
+    const observe = view.observe;
+    let sent = 0, reads = 0, misses = 0, loans = 0;
+    view.observe = async () => {
+      if (sent) reads++;
+      const selected = outcome === 'delayed' && reads >= 2;
+      const window = sent && outcome === 'different window' ? 3 : 2;
+      return {...await observe(),window,controls:toolbar(sent && outcome === 'missing' ? [] : [pane,{...toggle,selected}])};
+    };
+    view.perform = async (step,_signal,_learned,target) => {
+      sent++;
+      assert.equal(target.label,'Preview');
+      assert.deepEqual(step.at,[29,30]);
+      if (outcome === 'lost receipt') throw new NeedsDesktop('Missing receipt.');
+    };
+    view.unchangedToggle = () => misses++;
+    view.assist = async () => { loans++; };
+    const {result,requests} = await play([[{click:[29,30]},{key:'enter'}],[{ask:'Inspect'}]],world);
+    assert.equal(result.kind,'blocked',result.reason);
+    assert.equal(sent,1);
+    assert.equal(loans,0);
+    assert.equal(misses,Number(outcome==='unchanged'));
+    assert.equal(requests.length,2);
+    assert.match(told(requests[1]),outcome==='delayed'?/verified: now selected/:outcome==='unchanged'?/still unselected/:
+      outcome==='lost receipt'?/Delivery uncertain/:/state unavailable/);
+  }
+});
+
+test('ineffective toggle routes do not change the input mode for another control, state or window', () => {
+  const a = new LiveWindow({pid:1,window:2}), b = new LiveWindow({pid:1,window:3});
+  const step = {kind:'click',at:[30,30],hold:[]};
+  const item = overrides => toolbar([pane,{...toggle,...overrides}]).items[0];
+  a.unchangedToggle(item());
+  assert.equal(a.preferFocus(step,item()),false);
+  a.unchangedToggle(item());
+  assert.equal(a.preferFocus(step,item()),true);
+  assert.equal(a.preferFocus(step,item({label:'Other'})),false);
+  assert.equal(a.preferFocus(step,item({selected:true})),false);
+  assert.equal(b.preferFocus(step,item()),false);
+});
+
+test('only a new decision on the unchanged area can request a guarded pixel edit', async () => {
+  for (const [first,next,expected] of [[[60,60],[61,60],1],[[60,60],[110,60],0],[[30,30],[30,30],0]]) {
+    const world = new Fake('window');
+    world.effect = false;
+    const view = world.views.get('notepad'), observe = view.observe;
+    view.observe = async () => ({...await observe(),window:2,controls:toolbar([pane,{...toggle,actions:['invoke']}])});
+    view.preferFocus = step => step.localEdit;
+    const leases = [];
+    view.assist = async (_signal,step,acquired) => { acquired(); leases.push(step.at); };
+    const {result,requests} = await play([[{click:first}],[{click:next,localEdit:true}],[{ask:'Check'}]],world);
+    assert.equal(result.kind,'blocked');
+    assert.equal(world.sent.length,1);
+    assert.equal(leases.length,expected);
+    assert.equal(result.metrics.foregroundLoans,expected);
+    assert.equal(told(requests[1]).includes('No local pixel change'),first[0]===60);
+  }
+});
 
 test('a missing display gets one more read, not another input or an endless monitor loop', async () => {
   const world = new Fake('window');

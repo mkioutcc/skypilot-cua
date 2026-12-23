@@ -9,8 +9,8 @@ import { doubleEscape, Hand } from '../hand.js';
 import type { Message } from '../model.js';
 import type { Preferences } from '../preferences.js';
 import { Session, type Limits, type Result } from '../session.js';
-import { Apps, displayLaunch, soleTarget, WindowWorld } from '../targets.js';
-import { belongsTo, desktopReachable, device, foreground, identify, ownedBy, raise, refusesInput, windowAt, windowExists, windowRect, wake } from '../win32.js';
+import { Apps, currentTarget, displayLaunch, refersToCurrent, soleTarget, WindowWorld } from '../targets.js';
+import { belongsTo, desktopReachable, device, foreground, identify, ownedBy, raise, refusesInput, windowAt, windowRect, wake } from '../win32.js';
 import type { Stage, WindowTarget, World } from '../world.js';
 import { LiveEye } from './eye.js';
 import type { Mood } from './messages.js';
@@ -36,7 +36,7 @@ export class Conductor {
   private deaf = false;
   private mood: Mood = 'idle';
   private control?: 'waiting' | 'taken' | 'typing' | 'pointing';
-  private userWindow = 0;
+  private userWindow?: WindowTarget;
   private approve?: () => void;
   private task?: Request;
   private target?: WindowTarget;
@@ -46,6 +46,8 @@ export class Conductor {
   private oldMarks = false;
 
   constructor(private readonly setup: Setup) {
+    // WM_MOUSEACTIVATE precedes the click that gives a pinned bar the keyboard.
+    setup.bar.window.hookWindowMessage(0x0021, () => { this.lastUserWindow(); });
     this.eye = new LiveEye(() => this.lastUserWindow());
     this.hand = new Hand(device, (paused, taken) => {
       if (paused) this.resume = this.control;
@@ -77,8 +79,9 @@ export class Conductor {
   /** Remembers which app the user came from before the bar took the keyboard. */
   lastUserWindow() {
     const now = foreground();
-    if (now && !this.ours(now)) this.userWindow = now;
-    return windowExists(this.userWindow) ? this.userWindow : 0;
+    if (now && !this.ours(now)) this.userWindow = identify(now);
+    const w = this.userWindow;
+    return w && belongsTo(w.window_id, w.pid) ? w.window_id : 0;
   }
 
   returnFocus() {
@@ -188,18 +191,20 @@ export class Conductor {
     };
   }
 
-  private async arrive({ goal, apps: named, foreground: visible, backgroundOnly, plan }: Request, signal: AbortSignal): Promise<World> {
+  private async arrive({ goal, apps: named, foreground: visible, backgroundOnly, plan }: Request, signal: AbortSignal, origin?: WindowTarget): Promise<World> {
     const auto = !plan && !backgroundOnly && { hand: this.hand, shield: this.body.shell.shield };
     const displays = this.eye.screens();
     const requestedDisplay = requestedScreen(goal, displays);
     let initial: WindowInfo | undefined;
     let destination;
-    if (!plan && displays.length > 1 && (requestedDisplay || (auto && (visible || !named?.length)))) {
+    const current = auto && !named?.length && !requestedDisplay && refersToCurrent(goal) && origin;
+    if (current || (!plan && displays.length > 1 && (requestedDisplay || (auto && (visible || !named?.length))))) {
       try {
         const rows = await this.driver.windows(signal);
         if (requestedDisplay) destination = displayLaunch(goal, rows, displays, this.body.shell);
         const candidates = requestedDisplay ? rows.filter(w => screenFor(displays, windowRect(w.window_id)) === requestedDisplay) : rows;
-        initial = soleTarget(goal, candidates, named?.length ? named : undefined, !visible && !requestedDisplay);
+        initial = (current ? currentTarget(goal, candidates, current) : undefined) ??
+          soleTarget(goal, candidates, named?.length ? named : undefined, !visible && !requestedDisplay);
       } catch { signal.throwIfAborted(); }
     }
     const apps = new Apps(this.driver, destination);
@@ -232,7 +237,7 @@ export class Conductor {
 
   private async run(request: Request, talk: Message[], gone: AbortSignal): Promise<Result> {
     const { instructions, pace } = this.setup.preferences();
-    this.lastUserWindow();
+    const origin = this.lastUserWindow() && request.from === undefined ? this.userWindow : undefined;
     this.hand.pace = pace;
     this.task = request;
     this.oldMarks = true;
@@ -251,7 +256,7 @@ export class Conductor {
         if (!(error instanceof AgentError)) throw error;
         return { kind: 'blocked', reason: error.message, metrics: session.status() };
       }
-      return await session.run(gone, signal => this.arrive(request, signal));
+      return await session.run(gone, signal => this.arrive(request, signal, origin));
     } finally {
       unlock?.();
       clearInterval(watch);

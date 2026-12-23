@@ -8,10 +8,10 @@ import { imageSize } from 'image-size';
 import { z } from 'zod';
 import { AgentError, pidSchema, type Input, type Point } from './contract.js';
 import { setTimeout as delay } from 'node:timers/promises';
-import { center, clickHandle, controls, editOf, sameControl, unique, type Control } from './controls.js';
+import { center, clickHandle, controls, editOf, pixelArea, sameControl, toggleAt, unique, type Control } from './controls.js';
 import { navigationMap } from './navigation.js';
 import { version } from './version.js';
-import { identical, pngGrid, sameView, targetMoved, type Frame } from './view.js';
+import { changedCells, identical, pngGrid, sameView, targetMoved, type Frame } from './view.js';
 import { AddressBar } from './address.js';
 import type { Assistance } from './assist.js';
 import { channel } from './input.js';
@@ -191,6 +191,10 @@ function capability(step: Input, target?: Control) {
   return target ? `${step.kind}:${target.role}` : step.kind;
 }
 
+function toggleKey(item: Control) {
+  return JSON.stringify([item.role, item.label, center(item.rect), item.selected]);
+}
+
 class CaptureLost extends NeedsDesktop {}
 
 /** One app window, controlled in the background through Cua's live view. */
@@ -214,9 +218,21 @@ export class LiveWindow implements Surface {
   readonly assist?: Surface['assist'];
   private readonly input?: 'native' | 'physical';
   private address?: AddressBar;
+  private useElement(item: Control) {
+    return !!clickHandle(item) && !this.unreliable.has('element:' + toggleKey(item));
+  }
+  unchangedToggle(target: Control) {
+    if (!target.toggle || this.options.foreground) return;
+    const route = this.useElement(target) ? 'element:' : 'pixel:';
+    this.unreliable.add(route + toggleKey(target));
+  }
   preferFocus(step: Input, target?: Control) {
     if (this.seen && this.address?.entry(step, this.seen)) return true;
+    if (target?.toggle && step.kind === 'click' && !step.hold.length) {
+      return !this.useElement(target) && this.unreliable.has('pixel:' + toggleKey(target));
+    }
     if (target) return false;
+    if (step.kind === 'click' && step.localEdit) return true;
     return !!this.input || this.unreliable.has(capability(step)) ||
       ((step.kind === 'key' || step.kind === 'type') && this.seen?.window !== this.options.window);
   }
@@ -263,7 +279,7 @@ export class LiveWindow implements Surface {
         return queryTerminal({ pid, window, seen, app, bound, controls: await assistance(),
           change: ms => this.waitForChange(ms, signal), capture, focus }, query, signal, submitted);
       };
-      this.assist = async (signal, step, acquired) => {
+      this.assist = async (signal, step, acquired, control) => {
         const { borrow } = await import('./assist.js');
         const target = step && this.seen ? this.seen.window : window;
         return borrow(pid, target, signal, async () => {
@@ -271,6 +287,16 @@ export class LiveWindow implements Surface {
           // old window back into selection while a menu covers its controls.
           const frame = await this.capture(step && this.current ? {} : { window: target }, signal);
           if (frame.window !== target) throw new Changed('Another window opened.');
+          if (step?.kind === 'click' && (control?.toggle || step.localEdit)) {
+            const map = this.project(frame, await this.tree(signal));
+            if (!map || !this.seen || map.title !== this.seen.controls?.title) throw new Changed('The window changed while coming to the front.');
+            if (control) {
+              const match = toggleAt(map, step.at);
+              if (!match || toggleKey(match) !== toggleKey(control)) throw new Changed('The toggle changed while coming to the front.');
+            } else if (!pixelArea(map, step.at) || changedCells(this.seen.grid, frame.grid, {at:step.at, reach:2}, 3)) {
+              throw new Changed('The edit area changed while coming to the front.');
+            }
+          }
           if (!step) this.seen = frame;
           return frame;
         }, await assistance(), step, this.seen, this.input === 'physical', window, this.address, acquired);
@@ -521,7 +547,7 @@ export class LiveWindow implements Surface {
   async perform(step: Input, signal: AbortSignal, learned = false, target?: Control, receipt = signal) {
     const actions = translate(step);
     // Only a zero-attempt refusal teaches a capability, scoped to this window's lifetime.
-    const route = capability(step, target);
+    const route = target?.toggle && step.kind === 'click' ? 'click:' + toggleKey(target) : capability(step, target);
     if (!learned && this.assist && this.refused.has(route)) throw new Unsent('This window already refused this input kind.');
     const seen = this.seen;
     if (!seen) throw new Changed('No view yet.');
@@ -541,7 +567,12 @@ export class LiveWindow implements Surface {
             center(match.rect).some((v, axis) => v !== center(bound.rect)[axis])) {
           throw new Changed('The control moved or changed. No input went to it.');
         }
-        if (step.kind === 'click' && !step.hold.length) handle = clickHandle(match);
+        if (step.kind === 'click' && !step.hold.length) {
+          if (bound.toggle && (toggleAt(map, step.at) !== match || this.useElement(match) !== this.useElement(bound))) {
+            throw new Changed('The toggle target or its available action changed.');
+          }
+          if (!bound.toggle || this.useElement(match)) handle = clickHandle(match);
+        }
       }
       if (learned && (!now.grid.columns || !identical(now.grid, seen.grid))) throw new Changed('The learned view changed before input.');
       if (!sameView(seen, now)) throw new Changed('A different window or layout appeared.');

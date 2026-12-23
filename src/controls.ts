@@ -16,7 +16,7 @@ const snapshot = z.object({
 });
 
 const roles = new Set(['Button', 'CheckBox', 'RadioButton', 'ComboBox', 'Edit', 'TabItem', 'TreeItem', 'MenuItem', 'Hyperlink']);
-export type Control = { addressBar?: boolean; ref: string; role: string; label: string; selected?: boolean; selectable: boolean; rect: Rect };
+export type Control = { addressBar?: boolean; ref: string; role: string; label: string; selected?: boolean; toggle?: boolean; selectable: boolean; rect: Rect };
 export type Controls = { blankTab?: boolean; app: string; title: string; width: number; height: number; items: Control[]; texts: string[] };
 export const center = (r: Rect): Point => [Math.floor(r.x + r.width / 2), Math.floor(r.y + r.height / 2)];
 export const contains = (r: Rect, [x, y]: Point) => x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height;
@@ -27,6 +27,10 @@ export const contains = (r: Rect, [x, y]: Point) => x >= r.x && x < r.x + r.widt
 type ElementHandle = { token: string; revision: number };
 const clickable = new WeakMap<Control, ElementHandle>();
 export const clickHandle = (control: Control) => clickable.get(control);
+const controlAreas = new WeakMap<Controls, Rect[]>();
+export function pixelArea(map: Controls | undefined, at: Point) {
+  return !!map && controlAreas.get(map)?.every(rect => !contains(rect, at)) === true;
+}
 const edits = new WeakMap<Control, { token: string; revision: number; matches: (value: string) => boolean }>();
 export function editOf(item?: Control) { return item && edits.get(item); }
 
@@ -39,6 +43,7 @@ export function controls(raw: unknown, pid: number, window: number, view: number
   const sx = frame.width / area.width, sy = frame.height / area.height;
   if (Math.abs(sx / sy - 1) > 0.02) return;
   const items: Control[] = [];
+  const areas: Rect[] = [];
   const document = tree.elements.find(e => e.role === 'Document' && !e.offscreen && typeof e.value === 'string' && URL.canParse(e.value));
   const documentIndex = document ? tree.elements.indexOf(document) : -1;
   const boundary = tree.elements.findIndex((e, index) => index > documentIndex && (e.depth ?? 0) <= (document?.depth ?? 0));
@@ -58,33 +63,48 @@ export function controls(raw: unknown, pid: number, window: number, view: number
   // A truncated tree may identify the toolbar, never the complete set of
   // selectable controls, unique fields, or number readback candidates.
   if (!complete && !bar) return;
-  for (const e of tree.elements) {
+  for (const [position, e] of tree.elements.entries()) {
     if (!complete && e !== bar) continue;
-    if (!roles.has(e.role) || !e.enabled || !e.label?.trim() || !e.frame || e.offscreen || e.is_password || e.password) continue;
+    if (!e.frame || e.offscreen) continue;
     const { x, y, w, h } = e.frame;
     const rect = { x: (x - area.x) * sx, y: (y - area.y) * sy, width: w * sx, height: h * sy };
+    // A clipped, unnamed or overlapping action is still not free drawing space.
+    if (roles.has(e.role) || e.actions?.some(a => a !== 'scroll' && a !== 'text')) areas.push(rect);
+    if (!roles.has(e.role) || !e.enabled || !e.label?.trim() || e.is_password || e.password) continue;
     if (rect.x < 0 || rect.y < 0 || rect.width < 8 || rect.height < 8 ||
         rect.x + rect.width > frame.width || rect.y + rect.height > frame.height) continue;
     const [cx, cy] = center(rect);
     const px = area.x + cx / sx, py = area.y + cy / sy;
+    const toggle = (e.role === 'Button' || e.role === 'CheckBox') && typeof e.selected === 'boolean' &&
+      e.actions?.includes('toggle') && e.actions.every(a => a === 'toggle' || a === 'invoke');
+    // A scroll-only ancestor hosts the button, not a second click target.
+    // UIA omits some intermediate nodes, so depth can skip levels.
+    const margin = toggle ? 2 : 0;
+    const scrollParent = (o: typeof e, index: number) => toggle && index < position && o.role === 'Pane' &&
+      o.actions?.length === 1 && o.actions[0] === 'scroll' && o.frame &&
+      x >= o.frame.x && y >= o.frame.y && x + w <= o.frame.x + o.frame.w && y + h <= o.frame.y + o.frame.h &&
+      o.depth !== undefined && tree.elements.slice(index + 1, position + 1).every(child => (child.depth ?? -1) > o.depth!);
     // Scrollable page children can extend above their clipped viewport. They
     // cannot cover the toolbar; independent menus and dialogs still can.
     if (tree.elements.some((o, index) => o !== e && o.actions?.length && o.frame && !o.offscreen &&
         !(e === bar && index > documentIndex && index < afterDocument && document?.frame && o.frame.y < document.frame.y &&
           o.frame.y + o.frame.h > document.frame.y) &&
-        px >= o.frame.x && px < o.frame.x + o.frame.w && py >= o.frame.y && py < o.frame.y + o.frame.h)) continue;
+        px + margin / sx >= o.frame.x && px - margin / sx < o.frame.x + o.frame.w &&
+        py + margin / sy >= o.frame.y && py - margin / sy < o.frame.y + o.frame.h &&
+        !scrollParent(o, index))) continue;
     const selectable = ['TabItem','TreeItem'].includes(e.role) && typeof e.selected === 'boolean' &&
       e.actions?.length === 1 && e.actions[0] === 'select';
     const item: Control = { ref: `v${view}.${items.length + 1}`, role: e.role, label: e.label.trim(), rect, selected: e.selected ?? undefined, selectable };
     // Candidate only. Verify the focused control again at input time.
     if (e === bar) item.addressBar = true;
+    if (toggle) item.toggle = true;
     items.push(item);
     if (!complete || tree.ui_tree_revision === undefined || !e.element_token ||
         !/^s[0-9a-f]{8}:[0-9]+$/.test(e.element_token) || e.element_token.split(':')[0] !== tree.snapshot_id) continue;
     const handle = { token:e.element_token, revision:tree.ui_tree_revision };
     // SelectionPattern can flip selected=true without firing the application's
-    // change event. Only substitute Invoke for a click, not Select.
-    if (e.actions?.includes('invoke')) clickable.set(item, handle);
+    // change event. A toggle has its own independently readable state.
+    if (toggle || e.actions?.includes('invoke')) clickable.set(item, handle);
     if (e.role === 'Edit' && e.is_password === false && e.actions?.length === 1 && e.actions[0] === 'set_value' &&
         (e.value === undefined || typeof e.value === 'string') &&
         tree.elements.filter(o => o.role === 'Edit' && o.label?.trim() === item.label).length === 1) {
@@ -94,7 +114,9 @@ export function controls(raw: unknown, pid: number, window: number, view: number
   }
   // Static text is used only for local postconditions, never copied wholesale into a prompt.
   const texts = !complete ? [] : (tree.observations ?? []).flatMap(o => o.role === 'Text' && o.label && o.label.length < 256 ? [o.label.trim()] : []);
-  return { blankTab, app: tree.app_name, title: tree.window_title, width: area.width, height: area.height, items, texts };
+  const map = { blankTab, app: tree.app_name, title: tree.window_title, width: area.width, height: area.height, items, texts };
+  if (complete) controlAreas.set(map, areas);
+  return map;
 }
 
 export function describe(map: Controls | undefined, goal: string, project: (p: Point) => Point = p => p) {
@@ -112,9 +134,27 @@ export function unique(map: Controls | undefined, label: string, role?: string) 
   return hits?.length === 1 ? hits[0] : undefined;
 }
 
-export function sameControl(a: Control, b: Control) {
-  return a.role === b.role && a.label === b.label && a.selected === b.selected &&
+function sameTarget(a: Control, b: Control) {
+  return a.role === b.role && a.label === b.label && a.toggle === b.toggle &&
     contains(a.rect, center(b.rect)) && contains(b.rect, center(a.rect));
+}
+
+export function sameControl(a: Control, b: Control) {
+  return sameTarget(a, b) && a.selected === b.selected;
+}
+
+/** A plain click very near a toggle's center can use its default action.
+ * Keep the original pixel for fallback. Never infer a neighboring control. */
+export function toggleAt(map: Controls | undefined, at: Point) {
+  const hits = map?.items.filter(c => contains(c.rect, at));
+  const item = hits?.[0];
+  if (hits?.length === 1 && item?.toggle && center(item.rect).every((v, axis) => Math.abs(v - at[axis]!) <= 2)) return item;
+}
+
+export function toggleState(map: Controls | undefined, item: Control) {
+  const hits = map?.items.filter(c => sameTarget(c, item));
+  const match = hits?.[0];
+  if (hits?.length === 1 && match?.toggle && center(match.rect).every((v, axis) => v === center(item.rect)[axis])) return match.selected;
 }
 
 const reference = z.strictObject({ ref: z.string().regex(/^v[0-9]+\.[0-9]+$/) });

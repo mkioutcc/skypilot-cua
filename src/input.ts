@@ -15,6 +15,10 @@ const keyboard = new Set(['press_key', 'hotkey', 'type_text', 'set_value']);
 const page = new Set(['browser_click', 'browser_type', 'browser_pointer', 'browser_select', 'browser_navigate']);
 const unknown: Access = { channel: 'pointer' };
 
+export function nativeInput(name: string) {
+  return pointer.has(name) || keyboard.has(name) || page.has(name) || name === 'invoke_menu';
+}
+
 export function batchName(step: unknown) {
   if (!object(step)) return;
   const names = Object.keys(step).filter(k => !['wait_for', 'expect', 'timeout_ms'].includes(k));

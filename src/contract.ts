@@ -24,7 +24,8 @@ export type Modifier = 'ctrl' | 'shift' | 'alt' | 'meta';
 export type Chord = { hold: Modifier[]; key: string };
 
 export type Input =
-  | { kind: 'click' | 'double_click' | 'right_click' | 'hover'; at: Point; hold: Modifier[] }
+  | { kind: 'click'; at: Point; hold: Modifier[]; localEdit?: boolean }
+  | { kind: 'double_click' | 'right_click' | 'hover'; at: Point; hold: Modifier[] }
   | { kind: 'drag'; path: [Point, Point, ...Point[]]; hold: Modifier[] }
   | { kind: 'scroll'; at: Point; direction: 'up' | 'down' | 'left' | 'right'; amount: number }
   | { kind: 'type'; text: string; at?: Point }
@@ -137,7 +138,8 @@ export function* groupKeys(steps: unknown[]) {
 }
 
 const verbs = {
-  click: z.object({ click: point, hold }).transform(v => ({ kind: 'click' as const, at: v.click, hold: v.hold })),
+  click: z.object({ click: point, hold, localEdit: z.boolean().optional() })
+    .transform(({ click: at, ...options }) => ({ kind: 'click' as const, at, ...options })),
   double_click: z.object({ double_click: point, hold }).transform(v => ({ kind: 'double_click' as const, at: v.double_click, hold: v.hold })),
   right_click: z.object({ right_click: point, hold }).transform(v => ({ kind: 'right_click' as const, at: v.right_click, hold: v.hold })),
   hover: z.object({ hover: point, hold }).transform(v => ({ kind: 'hover' as const, at: v.hover, hold: v.hold })),

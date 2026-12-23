@@ -13,6 +13,108 @@ import { reserveInput } from '../dist/control.js';
 const env = { SKYPILOT_HEADLESS:'1', SKYPILOT_CHANNEL:'native-test-'+process.pid };
 const windows = {skip:process.platform!=='win32',timeout:30000};
 
+const windowTools = [
+  ['list_windows',true,[]],['get_window_state',true,['pid','window_id']],['verify_state',true,['pid','window_id','expect']],
+  ['invoke_menu',false,['pid','window_id','path']],['type_text',false,['text']],['press_key',false,['key']],['run_steps',false,['steps']],
+].map(([name,readOnlyHint,required])=>({name,annotations:{readOnlyHint},inputSchema:{type:'object',required}}));
+
+test('missing arguments use the tracked window only for matching reads; bad calls never reach the driver', async()=>{
+  const signal=AbortSignal.timeout(2000), calls=[];
+  const target={pid:10,window_id:40};
+  const computer=new Computer({},{
+    tools:async()=>windowTools,
+    call:async(name,args)=>{calls.push([name,args]);return {content:[],structuredContent:{...target,ok:true}};},
+  });
+  await computer.start(signal);
+  const run=(cua,args={})=>computer.execute({cua,args},signal,signal);
+  await assert.rejects(run('get_window_state'),/requires pid, window_id/);
+  await run('list_windows');
+  await assert.rejects(run('get_window_state'),/Change strategy/);
+  computer.track(target);
+  await run('get_window_state',{query:'test'});
+  await run('get_window_state',{...target,session:'one',include_screenshot:false});
+  await run('verify_state',{pid:10,expect:'ready'});
+  assert.deepEqual(calls.at(-1),['verify_state',{...target,session:'one',expect:'ready'}]);
+  await assert.rejects(run('invoke_menu',{path:'File'}),/requires pid, window_id/);
+  await assert.rejects(run('get_window_state',{pid:12}),/requires window_id/);
+  await assert.rejects(run('get_window_state',{window_id:41}),/requires pid/);
+  await assert.rejects(run('get_window_state',{session:'other'}),/requires pid/);
+  await assert.rejects(run('run_steps'),/requires steps/);
+  assert.equal(calls.length,4);
+  assert.deepEqual(calls[1],['get_window_state',{...target,query:'test'}]);
+});
+
+test('an uncertain key or partial batch cancels the tail, and an unrelated read does not authorize a replay', async()=>{
+  const signal=AbortSignal.timeout(2500), calls=[];
+  const target={pid:10,window_id:40};
+  for(const [cua,args,receipt] of [
+    ['press_key',{key:'enter'},{ok:true,effect:'unverifiable'}],
+    ['run_steps',{steps:[{type_text:{text:'x'}},{press_key:{key:'enter'}}]},{status:'refused',executed:1}],
+    ['run_steps',{steps:[{tool:'type_text',args:{text:'x'}}]},{ok:true,executed:1,steps:[{effect:'suspected_noop'}]}],
+  ]){
+    const computer=new Computer({},{
+      tools:async()=>windowTools,
+      call:async(name,args)=>{calls.push(name);return {content:[],structuredContent:name===cua?receipt:{pid:args.pid,window_id:args.window_id,ok:true}};},
+    });
+    await computer.start(signal);
+    const action={cua,args:{...args,...target},more:true};
+    const run=step=>computer.execute(step,signal,signal);
+    assert.deepEqual(await run(action),{dispatched:true,uncertain:true,more:false});
+    await run({cua:'get_window_state',args:{...target,window_id:41}});
+    assert.equal(computer.observed,false);
+    await assert.rejects(run(action),/unconfirmed/);
+    const fresh=await run({cua:'get_window_state',args:target,more:true});
+    assert.equal(fresh.more,false);
+    assert.equal(computer.observed,true);
+  }
+  assert.equal(calls.length,9);
+});
+
+test('uncertain typing re-observes the exact window once without a second model decision or submission',async t=>{
+  const target={pid:31,window_id:84,session:'isolated'};
+  const calls=[];
+  const run=agent(t,async(name,args)=>{
+    calls.push([name,args]);
+    return {content:[],structuredContent:name==='get_window_state' ? {...target,marker:calls.length} : {status:'ok',effect:'unverifiable'}};
+  },windowTools);
+  await withRouter((res,n)=>stream(res,n===1?[{cua:'get_window_state',args:target}]:
+    n===2?[{cua:'type_text',args:{...target,text:'cmd'},more:true},{cua:'press_key',args:{...target,key:'enter'}}]:
+      [{ask:'Inspect the draft'}]),async(env,requests)=>{
+    const result=await run(env);
+    assert.equal(result.kind,'blocked');
+    assert.equal(result.metrics.uncertainInputs,1);
+    assert.equal(result.metrics.dispatched,1);
+    assert.deepEqual(calls.map(c=>c[0]),['get_window_state','type_text','get_window_state']);
+    assert.deepEqual(calls[2][1],{...target,include_screenshot:true,tree_format:'elements',max_elements:100});
+    assert.equal(requests.length,3);
+    assert.match(told(requests[2]),/Delivery uncertain[\s\S]*"marker":3/);
+  });
+});
+
+test('native click receipts need a post-action observation, including clicks inside a batch',async()=>{
+  const signal=AbortSignal.timeout(2000), calls=[];
+  let reply={ok:true,executed:1};
+  const computer=new Computer({},{
+    tools:async()=>[...windowTools,{name:'click'}],
+    call:async name=>{calls.push(name);return {content:[],structuredContent:reply};},
+  });
+  await computer.start(signal);
+  const batch={cua:'run_steps',args:{steps:[{tool:'click',args:{}}]}};
+  for(const step of [{cua:'click',args:{}},batch]) {
+    assert.equal((await computer.execute(step,signal,signal)).dispatched,true);
+    assert.equal(computer.observed,false);
+    assert.match(computer.observation,/Click receipt only/);
+  }
+  await assert.rejects(computer.execute(batch,signal,signal),/before repeating/);
+  assert.deepEqual(calls,['click','run_steps']);
+  reply={pid:10,window_id:40};
+  await computer.execute({cua:'get_window_state',args:reply},signal,signal);
+  reply={ok:true,executed:1,observation:{ok:true,state:{tree_diff:'selected'}}};
+  await computer.execute(batch,signal,signal);
+  assert.equal(computer.observed,true);
+  assert.deepEqual(calls,['click','run_steps','get_window_state','run_steps']);
+});
+
 test('recovery checks both window identifiers, respects refusals and never repeats an input', async () => {
   const target = {pid:123,window_id:456};
   const signal = AbortSignal.timeout(4000);
@@ -84,8 +186,8 @@ test('another controller cannot interrupt an active computer-use session', async
   }
 });
 
-function agent(t, call) {
-  t.mock.method(Driver.prototype, 'tools', async () => [
+function agent(t, call, tools) {
+  t.mock.method(Driver.prototype, 'tools', async () => tools ?? [
     {name:'new_action',inputSchema:{type:'object'}},
     {name:'new_observation',inputSchema:{type:'object'},annotations:{readOnlyHint:true}},
   ]);

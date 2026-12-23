@@ -7,7 +7,7 @@ import { diagnostics, isShell, nativeConsole, projectLookup, remoteTask, routing
 import { Driver, LiveWindow, type WindowInfo } from './cua.js';
 import { requestedScreen, screenFor, type Screen, type Shell } from './desktop.js';
 import { findPage } from './page.js';
-import type { Surface, World } from './world.js';
+import type { Surface, WindowTarget, World } from './world.js';
 
 type Family = { names: [string, ...string[]]; start?: Record<string, unknown> };
 const store = (id: string) => ({ aumid: id });
@@ -63,14 +63,18 @@ function position(goal: string, name: string) {
 
 const withoutQuotes = (goal: string) => goal.normalize('NFKC').replace(/「[^」]*」|『[^』]*』|“[^”]*”|"[^"]*"|(?<![a-z])'[^']*'/giu, '「」');
 
+function mentionedApps(text: string, windows: WindowInfo[]) {
+  const candidates = new Set([...families, ...windows.map(w => family(windowName(w))).filter(f => f.names[0])]);
+  const unique = new Map(Array.from(candidates, f => [f.names[0], f]));
+  return Array.from(unique.values(), f => ({ app: f.names[0], index: Math.min(...f.names.map(name => position(text, name)).filter(i => i >= 0)) }))
+    .filter(entry => Number.isFinite(entry.index) && !(nativeConsole(entry.app) && webRemote(text)))
+    .sort((a, b) => a.index - b.index).map(({ app }) => ({ app }));
+}
+
 /** Finds apps the goal names, in the order it names them. */
 export function namedApps(goal: string, windows: WindowInfo[]): App[] {
   const text = routingText(withoutQuotes(goal));
-  const candidates = new Set([...families, ...windows.map(w => family(windowName(w))).filter(f => f.names[0])]);
-  const unique = new Map(Array.from(candidates, f => [f.names[0], f]));
-  const matches = Array.from(unique.values(), f => ({ app: f.names[0], index: Math.min(...f.names.map(name => position(text, name)).filter(i => i >= 0)) }))
-    .filter(entry => Number.isFinite(entry.index) && !(nativeConsole(entry.app) && webRemote(text)))
-    .sort((a, b) => a.index - b.index).map(({ app }) => ({ app }));
+  const matches = mentionedApps(text, windows);
   if (remoteTask(text) && diagnostics(text)) {
     // Don't mistake the shell visible inside RDP for a local terminal. A single
     // connected session or an unambiguous host in the task needs no title argument.
@@ -86,6 +90,25 @@ export function namedApps(goal: string, windows: WindowInfo[]): App[] {
   if (matches.some(m => isShell(m.app) && m.app !== 'windowsterminal')) return matches.filter(m => m.app !== 'windowsterminal');
   if (!matches.length && process.platform === 'win32' && projectLookup(text)) return [{ app:'powershell' }];
   return matches;
+}
+
+export const refersToCurrent = (goal: string) =>
+  /目前|當前|当前|現在(?:的|開著)|现在(?:的|开着)|(?:這|这)(?:個|个|一個|一|份|張|张)?(?:視窗|窗口|程式|应用|畫面|画面|頁面|页面|頁|页|分頁|文件|連線|连接|裡|里)|\b(?:current|active|this) (?:app|window|page|tab|document|session|connection|desktop|terminal|remote|rdp)\b/iu.test(withoutQuotes(goal));
+
+/** A starting view, not evidence of which host or document is inside it. */
+export function currentTarget(goal: string, windows: WindowInfo[], origin: WindowTarget) {
+  const row = windows.find(w => w.pid === origin.pid && w.window_id === origin.window_id && w.is_on_screen && !w.minimized);
+  if (!row || !refersToCurrent(goal)) return;
+  const text = routingText(withoutQuotes(goal));
+  const remote = remoteTask(text);
+  const names = mentionedApps(text, windows).filter(m => !remote || !nativeConsole(m.app));
+  if (names.length > 1 || names.some(m => !matchesApp(m.app, row) || wantsNew(goal, m.app))) return;
+  if (remote && nativeConsole(windowName(row)) && !remoteWindow(row, webRemote(text))) return;
+  // A short title like "RDP" can describe the task, not another window.
+  const specific = mentionedWindow(windows, text) ?? windows.find(w => w.title &&
+    (goal.includes(`「${w.title}」`) || goal.includes(`"${w.title}"`)));
+  if (specific && specific !== row) return;
+  return row;
 }
 
 function remoteWindow(w: WindowInfo, web: boolean) {
@@ -217,6 +240,7 @@ const launches = new WeakMap<Driver, Launches>();
 export class Apps {
   readonly launched = new WeakSet<WindowInfo>();
   private readonly bindings = new Map<string, Binding>();
+  private currentRemote = false;
   private readonly launches: Launches;
 
   constructor(readonly driver: Driver, readonly destination?: ReturnType<typeof displayLaunch>) {
@@ -238,6 +262,13 @@ export class Apps {
     if (managed(w)) this.bindings.set('windowsterminal', binding);
     this.launches.pending.delete(key);
     return w;
+  }
+
+  bindInitial(row: WindowInfo, goal: string) {
+    const key = family(windowName(row)).names[0];
+    this.bind(key, row);
+    this.currentRemote = webRemote(goal) && refersToCurrent(goal) && !nativeConsole(key);
+    return row;
   }
 
   /** An explicit view switch also changes the default for the next open. */
@@ -355,6 +386,9 @@ export class Apps {
     const host = this.launches.hosts.get(key);
     const binding = this.bindings.get(key) ?? host;
     const guestOnly = webRemote(options.goal) && nativeConsole(key);
+    if (guestOnly && this.currentRemote && !options.title) {
+      throw new StepError('Use the remote session in the observed window. Verify the host there before input. No local terminal was opened.');
+    }
     let candidates = before.filter(w => guestOnly ? remoteWindow(w, true) : matchesApp(resolved, w) || (host && boundTo(host, w)));
     if (options.elevated !== undefined) {
       if (process.platform !== 'win32') throw new StepError('Windows elevation information is unavailable.');
@@ -457,7 +491,7 @@ export class WindowWorld implements World {
   static async start(apps: Apps, goal: string, hints: App[], options: WindowOptions, signal: AbortSignal) {
     const world = new WindowWorld(apps, goal, options);
     try {
-      if (!hints.length && options.initial) await world.add(options.initial, signal);
+      if (!hints.length && options.initial) await world.add(apps.bindInitial(options.initial, goal), signal);
       for (const hint of hints) {
         const row = await apps.show(hint.app, {title:hint.title, goal, fresh:false, launch:false, existing:true}, signal);
         await world.add(row, signal);

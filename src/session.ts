@@ -1,10 +1,11 @@
 import { setTimeout as delay } from 'node:timers/promises';
+import { isDeepStrictEqual } from 'node:util';
 import type { ModelConfig } from './config.js';
-import { AgentError, brief, isGuidance, isInput, parseStep, StepError, type Input, type Step } from './contract.js';
+import { AgentError, brief, isGuidance, isInput, parseStep, StepError, type Input, type Point, type Step } from './contract.js';
 import { Computer, computerAction, type ComputerHints } from './computer.js';
 import { think, type Message } from './model.js';
 import { parseFlow, parseReadback, readNumber, resolveCondition, selected, type Condition, type Readback } from './flow.js';
-import { describe, editOf, ground, unique, type Control } from './controls.js';
+import { describe, editOf, ground, pixelArea, toggleAt, toggleState, unique, type Control } from './controls.js';
 import { exactTask, fieldChanged, fieldMatches, sameWindow } from './workflow.js';
 import { context, trimHistory } from './history.js';
 import { focusImage, type Lens } from './lens.js';
@@ -13,7 +14,7 @@ import { diagnostics, parseQuery, terminalHint, type Query } from './terminal.js
 import { Timing } from './timing.js';
 import { Navigation } from './navigation.js';
 import { instructions } from './prompt.js';
-import { dragEffect, identical, mostlySame, sameView, type Frame } from './view.js';
+import { cell, changedCells, dragEffect, identical, mostlySame, sameView, type Frame } from './view.js';
 import { AddressBlocked, opensTab } from './address.js';
 import { Progress } from './progress.js';
 import { Changed, NeedsDesktop, Taken, Unsent, followAction, type Phase, type Stage, type Surface, type World } from './world.js';
@@ -175,7 +176,7 @@ export class Session {
     return found;
   }
 
-  private async assist(surface: Surface, signal: AbortSignal, step?: Input) {
+  private async assist(surface: Surface, signal: AbortSignal, step?: Input, target?: Control) {
     signal.throwIfAborted();
     this.navigation?.cancel();
     const acquired = () => {
@@ -183,7 +184,7 @@ export class Session {
       this.stats.foregroundLoans++;
       this.stage.foreground?.(true, !!step && channel(step) === 'keyboard');
     };
-    try { return await surface.assist!(signal, step, acquired); }
+    try { return await surface.assist!(signal, step, acquired, target); }
     finally {
       if (this.borrowing) this.stage.foreground?.(false);
       this.borrowing = false;
@@ -214,7 +215,7 @@ export class Session {
           if (!(error instanceof Unsent) || !surface.assist || learned) throw error;
         }
       }
-      await this.assist(surface, signal, step);
+      await this.assist(surface, signal, step, target);
       return true;
     } finally { this.stats.inputMs += Math.round(performance.now() - started); }
   }
@@ -286,7 +287,7 @@ export class Session {
     const primary = screens.find(([, surface]) => surface.primaryDisplay)?.[0];
     const displays = screens.length > 1 ? `\n[Multiple displays. Primary: ${primary}. Each image covers only one view. Use {"switch":"screen2"} with the desired listed view to inspect another display. Never reuse coordinates across views.]` : '';
     const target = !native && this.computer && this.surface(world).target;
-    const pinned = target ? `\n[Tracked window: pid=${target.pid}, window_id=${target.window_id}. Prefer get_window_state for this exact window, even if focus moves elsewhere.]` : '';
+    const pinned = target ? `\n[Tracked window: pid=${target.pid}, window_id=${target.window_id}. Check the visible content matches the request. Use this view directly or get_window_state for this exact window, even if focus moves elsewhere.]` : '';
     const destination = world.destination ? `\n[Requested display: ${world.destination.screen}. Use {"open":${JSON.stringify(world.destination.app)}} to place or reuse the window there. Do not launch another instance to change displays.]` : '';
     const talk = context(this.talk, this.words.final ? this.words.text : '', this.corrections, this.reports, now + displays + destination + pinned + (this.computer?.context ?? ''));
     if (!this.model) throw new AgentError('No model is set up.');
@@ -358,6 +359,7 @@ export class Session {
     let pendingDrag: { alias: string; before: Frame; step: Extract<Input, { kind: 'drag' }> } | undefined;
     let unsupportedClaims = 0;
     let unconfirmed: Input[] = [];
+    let editCandidate: { frame: Frame; at: Point } | undefined;
     let remaining: Condition[] = [];
     let task: ReturnType<typeof exactTask>;
     let fromMemory = false;
@@ -394,6 +396,7 @@ export class Session {
         pendingDrag = undefined;
         still = unsupportedClaims = 0;
         unconfirmed = [];
+        editCandidate = undefined;
         remaining = [];
         task = undefined;
         fromMemory = false;
@@ -431,6 +434,7 @@ export class Session {
       let checkpoint: Frame | undefined;
       let changedDrags = 0;
       let interrupted = false;
+      let uncertainDelivery = false;
       const written: string[] = [];
       const steps: Step[] = [];
       const continuation = remaining.shift();
@@ -438,6 +442,7 @@ export class Session {
       const local = !!(reuse || continuation);
       let condition = continuation;
       let expected: Control | undefined;
+      let toggle: Control | undefined;
       let writing: Control | undefined;
       let readback: Readback | undefined;
       let acted = 0;
@@ -496,6 +501,11 @@ export class Session {
             }
             this.active = '@cua';
             nativeStep = true;
+            if (receipt.uncertain && !turn.aborted) {
+              this.stats.uncertainInputs++;
+              this.enter('looking');
+              await this.computer.checkInput(turn);
+            }
             if (!receipt.more || turn.aborted) break;
             this.enter('thinking');
             continue;
@@ -546,6 +556,18 @@ export class Session {
           const resolved = ground(action, seen);
           if (resolved.item && (acted || plan.length)) throw new StepError('Observe the new frame before another reference.');
           const step = parseStep(resolved.raw, seen);
+          const plain = step.kind === 'click' && !step.hold.length;
+          const target = resolved.item ?? (plain ? toggleAt(seen.controls, step.at) : undefined);
+          if (target?.toggle && acted) {
+            fact = 'Inspect the new frame before operating the toggle. It and later steps were not sent.';
+            break;
+          }
+          const candidate = editCandidate;
+          if (step.kind === 'click' && step.localEdit && (!plain || acted || target || candidate?.frame !== seen || !this.surface(world).assist ||
+              step.at.some((v, axis) => Math.abs(v - candidate.at[axis]!) > 2 * cell) ||
+              !pixelArea(seen.controls, step.at))) {
+            throw new StepError('No matching unconfirmed pixel edit. Inspect the current view first.');
+          }
           if (step.kind === 'drag' && acted && !checkpoint) {
             fact = 'Inspect the new tool, selection or popup first. The drag and later actions were not sent.';
             break;
@@ -572,6 +594,10 @@ export class Session {
               plan.push(step);
               continue;
             }
+            if (!acted && (step.kind === 'type' || (step.kind === 'key' && step.chord.key === 'enter')) &&
+                unconfirmed.some(input => isDeepStrictEqual(input, step))) {
+              throw new StepError('The last identical input is unconfirmed. I will look again instead of repeating it. Check the draft, prompt or output before continuing.');
+            }
             if (this.surface(world).freshTab && opensTab(step, seen)) {
               fact = 'The launch already supplied the requested empty new tab. No extra tab or later steps were sent. Use this tab for the URL.';
               break;
@@ -581,12 +607,12 @@ export class Session {
             if (world.kind === 'desktop') this.stage.foreground?.(true, channel(step) === 'keyboard');
             try {
               assisted = await followAction(this.stage, reuse ? 'navigate' : step.kind, () =>
-                this.act(this.surface(world), step, turn, signal, !!reuse, acted ? [] : unconfirmed, resolved.item, !!writing));
+                this.act(this.surface(world), step, turn, signal, !!reuse, acted ? [] : unconfirmed, target, !!writing));
             } finally {
               if (world.kind === 'desktop') this.stage.foreground?.(false);
             }
             if (step.kind === 'key' && step.following) this.stats.batchedKeys += step.following.length + 1;
-            if (resolved.item) this.stats.grounded++;
+            if (target) this.stats.grounded++;
             if (reuse) this.stats.reusedSteps++;
             this.dispatched++;
             acted++;
@@ -622,8 +648,9 @@ export class Session {
               if (task?.route && local) this.stats.directSteps++;
             }
             if (step.kind === 'click' && resolved.item?.selectable && !resolved.item.selected) expected = resolved.item;
+            if (plain && target?.toggle) toggle = target;
             readback = read;
-            if (this.surface(world).changedView || (assisted && step.kind !== 'drag') || reuse || condition || readback || expected) break;
+            if (this.surface(world).changedView || (assisted && step.kind !== 'drag') || reuse || condition || readback || expected || toggle) break;
           } else if (step.kind === 'open') {
             if (!this.options.execute) return { kind: 'blocked', reason: `Planning only. The first step is to open ${step.app}.` };
             this.enter('acting');
@@ -676,7 +703,8 @@ export class Session {
           // The next decision belongs to the model, never to an automatic replay.
           writing = undefined;
           interrupted = true;
-          if (!(error instanceof Unsent)) this.stats.uncertainInputs++;
+          uncertainDelivery = !(error instanceof Unsent);
+          if (uncertainDelivery) this.stats.uncertainInputs++;
           fact = error.message + (error instanceof Unsent ? ' No input sent.' : ' Delivery uncertain. Do not repeat the action.') +
             ' Remaining actions cancelled. Inspect the new view before choosing another action.';
         } else if (error instanceof StepError) {
@@ -743,6 +771,24 @@ export class Session {
       }
       const settle = (acted > 0 && !writing && !submitted) || waited;
       frame = checkpoint && !interrupted && !revision.aborted ? checkpoint : await see(settle || interrupted);
+      editCandidate = undefined;
+      if (toggle && !revision.aborted) {
+        const item = toggle;
+        const state = (f: Frame) => initialView === this.active && sameView(seen, f) && sameWindow(seen, f)
+          ? toggleState(f.controls, item) : undefined;
+        if (state(frame) === item.selected) {
+          frame = await this.until(world, frame, f => state(f) !== item.selected, revision, signal, [50, 110, 220, 420]);
+        }
+        const current = state(frame);
+        if (current === undefined) {
+          fact = 'Click sent once. Toggle state unavailable. Inspect the new view. Do not replay uncertain input.';
+        } else if (current === item.selected) {
+          if (!assisted && !revision.aborted) this.surface(world).unchangedToggle?.(item);
+          fact = `Click sent once. The control is still ${current ? 'selected' : 'unselected'}. Check the intended state before choosing another action.`;
+        } else {
+          fact = `Control state verified: now ${current ? 'selected' : 'unselected'}. Check the actual result before reporting completion.`;
+        }
+      }
       if (changedDrags) this.tell('user', '[Local changes observed for ' + changedDrags + ' drag(s). Inspect the actual result before claiming success.]');
       if (pendingDrag?.alias === this.active) {
         const effect = dragEffect(pendingDrag.before, frame, pendingDrag.step.path);
@@ -871,11 +917,16 @@ export class Session {
         continue;
       }
       unconfirmed = [];
+      const lastInput = steps.at(-1);
+      if (uncertainDelivery && initialView === this.active && sameView(seen, frame) &&
+          (lastInput?.kind === 'type' || lastInput?.kind === 'key')) unconfirmed = [lastInput];
       if (pendingDrag && checkpoint) {
         // Keep the specific local observation, even if unrelated chrome moved.
         this.stats.strategyChanges++;
+      } else if (toggle) {
+        still = 0;
       } else if (acted && initialView === this.active && sameView(seen, frame) && identical(seen.grid, frame.grid)) {
-        if (!assisted && !reuse) unconfirmed = steps.filter(isInput);
+        if (!reuse) unconfirmed = steps.filter(isInput).filter(s => !assisted || s.kind === 'type' || (s.kind === 'key' && s.chord.key === 'enter'));
         still++;
         if (repeated && world.kind === 'window' && still >= 2 && !this.surface(world).assist) throw new NeedsDesktop('Background input had no visible effect.');
         if (repeated && still >= 4) return { kind: 'blocked', reason: 'Input had no visible effect. The app may be busy, protected or run as administrator.' };
@@ -884,6 +935,14 @@ export class Session {
         still = 0;
         // Without this, a dialog that closed after Save looks to the model as if nothing had happened yet.
         if (!fact) this.tell('user', `[Sent: ${acted} ${acted === 1 ? 'step' : 'steps'}, and the view changed. The result is not verified yet; do not send them again. Check the new image for errors and the requested result.]`);
+      }
+      const click = steps.length === 1 && steps[0];
+      if (click && click.kind === 'click' && !click.hold.length && acted && !assisted && !interrupted && !toggle && !readback &&
+          !expected && !reuse && initialView === this.active && sameView(seen, frame) && sameWindow(seen, frame) &&
+          this.surface(world).assist && pixelArea(seen.controls, click.at) && pixelArea(frame.controls, click.at) &&
+          !changedCells(seen.grid, frame.grid, { at: click.at, reach: 2 }, 3)) {
+        editCandidate = { frame, at: click.at };
+        this.tell('user', '[No local pixel change at the click. This alone does not prove failure. Only for a reversible canvas edit, if you can see the intended mark is absent, choose a new {"click":[x,y],"localEdit":true} there to use the guarded pointer. Never use for controls or uncertain actions.]');
       }
       if (guided && !acted && !waited && !fact && !pendingDrag) {
         if (++chatty > 1) return { kind: 'done', answer: said.join('\n'), evidence: '' };

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { Driver, LiveWindow } from '../dist/cua.js';
-import { Apps, displayLaunch, namedApps, pickWindow, soleTarget, wantsNew } from '../dist/targets.js';
+import { Apps, currentTarget, displayLaunch, namedApps, pickWindow, soleTarget, wantsNew } from '../dist/targets.js';
 
 const open = (id, name, title, z = id, minimized = false) => ({ pid: id * 10, window_id: id, app_name: name, title, is_on_screen: true, minimized, z_index: z });
 const windows = [
@@ -10,6 +10,32 @@ const windows = [
 ];
 const apps = goal => namedApps(goal, windows).map(a => a.app);
 const pick = (app, goal = '', list = windows) => pickWindow(typeof app === 'string' ? { app } : app, goal, list)?.window_id;
+
+test('current refers to the exact original window, not a browser brand, a local shell, or a different remote tab', async () => {
+  const goal = '打開目前遠端連線rdp的終端 查詢對外IP是多少';
+  const original = open(21,'OtherBrowser.exe','lab(user)');
+  const shell = open(4,'cmd.exe','Command Prompt');
+  const chrome = open(7,'chrome.exe','RDP — server02');
+  const rows = [shell,chrome,original,open(8,'OtherBrowser.exe','Other',99)];
+  assert.equal(currentTarget(goal,rows,original),original);
+  for(const title of ['RDP','IP']) {
+    const conflict = [original,{...chrome,title}];
+    assert.equal(currentTarget(goal,conflict,original),original);
+    assert.equal(currentTarget(`查看目前「${title}」視窗`,conflict,original),undefined);
+  }
+  assert.equal(currentTarget('這個頁面在說什麼？',rows,original),original);
+  assert.equal(currentTarget('Read this window',rows,original),original);
+  assert.equal(currentTarget(goal,rows,shell),undefined);
+  assert.equal(currentTarget(goal,rows,{...original,pid:999}),undefined);
+  assert.equal(currentTarget(goal,[{...original,minimized:true}],original),undefined);
+  for(const text of ['查看 Chrome 目前的分頁', '查詢目前 RDP server02 的終端','打開小畫家','請輸入「目前」']) {
+    assert.equal(currentTarget(text,rows,original),undefined);
+  }
+  const apps = new Apps({windows:async()=>rows,call:()=>assert.fail('No launch')});
+  apps.bindInitial(original,goal);
+  assert.equal(await apps.show('OtherBrowser',{goal,fresh:false,launch:true},never),original);
+  await assert.rejects(apps.prepare({app:'Terminal'},goal,true,never),/remote session/);
+});
 
 test('the first view follows a unique named app, never a guess between documents or a minimized app', () => {
   assert.equal(soleTarget('查看 Excel',windows)?.window_id,22);

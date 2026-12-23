@@ -30,6 +30,8 @@ export interface Surface {
   peek(signal: AbortSignal): Promise<Grid>;
   /** Prefer a real focus lease when background insertion is unreliable. */
   preferFocus?(step: Input, target?: Control): boolean;
+  /** A fresh read still shows the original state after a delivered toggle. */
+  unchangedToggle?(target: Control): void;
   /** A browser launched for this task already supplied a verified empty tab. */
   readonly freshTab?: boolean;
   /** The driver selected a different surface in its last receipt. */
@@ -43,7 +45,7 @@ export interface Surface {
   /** Throws Changed if the target no longer looks like it did in that frame. */
   perform(step: Input, signal: AbortSignal, learned?: boolean, target?: Control, receipt?: AbortSignal): Promise<void>;
   /** Optional, scoped to the already selected window. No step means re-observe only. */
-  assist?: (signal: AbortSignal, step?: Input, acquired?: () => void) => Promise<Frame | undefined>;
+  assist?: (signal: AbortSignal, step?: Input, acquired?: () => void, target?: Control) => Promise<Frame | undefined>;
 }
 
 export interface World {
