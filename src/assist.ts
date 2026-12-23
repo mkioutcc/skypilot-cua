@@ -4,9 +4,10 @@ import { lineReader } from './ocr.js';
 import type { Input, Point } from './contract.js';
 import { dispatch, type Shell } from './desktop.js';
 import { Hand } from './hand.js';
+import { channel } from './input.js';
 import { belongsTo, captureRect, desktopReachable, device, foreground, nonActivating, ownedBy, raise, refusesInput, windowAt, windowExists } from './win32.js';
 import { sameView, targetMoved, type Frame } from './view.js';
-import { Changed, NeedsDesktop } from './world.js';
+import { Changed, NeedsDesktop, Taken } from './world.js';
 
 export type Assistance = { hand: Hand; shield: Shell['shield'] };
 
@@ -18,11 +19,12 @@ export function standalone(): Assistance {
 
 /** Borrow focus for one step only. Never reinterpret window pixels as desktop pixels. */
 export async function borrow(pid: number, window: number, signal: AbortSignal, read: () => Promise<Frame>,
-  controls?: Assistance, step?: Input, seen?: Frame, physical = false, owner = window, address?: AddressBar) {
+  controls?: Assistance, step?: Input, seen?: Frame, physical = false, owner = window, address?: AddressBar, acquired?: () => void) {
   // Non-activating menus keep keyboard focus on their owner. Their screenshot
   // and hit-test coordinates still belong to the menu, never to its owner.
   const focus = owner !== window && nonActivating(window) ? owner : window;
   return withFocus(pid, focus, signal, controls, async (hand, check) => {
+    acquired?.();
     const frame = await read();
     if (!step) return frame;
     if (owner !== window && !ownedBy(window, owner, pid)) throw new Changed('The popup closed or changed owners.');
@@ -61,36 +63,34 @@ export async function borrow(pid: number, window: number, signal: AbortSignal, r
     }
     await dispatch(hand, step, place, signal, physical, guard);
     address?.sent(step, seen);
-  }, !!step && step.kind !== 'key' && step.kind !== 'hover');
+  }, !!step && channel(step) === 'pointer', step?.kind !== 'hover');
 }
 
 /** A keyboard transaction must keep one focus lease through its read-only checks. */
 export async function withFocus<T>(pid: number, window: number, signal: AbortSignal, controls: Assistance | undefined,
-  work: (hand: Hand, check: () => void) => Promise<T>, pointer = false): Promise<T> {
+  work: (hand: Hand, check: () => void) => Promise<T>, pointer = false, restorePointer = true): Promise<T> {
   const hand = controls?.hand ?? new Hand(device);
   const valid = () => desktopReachable() && belongsTo(window, pid) && !refusesInput(window);
   if (!valid()) throw new NeedsDesktop('Windows cannot give input to this window.');
-  const previous = foreground();
-  await hand.yield(signal);
+  await hand.yield(signal, { channel: pointer ? 'pointer' : 'keyboard', window, pid }, true);
   signal.throwIfAborted();
-  if (foreground() !== previous || !valid()) throw new Changed('Focus changed before switching to the target.');
+  const previous = foreground();
+  if (!valid()) throw new Taken('The target changed before switching to it.');
   if (previous !== window && !raise(window)) throw new NeedsDesktop('Windows refused to activate the requested window.');
   const cursor = device.cursor();
   hand.own();
   try {
     if (previous !== window) await delay(90, undefined, { signal });
-    if (hand.touched) await hand.yield(signal);
-    signal.throwIfAborted();
-    if (foreground() !== window || !valid()) throw new Changed('The user switched windows before input.');
     const check = () => {
       signal.throwIfAborted();
-      if (!valid() || foreground() !== window || hand.touched) throw new Changed('The user took over before input.');
+      if (!valid() || foreground() !== window || (pointer ? hand.touched : hand.interrupted)) throw new Taken('The user took over before input.');
     };
+    check();
     const run = () => hand.scoped(window, () => work(hand, check));
     return await (controls ? controls.shield(run) : run());
   } finally {
-    if (foreground() === window && !hand.touched && desktopReachable()) {
-      if (pointer) hand.returnPointer(cursor);
+    if (foreground() === window && !(pointer ? hand.touched : hand.interrupted) && desktopReachable()) {
+      if (pointer && restorePointer) hand.returnPointer(cursor);
       if (previous && previous !== window && windowExists(previous) && !refusesInput(previous)) raise(previous);
     }
   }

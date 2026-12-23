@@ -6,6 +6,7 @@ import type { Frame, Grid } from './view.js';
 
 /** The view no longer matches what the model saw, so the step was not sent. */
 export class Changed extends Error {}
+export class Taken extends Changed {}
 
 /** Missing view or uncertain delivery: never retry the last input on this signal. */
 export class NeedsDesktop extends Error {}
@@ -38,7 +39,7 @@ export interface Surface {
   /** Throws Changed if the target no longer looks like it did in that frame. */
   perform(step: Input, signal: AbortSignal, learned?: boolean, target?: Control, receipt?: AbortSignal): Promise<void>;
   /** Optional, scoped to the already selected window. No step means re-observe only. */
-  assist?: (signal: AbortSignal, step?: Input) => Promise<Frame | undefined>;
+  assist?: (signal: AbortSignal, step?: Input, acquired?: () => void) => Promise<Frame | undefined>;
 }
 
 export interface World {
@@ -55,7 +56,8 @@ export type Phase = 'starting' | 'looking' | 'thinking' | 'acting' | 'listening'
 /** Where the user follows along. */
 export interface Stage {
   phase(phase: Phase): void;
-  foreground?(active: boolean): void;
+  foreground?(active: boolean, keyboard?: boolean): void;
+  taken?(): void;
   show(step: Guidance, frame: Frame): void;
   /** Resolves when the user had time to object. */
   review(text: string, signal: AbortSignal): Promise<void>;

@@ -64,7 +64,7 @@ const tabTree = z.object({
 
 // Inactive tabs often lack URLs. Scope automatic selection to the tab strip
 // outside the document in one identified window.
-async function searchStrip(driver: Driver, w: WindowInfo, url: string, signal: AbortSignal, beforeSelect: () => Promise<void>) {
+async function searchStrip(driver: Driver, w: WindowInfo, url: string, signal: AbortSignal, beforeSelect: (window: number) => Promise<void>) {
   const target = {pid:w.pid,window_id:w.window_id};
   const read = async () => {
     const reply = await driver.call('get_window_state',{...target,tree_format:'elements',include_screenshot:false,
@@ -89,7 +89,7 @@ async function searchStrip(driver: Driver, w: WindowInfo, url: string, signal: A
         start.tabs.some((t,i) => t.label !== now.tabs[i]?.label)) {
       throw new AgentError('The browser tabs changed during lookup. Check the selected tab.');
     }
-    await beforeSelect();
+    await beforeSelect(w.window_id);
     signal.throwIfAborted();
     await driver.clickElement(w.pid, w.window_id, {token:now.tabs[index]!.element_token!, revision:now.revision}, signal);
     let selected = false;
@@ -105,7 +105,7 @@ async function searchStrip(driver: Driver, w: WindowInfo, url: string, signal: A
   return false;
 }
 
-export async function findPage(driver: Driver, windows: WindowInfo[], url: string, signal: AbortSignal, beforeSelect?: () => Promise<void>) {
+export async function findPage(driver: Driver, windows: WindowInfo[], url: string, signal: AbortSignal, beforeSelect?: (window: number) => Promise<void>) {
   let match: WindowInfo | undefined;
   for (const w of windows) {
     if (!await matchesPage(driver,w.pid,w.window_id,url,signal)) continue;

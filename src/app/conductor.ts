@@ -35,7 +35,7 @@ export class Conductor {
   private pendingWords?: NodeJS.Timeout;
   private deaf = false;
   private mood: Mood = 'idle';
-  private moodBefore: Mood = 'idle';
+  private control?: 'waiting' | 'taken' | 'typing' | 'pointing';
   private userWindow = 0;
   private approve?: () => void;
   private task?: Request;
@@ -45,9 +45,10 @@ export class Conductor {
 
   constructor(private readonly setup: Setup) {
     this.eye = new LiveEye(() => this.lastUserWindow());
-    this.hand = new Hand(device, paused => {
-      if (paused) this.moodBefore = this.mood;
-      this.feel(paused ? 'paused' : this.moodBefore);
+    this.hand = new Hand(device, (paused, taken) => {
+      if (paused) this.resume = this.control;
+      this.control = taken ? 'taken' : paused ? 'waiting' : this.resume;
+      this.feel(this.mood);
     });
     this.body = { eye: this.eye, hand: this.hand, shell: this.shell() };
   }
@@ -56,8 +57,14 @@ export class Conductor {
     return Boolean(this.session);
   }
 
+  private resume?: typeof this.control;
+
+  private get usingForeground() {
+    return this.control === 'typing' || this.control === 'pointing';
+  }
+
   status() {
-    return this.session ? { ...this.session.status(), mode: this.task?.foreground ? 'foreground' : 'background' } : { phase: 'idle' };
+    return this.session ? { ...this.session.status(), mode: this.usingForeground ? 'foreground' : 'background', control: this.control } : { phase: 'idle' };
   }
 
   private ours(window: number) {
@@ -108,7 +115,7 @@ export class Conductor {
 
   private feel(mood: Mood) {
     this.mood = mood;
-    this.setup.bar.send({ type: 'mood', mood, busy: this.busy, task: this.task?.goal, from: this.task?.from, foreground: this.task?.foreground });
+    this.setup.bar.send({ type: 'mood', mood: this.control ?? mood, busy: this.busy, task: this.task?.goal, from: this.task?.from, foreground: this.usingForeground });
   }
 
   /** Marks explain one answer. They stay for follow-up questions and go once the next request does something. */
@@ -121,12 +128,17 @@ export class Conductor {
   private stage(): Stage {
     const { bar, overlay } = this.setup;
     return {
-      foreground: active => {
-        if (this.task) this.task.foreground = active;
+      foreground: (active, keyboard) => {
+        this.control = active ? keyboard ? 'typing' : 'pointing' : undefined;
+        this.feel(this.mood);
+      },
+      taken: () => {
+        this.control = 'taken';
         this.feel(this.mood);
       },
       phase: phase => {
         if (phase === 'closing') return;
+        if (phase !== 'looking' && phase !== 'thinking') this.control = undefined;
         if (phase === 'acting') this.clearOldMarks();
         this.feel(phase === 'acting' || phase === 'listening' || phase === 'reviewing' ? phase : phase === 'paused' ? 'paused' : 'thinking');
       },
@@ -188,7 +200,7 @@ export class Conductor {
     this.oldMarks = true;
     const session = new Session(
       { model: this.setup.model, execute: !request.plan, instructions, maxTurns: 120, timeoutMs: 30 * 60000,
-        computer: request.plan || request.backgroundOnly ? undefined : {apps:request.apps, foreground:request.foreground, yieldInput: signal => this.hand.yield(signal)} }, request.goal,
+        computer: request.plan || request.backgroundOnly ? undefined : {apps:request.apps, foreground:request.foreground, yieldInput: this.hand.yield.bind(this.hand)} }, request.goal,
       { stage: this.stage(), talk, speaking: request.speaking });
     this.session = session;
     if (request.speaking) this.spoken = session;
@@ -209,6 +221,7 @@ export class Conductor {
       this.session = undefined;
       this.spoken = undefined;
       this.task = undefined;
+      this.control = this.resume = undefined;
       this.feel('idle');
     }
   }

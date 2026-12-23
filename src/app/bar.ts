@@ -53,7 +53,8 @@ function showMode() {
   mode.setAttribute('aria-pressed', String(foreground));
   mode.disabled = busy;
   find('mode-name', HTMLElement).textContent = foreground ? text.front : busy ? text.back : text.auto;
-  label(mode, busy ? (foreground ? text.usingMouse : text.keepMouse) : foreground ? text.toBack : text.toFront);
+  const use = mood === 'typing' ? text.usingKeyboard : foreground ? text.usingMouse : text.keepMouse;
+  label(mode, busy ? use : foreground ? text.toBack : text.toFront);
 }
 
 /** Only the previous exchange stays, so the card covers little of the screen. */
@@ -103,7 +104,9 @@ function showMood() {
   card.dataset.mood = mood === 'idle' && sound ? 'listening' : mood;
   card.dataset.busy = String(busy);
   const origin = caller ? `${fill(text.from, { name: caller })} · ` : '';
-  find('mood', HTMLElement).textContent = busy ? `${origin}${text[mood]}` : sound ? text.listening : '';
+  const status = find('mood', HTMLElement);
+  const message = busy ? `${origin}${text[mood]}` : sound ? text.listening : '';
+  if (status.textContent !== message) status.textContent = message;
   find('hint', HTMLElement).textContent = busy ? text.stopHint : '';
   open('status', mood !== 'reviewing' && (busy || Boolean(sound)));
   // The narrow row has space for a few words only.

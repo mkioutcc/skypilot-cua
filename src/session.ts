@@ -16,7 +16,8 @@ import { instructions } from './prompt.js';
 import { dragEffect, identical, mostlySame, sameView, type Frame } from './view.js';
 import { AddressBlocked, opensTab } from './address.js';
 import { Progress } from './progress.js';
-import { Changed, NeedsDesktop, Unsent, type Phase, type Stage, type Surface, type World } from './world.js';
+import { Changed, NeedsDesktop, Taken, Unsent, type Phase, type Stage, type Surface, type World } from './world.js';
+import { channel } from './input.js';
 
 export type Limits = { maxTurns: number; timeoutMs: number };
 export type Options = Limits & { computer?: ComputerHints; model: () => Promise<ModelConfig>; execute: boolean; instructions: string };
@@ -128,7 +129,7 @@ export class Session {
       this.model = await this.options.model();
       signal.throwIfAborted();
       if (this.options.execute && this.options.computer) {
-        this.computer = new Computer(this.options.computer);
+        this.computer = new Computer(this.options.computer, undefined, this.stage);
         await this.computer.start(signal);
       }
       world = await arrive(signal);
@@ -173,13 +174,15 @@ export class Session {
   private async assist(surface: Surface, signal: AbortSignal, step?: Input) {
     signal.throwIfAborted();
     this.navigation?.cancel();
-    this.borrowing = true;
-    this.stats.foregroundLoans++;
-    this.stage.foreground?.(true);
-    try { return await surface.assist!(signal, step); }
+    const acquired = () => {
+      this.borrowing = true;
+      this.stats.foregroundLoans++;
+      this.stage.foreground?.(true, !!step && channel(step) === 'keyboard');
+    };
+    try { return await surface.assist!(signal, step, acquired); }
     finally {
+      if (this.borrowing) this.stage.foreground?.(false);
       this.borrowing = false;
-      this.stage.foreground?.(false);
     }
   }
 
@@ -222,7 +225,7 @@ export class Session {
         this.stats.firstActionMs ??= Math.round(performance.now() - this.start);
         this.stats.foregroundLoans++;
       }
-      this.stage.foreground?.(active);
+      this.stage.foreground?.(active, active);
     };
     try {
       const result = await surface.terminal(query, signal, () => {
@@ -544,7 +547,12 @@ export class Session {
             }
             if (!local) this.timing.mark('firstInputMs');
             if (condition && 'field' in condition) writing = resolved.item;
-            assisted = await this.act(this.surface(world), step, turn, signal, !!reuse, acted ? [] : unconfirmed, resolved.item, !!writing);
+            if (world.kind === 'desktop') this.stage.foreground?.(true, channel(step) === 'keyboard');
+            try {
+              assisted = await this.act(this.surface(world), step, turn, signal, !!reuse, acted ? [] : unconfirmed, resolved.item, !!writing);
+            } finally {
+              if (world.kind === 'desktop') this.stage.foreground?.(false);
+            }
             if (step.kind === 'key' && step.following) this.stats.batchedKeys += step.following.length + 1;
             if (resolved.item) this.stats.grounded++;
             if (reuse) this.stats.reusedSteps++;
@@ -628,6 +636,7 @@ export class Session {
         else if (revision.aborted && !(error instanceof AgentError)) fact = acted ? 'New words from the user. Your remaining steps were not sent.' : '';
         else if (error instanceof AddressBlocked) return { kind: 'blocked', reason: error.message };
         else if (error instanceof Changed) {
+          if (error instanceof Taken) this.stage.taken?.();
           interrupted = true;
           fact = error.message + ' Remaining actions were not sent. Inspect the new image for partial input before choosing another action.';
         } else if (error instanceof NeedsDesktop && (condition || reuse || this.surface(world).assist)) {

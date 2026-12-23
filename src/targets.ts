@@ -268,7 +268,7 @@ export class Apps {
     return [...names].map(app => ({app}));
   }
 
-  async page(url: string, wanted: App | undefined, signal: AbortSignal, beforeSelect?: () => Promise<void>) {
+  async page(url: string, wanted: App | undefined, signal: AbortSignal, beforeSelect?: (window: number) => Promise<void>) {
     let rows = await this.driver.windows(signal);
     if (wanted) {
       const name = await this.resolveName(wanted.app, rows);

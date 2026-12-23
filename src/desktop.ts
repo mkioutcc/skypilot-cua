@@ -1,9 +1,10 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { AgentError, StepError, type Input, type Point, type Rect, type WindowMatch } from './contract.js';
 import type { Hand } from './hand.js';
+import { channel } from './input.js';
 import type { Apps } from './targets.js';
 import { targetMoved, type Frame, type Grid } from './view.js';
-import { Changed, type Surface, type World } from './world.js';
+import { Changed, Taken, type Surface, type World } from './world.js';
 
 export type Screen = { name: string; area: Rect };
 
@@ -52,9 +53,9 @@ class ScreenView implements Surface {
     const { seen, screen: { area }, body: { eye, hand, shell } } = this;
     if (!seen) throw new Changed('No view yet.');
     if (!shell.reachable()) throw new AgentError('The screen was locked or shows an administrator prompt.');
-    await hand.yield(signal);
+    await hand.yield(signal, { channel: channel(step), window: this.front });
     // Moving the mouse changes nothing. Keys must not end up in a window the user switched to.
-    if (hand.touched && shell.foreground() !== this.front) throw new Changed('The user switched to another window.');
+    if (hand.touched && shell.foreground() !== this.front) throw new Taken('The user switched to another window.');
     const place = ([x, y]: Point): Point => [
       Math.min(area.x + area.width - 1, Math.round(area.x + (x + 0.5) * area.width / seen.width - 0.5)),
       Math.min(area.y + area.height - 1, Math.round(area.y + (y + 0.5) * area.height / seen.height - 0.5)),
@@ -65,6 +66,7 @@ class ScreenView implements Surface {
     if (target && targetMoved(seen.grid, now, target)) throw new Changed('The screen changed at the target.');
     await shell.shield(async () => {
       const front = shell.foreground();
+      if (front !== this.front || hand.interrupted) throw new Taken('The user switched to another window or took over before input.');
       const aim = target ? shell.windowAt(place(target)) : front;
       if (aim !== front && shell.refusesInput(front)) shell.raise(aim);
       if (shell.refusesInput(aim)) {
@@ -90,7 +92,7 @@ export async function dispatch(hand: Hand, step: Input, place: (at: Point) => Po
       const front = hand.focus();
       for (const chord of [step.chord, ...step.following]) {
         signal.throwIfAborted();
-        if (hand.focus() !== front || performance.now() - start > 2400 || hand.touched) {
+        if (hand.focus() !== front || performance.now() - start > 2400 || hand.interrupted) {
           throw new Changed('Focus lease ended. Inspect the selection before continuing.');
         }
         await hand.key(chord, signal);
@@ -132,6 +134,8 @@ export class DesktopWorld implements World {
   async open(app: string, fresh: boolean, signal: AbortSignal, match: WindowMatch = {}) {
     const { shell, apps, hand } = this.body;
     const before = shell.foreground();
+    await hand.yield(signal, { channel: 'pointer' });
+    if (shell.foreground() !== before) throw new Taken('The user switched windows before opening the app.');
     if (isAddress(app) || isFile(app)) {
       if (match.existing || match.title || match.elevated !== undefined) throw new StepError('Use a program name to find an existing window.');
       await shell.external(app);

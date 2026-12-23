@@ -19,7 +19,8 @@ main {
   transition: inline-size .26s var(--ease), margin .26s var(--ease), opacity .16s ease, transform .2s var(--ease);
   &[data-corner=left] { margin-inline-start: 20px; }
   &[data-corner=right] { margin-inline-start: calc(460px - var(--width)); }
-  &[data-mode=foreground], &[data-mood=reviewing], &[data-mood=paused] { --accent: var(--amber); }
+  &[data-mode=foreground], &[data-mood=reviewing], &[data-mood=paused], &[data-mood=waiting] { --accent: var(--amber); }
+  &[data-mood=taken] { --accent: var(--mint); }
   &.departing { opacity: 0; transform: translateY(-8px) scale(.98); }
   &.arriving { animation: arrive .3s var(--ease); }
   &.dragging { transition: none; }

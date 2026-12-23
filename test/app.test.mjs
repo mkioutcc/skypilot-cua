@@ -138,7 +138,9 @@ test('an unsupported shortcut borrows the exact window once and the next step is
     const { events, mint } = panel;
     await withApp(res => stream(res, !events.includes('shortcut') ? [{ key: 'ctrl+shift+f8' }, { click: [10, 10] }]
       : [nextStep({ mint, events }, { done: 'Verified', proof: 'MINT' })]), async ({ env, requests, bar }) => {
-      await bar(`window.modes=[]; new MutationObserver(() => window.modes.push(document.querySelector('#mode').innerText.trim()))
+      await bar(`window.moods=[]; new MutationObserver(() => window.moods.push(document.querySelector('#mood').textContent))
+        .observe(document.querySelector('#mood'),{childList:true,subtree:true});
+        window.modes=[]; new MutationObserver(() => window.modes.push(document.querySelector('#mode').innerText.trim()))
         .observe(document.querySelector('#mode'),{childList:true,subtree:true})`);
       await withMcp([], env, async (_client, call) => {
         const result = (await call('desktop_run', { goal: 'Use the shortcut then click MINT', apps: [{ app: 'SkyPilotFixture' }] })).structuredContent;
@@ -151,6 +153,9 @@ test('an unsupported shortcut borrows the exact window once and the next step is
         assert.equal(events.filter(e => e.startsWith('click MINT')).length, 1);
         const modes = await bar('window.modes');
         assert.ok(modes.includes('前景') && modes.lastIndexOf('背景') > modes.indexOf('前景'), JSON.stringify(modes));
+        const moods = await bar('window.moods');
+        const typing = moods.findIndex(s => s.includes('前景輸入中'));
+        assert.ok(typing >= 0 && moods.slice(typing+1).some(s => s.includes('背景操作中')), JSON.stringify(moods));
       });
     });
   });

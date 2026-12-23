@@ -61,8 +61,10 @@ export async function startApp(executable: string, args: string[] = []) {
 }
 
 async function here(settings: Settings, task: Task, signal: AbortSignal, started: (running: Running) => void) {
-  const computer = settings.execute && !settings.targets && !settings.backgroundOnly && !task.backgroundOnly
-    ? {apps:task.apps, foreground:settings.foreground || task.foreground} : undefined;
+  const automatic = settings.execute && !settings.targets && !settings.backgroundOnly && !task.backgroundOnly;
+  const controls = automatic && process.platform === 'win32' ? (await import('./assist.js')).standalone() : undefined;
+  const computer = automatic ? { apps: task.apps, foreground: settings.foreground || task.foreground,
+    yieldInput: controls?.hand.yield.bind(controls.hand) } : undefined;
   const session = new Session({ computer, model: settings.model, execute: settings.execute, instructions: '', maxTurns: settings.maxTurns, timeoutMs: settings.timeoutMs }, task.goal);
   started(session);
   const release = await hold(async request => {
@@ -77,7 +79,7 @@ async function here(settings: Settings, task: Task, signal: AbortSignal, started
     unlock = await reserveInput();
     return await session.run(signal, async inner => {
       const options = { foreground: !settings.backgroundOnly && !task.backgroundOnly && (settings.foreground || task.foreground), launch: settings.execute,
-        auto: settings.execute && !settings.targets && !settings.backgroundOnly && !task.backgroundOnly };
+        auto: controls ?? automatic };
       if (settings.targets) return await WindowWorld.forTargets(settings.targets, options, inner);
       const apps = new Apps(driver);
       if (computer) return WindowWorld.start(apps, task.goal, task.apps ?? [], options, inner);

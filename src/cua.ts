@@ -14,6 +14,7 @@ import { version } from './version.js';
 import { identical, pngGrid, sameView, targetMoved, type Frame } from './view.js';
 import { AddressBar } from './address.js';
 import type { Assistance } from './assist.js';
+import { channel } from './input.js';
 import { Changed, NeedsDesktop, Unsent, type Surface } from './world.js';
 
 export const installHelp = 'Install Cua Driver from https://cua.ai/docs or set SKYPILOT_DRIVER.';
@@ -184,7 +185,11 @@ function translate(step: Input): Action[] {
 // different app (or a previous request) against a coincidentally equal view number.
 let snapshotSerial = 0;
 type LiveFrame = Frame & { view: number; window: number };
-const channel = (step: Input) => step.kind === 'key' || step.kind === 'type' ? 'keyboard' : 'pointer';
+function capability(step: Input, target?: Control) {
+  if (step.kind === 'key') return JSON.stringify([step.chord, ...step.following ?? []]);
+  if (step.kind === 'type') return step.at ? 'point-entry' : 'insert';
+  return target ? `${step.kind}:${target.role}` : step.kind;
+}
 
 class CaptureLost extends NeedsDesktop {}
 
@@ -200,6 +205,7 @@ export class LiveWindow implements Surface {
   private receiptVersion = -1;
   private readonly refused = new Set<string>();
   private readonly unreliable = new Set<string>();
+  private readonly controls?: () => Promise<Assistance>;
 
   counters() { return { ...this.totals }; }
   private current?: LiveFrame;
@@ -211,8 +217,8 @@ export class LiveWindow implements Surface {
   preferFocus(step: Input, target?: Control) {
     if (this.seen && this.address?.entry(step, this.seen)) return true;
     if (target) return false;
-    return !!this.input || this.unreliable.has(channel(step)) ||
-      (channel(step) === 'keyboard' && this.seen?.window !== this.options.window);
+    return !!this.input || this.unreliable.has(capability(step)) ||
+      ((step.kind === 'key' || step.kind === 'type') && this.seen?.window !== this.options.window);
   }
   get freshTab() { return !!this.seen && !!this.address?.freshTab(this.seen); }
   get changedView() { return !!this.current && !!this.seen && !sameView(this.current, this.seen); }
@@ -224,6 +230,7 @@ export class LiveWindow implements Surface {
       this.input = options.input;
       let fallback: Assistance | undefined;
       const assistance = async () => auto === true ? fallback ??= (await import('./assist.js')).standalone() : auto;
+      this.controls = assistance;
       this.terminal = async (query, signal, submitted, focus) => {
         const { queryTerminal } = await import('./console.js');
         const seen = this.seen;
@@ -251,7 +258,7 @@ export class LiveWindow implements Surface {
         return queryTerminal({ pid, window, seen, app, bound, controls: await assistance(),
           change: ms => this.waitForChange(ms, signal), capture, focus }, query, signal, submitted);
       };
-      this.assist = async (signal, step) => {
+      this.assist = async (signal, step, acquired) => {
         const { borrow } = await import('./assist.js');
         const target = step && this.seen ? this.seen.window : window;
         return borrow(pid, target, signal, async () => {
@@ -261,7 +268,7 @@ export class LiveWindow implements Surface {
           if (frame.window !== target) throw new Changed('Another window opened.');
           if (!step) this.seen = frame;
           return frame;
-        }, await assistance(), step, this.seen, this.input === 'physical', window, this.address);
+        }, await assistance(), step, this.seen, this.input === 'physical', window, this.address, acquired);
       };
     }
   }
@@ -345,6 +352,8 @@ export class LiveWindow implements Surface {
       // A new live connection has a new view namespace. Recover only an observation,
       // never an input receipt, and start by explicitly selecting the original HWND.
       this.reconnected = true;
+      this.refused.clear();
+      this.unreliable.clear();
       await this.client.close().catch(() => {});
       this.client = this.createClient();
       this.current = undefined;
@@ -408,6 +417,10 @@ export class LiveWindow implements Surface {
         (frame.controls?.blankTab !== undefined || frame.controls?.items.some(c => c.addressBar))) {
       this.address = new AddressBar(frame.window, this.options.launched);
     }
+    if (this.seen && (!sameView(this.seen, frame) || this.seen.controls?.title !== frame.controls?.title)) {
+      this.refused.clear();
+      this.unreliable.clear();
+    }
     this.seen = frame;
     return frame;
   }
@@ -455,6 +468,13 @@ export class LiveWindow implements Surface {
     return (this.current && !this.dirty ? this.current : await this.capture({}, signal)).grid;
   }
 
+  private async admit(window: number, signal: AbortSignal, step?: Input) {
+    if (!this.controls) return;
+    const { hand } = await this.controls();
+    const use = this.options.foreground && step ? channel(step) : 'background';
+    if (await hand.yield(signal, { channel: use, window, pid: this.options.pid })) this.dirty = true;
+  }
+
   async fill(target: Control, value: string, signal: AbortSignal, receipt: AbortSignal) {
     const { driver, window } = this.options;
     const seen = this.seen;
@@ -468,6 +488,7 @@ export class LiveWindow implements Surface {
     if (!current || !edit?.matches('') || frame.window !== window || map?.title !== seen.controls.title ||
         !sameControl(current, target) || center(current.rect).some((v, axis) => v !== at[axis]) ||
         targetMoved(seen.grid, frame.grid, at)) throw new Changed('The empty field changed. No text was sent.');
+    await this.admit(window, signal);
     signal.throwIfAborted();
     this.dirty = true;
     // From here the write may have reached the app. A rejection, timeout or absent
@@ -487,11 +508,12 @@ export class LiveWindow implements Surface {
   async perform(step: Input, signal: AbortSignal, learned = false, target?: Control, receipt = signal) {
     const actions = translate(step);
     // Only a zero-attempt refusal teaches a capability, scoped to this window's lifetime.
-    const capability = step.kind === 'key' ? JSON.stringify(actions) : step.kind;
-    if (!learned && this.assist && this.refused.has(capability)) throw new Unsent('This window already refused this input kind.');
+    const route = capability(step, target);
+    if (!learned && this.assist && this.refused.has(route)) throw new Unsent('This window already refused this input kind.');
     const seen = this.seen;
     if (!seen) throw new Changed('No view yet.');
     for (let i = 0; i < actions.length; i += 12) {
+      await this.admit(seen.window, signal, step);
       const bound = i === 0 && target;
       const [now, tree] = await Promise.all([
         !learned && !bound && this.current && !this.dirty ? this.current : this.capture({}, signal),
@@ -528,10 +550,10 @@ export class LiveWindow implements Surface {
         this.responseMs = identical(now.grid, this.current.grid) ? Math.min(180, this.responseMs + 40) : Math.max(48, this.responseMs - 16);
       } catch (error) {
         if (i && (error instanceof Unsent || error instanceof Changed)) throw new NeedsDesktop('Part of the input was sent. Check the result before continuing.');
-        if (error instanceof Unsent && this.assist && !learned) this.refused.add(capability);
+        if (error instanceof Unsent && this.assist && !learned) this.refused.add(route);
         // Never retry this action. If the model chooses a new action after
         // seeing the result, avoid the unreliable channel on this window.
-        else if (error instanceof NeedsDesktop && this.assist && !learned) this.unreliable.add(channel(step));
+        else if (error instanceof NeedsDesktop && this.assist && !learned) this.unreliable.add(route);
         throw error;
       }
     }

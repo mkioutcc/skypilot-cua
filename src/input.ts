@@ -1,0 +1,56 @@
+import type { Input } from './contract.js';
+
+export type Channel = 'background' | 'keyboard' | 'pointer';
+export type Access = { channel: Channel; window?: number; pid?: number };
+
+export function channel(step: Input): Channel {
+  return step.kind === 'key' || (step.kind === 'type' && !step.at) ? 'keyboard' : 'pointer';
+}
+
+type Args = Record<string, unknown>;
+const object = (value: unknown): value is Args => !!value && typeof value === 'object' && !Array.isArray(value);
+const id = (value: unknown) => typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : undefined;
+const pointer = new Set(['click', 'double_click', 'right_click', 'drag', 'move_cursor', 'scroll']);
+const keyboard = new Set(['press_key', 'hotkey', 'type_text', 'set_value']);
+const page = new Set(['browser_click', 'browser_type', 'browser_pointer', 'browser_select', 'browser_navigate']);
+const unknown: Access = { channel: 'pointer' };
+
+/** A batch is only as isolated as its least isolated step. CUA accepts three step spellings. */
+export function access(tool: string, args: Args): Access | undefined {
+  if (tool === 'start_session' || tool === 'end_session' || tool === 'get_session') return;
+  if (tool === 'run_steps') {
+    const { steps, ...defaults } = args;
+    if (!Array.isArray(steps) || !steps.length || args.foreground_fallback) return unknown;
+    let batch: Access | undefined;
+    for (const step of steps) {
+      if (!object(step)) return unknown;
+      const names = Object.keys(step).filter(k => !['wait_for', 'expect', 'timeout_ms'].includes(k));
+      if (!names.length) continue;
+      const name = typeof step.tool === 'string' ? step.tool : names.length === 1 ? names[0] : undefined;
+      if (!name || name === 'run_steps') return unknown;
+      const options = step.tool ? step.args ?? step : step[name];
+      if (!object(options)) return unknown;
+      const merged = { ...defaults, ...options };
+      if (options.app || options.window || options.target || (options.pid && options.pid !== defaults.pid)) {
+        merged.window_id = options.window_id;
+      }
+      const next = access(name, merged);
+      if (!next) continue;
+      if (!batch) batch = { ...next };
+      else {
+        if (batch.window !== next.window || batch.pid !== next.pid) batch = { channel: batch.channel };
+        if (next.channel === 'pointer' || batch.channel === 'background') batch.channel = next.channel;
+      }
+    }
+    return batch;
+  }
+  const target = object(args.target) ? args.target : args;
+  const window = id(target.window_id);
+  const pid = id(target.pid);
+  if (target.kind === 'desktop' || args.scope === 'desktop' || args.foreground_fallback) return unknown;
+  if (tool === 'bring_to_front') return { channel: 'pointer', window, pid };
+  if (!pointer.has(tool) && !keyboard.has(tool) && !page.has(tool)) return unknown;
+  if (args.delivery_mode === undefined || args.delivery_mode === 'background') return { channel: 'background', window, pid };
+  const keys = keyboard.has(tool) && args.x === undefined && args.y === undefined;
+  return { channel: keys ? 'keyboard' : 'pointer', window, pid };
+}

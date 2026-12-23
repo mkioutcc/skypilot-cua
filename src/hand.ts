@@ -1,6 +1,7 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { StepError, type Chord, type Modifier, type Point } from './contract.js';
-import { Changed } from './world.js';
+import type { Access } from './input.js';
+import { Taken } from './world.js';
 
 export type Pace = 'deliberate' | 'balanced' | 'fast';
 export type Button = 'left' | 'right';
@@ -19,6 +20,8 @@ export interface Device {
   idle(): number;
   /** Whether any key or button went down since the last call. */
   pressed(): boolean;
+  held?(): boolean;
+  owns?(window: number, pid: number): boolean;
   /** The window that has the keyboard. */
   focus(): number;
   escapeDown(): boolean;
@@ -34,7 +37,9 @@ const paces = {
 const ease = (t: number) => t < 0.5 ? 4 * t ** 3 : 1 - (-2 * t + 2) ** 3 / 2;
 const distance = (a: Point, b: Point) => Math.hypot(a[0] - b[0], a[1] - b[1]);
 const tolerance = 5;
-const quiet = 900;
+const motionQuiet = 500;
+const inputQuiet = 3000;
+const waitLimit = 8000;
 const discarded = 'Windows discarded the input. This happens while an administrator window is in front. Use open to bring the app you need to the front, or ask the user to minimize the administrator window.';
 
 /**
@@ -48,6 +53,7 @@ export class Hand {
   /** Where our own moves led lately. A pointer found here is late, not taken. */
   private trail: Point[] = [];
   private sentAt = 0;
+  private interference = false;
   private escapeAt = 0;
   pace: Pace = 'balanced';
   /** A temporary foreground loan must not type or press in a different app. */
@@ -67,10 +73,10 @@ export class Hand {
   focus() { return this.device.focus(); }
 
   private checkFocus() {
-    if (this.target && this.device.focus() !== this.target) throw new Changed('The target lost focus. Check any input already sent.');
+    if (this.target && this.device.focus() !== this.target) throw new Taken('The target lost focus. Check any input already sent.');
   }
 
-  constructor(private readonly device: Device, private readonly paused: (paused: boolean) => void = () => {}) {}
+  constructor(private readonly device: Device, private readonly paused: (paused: boolean, taken: boolean) => void = () => {}) {}
 
   /** True while an Escape press comes from the agent, not the user. */
   get escaping() {
@@ -88,41 +94,65 @@ export class Hand {
 
   /** Input that other parts of SkyPilot caused, such as bringing a window to the front. */
   own() {
+    this.interference = false;
     this.device.pressed();
     this.left = this.device.cursor();
     this.sent();
   }
 
-  /** Sensors and other programs produce input all the time. Only a pointer that travels or a pressed key is the user. */
-  private async userActive(signal: AbortSignal) {
-    if (!this.touched || this.device.idle() >= quiet) return false;
-    if (this.device.pressed()) return true;
-    const from = this.device.cursor();
-    for (let i = 0; i < 6; i++) {
-      await delay(25, undefined, { signal });
-      if (distance(this.device.cursor(), from) > tolerance || this.device.pressed()) return true;
-    }
-    return false;
+  /** A moving mouse alone cannot invalidate a keyboard lease. */
+  get interrupted() {
+    return this.interference ||= this.touched && this.device.pressed();
   }
 
-  /** Waits while the user is busy with mouse or keyboard. Returns whether it had to wait. */
-  async yield(signal: AbortSignal) {
-    if (!await this.userActive(signal)) return false;
-    this.paused(true);
+  async yield(signal: AbortSignal, access: Access = { channel: 'pointer' }, borrowing = false) {
+    signal.throwIfAborted();
+    this.interference = false;
+    const { channel, window, pid } = access;
+    let front = this.focus();
+    const background = channel === 'background';
+    if (background && window && window !== front) return false;
+    const watchMotion = channel === 'pointer' || (channel === 'keyboard' && window && window !== front);
+    const start = performance.now();
+    const idle = this.device.idle();
+    let pressed = !!this.device.held?.() || (this.touched && idle < inputQuiet && this.device.pressed());
+    if (!pressed && (!watchMotion || !this.touched || idle >= motionQuiet)) return false;
+    let last = this.device.cursor();
+    let until = pressed ? start + inputQuiet - Math.min(idle, inputQuiet) : 0;
+    let waiting = false;
+    let taken = false;
     try {
-      let last = this.device.cursor();
-      let calm = performance.now();
-      while (performance.now() - calm < quiet) {
-        await delay(50, undefined, { signal });
-        const now = this.device.cursor();
-        if (distance(now, last) > tolerance || this.device.pressed()) {
-          calm = performance.now();
-          last = now;
+      for (;;) {
+        const now = performance.now();
+        const current = this.focus();
+        if (current !== front) {
+          // Before a loan, a change between unrelated windows only changes
+          // where focus must be returned. Never follow a desktop pixel target.
+          if (!borrowing || window === front || current === window) throw new Taken('The user switched windows before input.');
+          front = current;
+          until = now + inputQuiet;
         }
+        const at = this.device.cursor();
+        if (watchMotion && distance(at, last) > tolerance) {
+          until = Math.max(until, now + motionQuiet);
+          last = at;
+        }
+        if (pressed && (background || window === front)) taken = true;
+        if (until && !waiting) {
+          waiting = true;
+          this.paused(true, taken);
+        }
+        if (now - start >= waitLimit) throw new Taken('The user is still busy. No input was sent.');
+        if (now >= until && now - start >= 150) break;
+        await delay(waiting ? 50 : 25, undefined, { signal });
+        pressed = this.device.pressed();
+        if (pressed) until = performance.now() + inputQuiet;
       }
-      return true;
+      if (taken) throw new Taken('The user interacted with the target. Inspect it again before input.');
+      if (window && pid && this.device.owns && !this.device.owns(window, pid)) throw new Taken('The target window changed.');
+      return waiting;
     } finally {
-      this.paused(false);
+      if (waiting) this.paused(false, taken);
     }
   }
 
@@ -137,7 +167,7 @@ export class Hand {
     signal.throwIfAborted();
     for (let i = 0; this.left && distance(this.device.cursor(), this.left) > tolerance; i++) {
       const at = this.device.cursor();
-      if (!this.trail.some(point => distance(point, at) <= tolerance)) throw new Changed('The user took the pointer.');
+      if (!this.trail.some(point => distance(point, at) <= tolerance)) throw new Taken('The user took the pointer.');
       if (i === 20) throw new StepError(discarded);
       await delay(10, undefined, { signal });
     }
@@ -264,7 +294,7 @@ export class Hand {
         for (let i = 0; i < pieces;) {
           await this.guard(signal);
           this.checkFocus();
-          if (this.focus() !== front) throw new Changed('Focus changed during the drag. Check the partial result.');
+          if (this.focus() !== front) throw new Taken('Focus changed during the drag. Check the partial result.');
           const due = 1 + Math.round((performance.now() - startTime) / 8);
           i = Math.min(pieces, i + 2, Math.max(i + 1, due));
           const next: Point = [Math.round(from[0] + (to[0] - from[0]) * i / pieces), Math.round(from[1] + (to[1] - from[1]) * i / pieces)];
@@ -309,7 +339,7 @@ export class Hand {
   }
 
   checkKeyboard() {
-    if (this.touched || this.device.modifiersHeld?.()) throw new Changed('Keyboard activity interrupted the command.');
+    if (this.interrupted || this.device.modifiersHeld?.()) throw new Taken('Keyboard activity interrupted the command.');
     this.checkFocus();
   }
 
@@ -330,7 +360,8 @@ export class Hand {
         for (let i = 0; i < letters.length; i += chunk) {
           signal.throwIfAborted();
           // A moving mouse does no harm to typing. Another window in front does.
-          if (this.device.focus() !== focus) throw new Changed('Another window took the keyboard while text was typed. Part of the text may have arrived.');
+          if (this.device.focus() !== focus) throw new Taken('Another window took the keyboard while text was typed. Part of the text may have arrived.');
+          if (this.interrupted) throw new Taken('Keyboard activity interrupted typing. Check the partial text.');
           this.checkFocus();
           this.device.text(letters.slice(i, i + chunk).join(''));
           this.sent();

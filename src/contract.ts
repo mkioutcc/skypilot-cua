@@ -118,12 +118,14 @@ export function* groupKeys(steps: unknown[]) {
     keys = [];
   }
   for (const step of steps) {
-    if (step && typeof step === 'object' && Object.keys(step).length === 1 && 'key' in step &&
-        typeof step.key === 'string' && step.key.length <= 48) {
-      let chord: Chord | undefined;
-      try { chord = parseChord(step.key); } catch { /* parseStep will report the error in order. */ }
-      if (chord && cursorOnly(chord)) {
-        keys.push(step.key);
+    if (step && typeof step === 'object' && Object.keys(step).length === 1) {
+      const group = 'key' in step ? [step.key] : 'keys' in step && Array.isArray(step.keys) ? step.keys : [];
+      if (group.length && group.length <= 6 && group.every(key => {
+        if (typeof key !== 'string' || key.length > 48) return false;
+        try { return cursorOnly(parseChord(key)); } catch { return false; }
+      })) {
+        if (keys.length + group.length > 6) yield* flush();
+        keys.push(...group);
         if (keys.length === 6) yield* flush();
         continue;
       }

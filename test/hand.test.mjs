@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { setTimeout as delay } from 'node:timers/promises';
 import { doubleEscape, Hand } from '../dist/hand.js';
+import { Computer } from '../dist/computer.js';
+import { groupKeys } from '../dist/contract.js';
 
 /** Records input. The user can grab the pointer or press keys at any time. */
 function machine() {
@@ -22,6 +24,94 @@ function machine() {
   return m;
 }
 const signal = () => AbortSignal.timeout(8000);
+
+test('adjacent selections share a lease but submission, typing and window switching split it', () => {
+  const select = {keys:['ctrl+home','shift+end']};
+  const home = {key:'home'};
+  for (const boundary of [{key:'enter'}, {type:'x'}, {key:'alt+tab'}, {key:'ctrl+v'}]) {
+    assert.deepEqual([...groupKeys([home,select,boundary,home])],
+      [{keys:['home',...select.keys]},boundary,home]);
+  }
+  assert.deepEqual([...groupKeys([select,select,select,home])],[{keys:Array(3).fill(select.keys).flat()},home]);
+});
+
+function native(m) {
+  const sent = [], modes = [], pauses = [];
+  const hand = new Hand(m.device, (active, taken) => pauses.push({active, taken}));
+  const computer = new Computer({ yieldInput: hand.yield.bind(hand) }, {
+    tools: async () => ['click', 'run_steps', 'type_text', 'get_window_state', 'custom'].map(name =>
+      ({name, annotations: {readOnlyHint: name === 'get_window_state'}})),
+    call: async (name, args) => {
+      sent.push([name, args]);
+      return {content:[], structuredContent:{ok:true}};
+    },
+  }, {foreground: (active, keyboard) => modes.push(active ? keyboard ? 'keyboard' : 'pointer' : 'background')});
+  return { computer, sent, modes, pauses, run: (cua, args, turn = signal()) => computer.execute({cua,args},signal(),turn) };
+}
+
+test('CUA background batches run during mouse movement and typing in another window', async () => {
+  const m = machine();
+  const {computer, run, sent, pauses, modes} = native(m);
+  await computer.start(signal());
+  m.grab([112,100]);
+  const moving = setInterval(() => m.grab([m.at[0]+12,100]), 10);
+  try {
+    const batch = {delivery_mode:'background',foreground_fallback:false,steps:[{tool:'click',args:{x:15,y:10}}]};
+    await run('run_steps',batch,AbortSignal.timeout(400));
+    m.press();
+    await run('click',{pid:20,window_id:2,x:1,y:2},AbortSignal.timeout(400));
+    await run('run_steps',{...batch,window_id:2,steps:[{click:{name:'OK'}},{tool:'type_text',text:'x'}]},AbortSignal.timeout(400));
+    await run('get_window_state',{window_id:1});
+    assert.equal(sent.length,4);
+    assert.deepEqual(pauses,[]);
+    assert.ok(modes.every(mode=>mode==='background'));
+  } finally { clearInterval(moving); }
+});
+
+test('a foreground keyboard lease ignores motion but never types over the user', async () => {
+  const m = machine();
+  const {computer, run, sent, pauses, modes} = native(m);
+  await computer.start(signal());
+  await delay(80);
+  m.grab([112,100]);
+  const moving = setInterval(() => m.grab([m.at[0]+12,100]), 10);
+  try {
+    await run('type_text',{window_id:1,delivery_mode:'foreground',text:'x'},AbortSignal.timeout(400));
+    assert.deepEqual(modes,['keyboard','background']);
+    m.press();
+    await assert.rejects(run('run_steps',{window_id:1,steps:[{click:{name:'OK'}}]},AbortSignal.timeout(150)), {name:'AbortError'});
+    assert.equal(sent.length,1);
+    assert.deepEqual(pauses,[{active:true,taken:true},{active:false,taken:true}]);
+  } finally { clearInterval(moving); }
+});
+
+test('CUA rechecks explicit foreground targets after motion; uncertain input stays unsent', async () => {
+  const m = machine();
+  m.device.owns = (window, pid) => window === 2 && pid === 20;
+  const {computer, run, sent, pauses, modes} = native(m);
+  await computer.start(signal());
+  await delay(80);
+  const move = () => { m.grab([10,10]); setTimeout(() => m.grab([22,10]), 15); };
+  const target = {pid:20, window_id:2, delivery_mode:'foreground', element_token:'s:1'};
+  move();
+  await run('click',target);
+  assert.deepEqual(sent,[['click',target]]);
+  assert.deepEqual(modes,['pointer','background']);
+  assert.deepEqual(pauses,[{active:true,taken:false},{active:false,taken:false}]);
+  move();
+  await assert.rejects(run('click',{...target,pid:21}),/target window changed/);
+  for (const [tool,args] of [
+    ['run_steps',{steps:[{click:{delivery_mode:'foreground'}}]}],
+    ['run_steps',{foreground_fallback:true,steps:[{tool:'click',x:1,y:1}]}],
+    ['run_steps',{steps:[{tool:'click',args:{target:{kind:'desktop'}}}]}],
+    ['click',{scope:'desktop',x:12,y:10}],
+    ['custom',{}],
+  ]) {
+    move();
+    await assert.rejects(run(tool,args,AbortSignal.timeout(220)), {name:'AbortError'});
+  }
+  assert.equal(sent.length,1);
+});
 
 test('a curve is one press through every point, then one release', async () => {
   const m = machine();
