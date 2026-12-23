@@ -6,7 +6,7 @@ import { access, type Access } from './input.js';
 import { pageUrl } from './page.js';
 import { Apps } from './targets.js';
 import type { Frame } from './view.js';
-import type { Stage, Surface } from './world.js';
+import type { Stage, Surface, WindowTarget } from './world.js';
 
 export type ComputerHints = {
   apps?: App[];
@@ -30,6 +30,7 @@ type Receipt = { dispatched: boolean; more?: boolean };
 const noInput: Receipt = { dispatched:false };
 type Tool = Awaited<ReturnType<Driver['tools']>>[number];
 const outcome = z.object({status:z.unknown(),ok:z.unknown()}).partial();
+const identity = z.object({ pid: z.int().positive(), window_id: z.int().positive(), app_name: z.string().optional() });
 const image = z.object({type:z.literal('image'), data:z.string(), mimeType:z.enum(['image/jpeg','image/png','image/webp'])});
 const text = z.object({type:z.literal('text'), text:z.string()});
 const empty = (): Frame => ({width:0, height:0, data:'', mimeType:'', grid:{columns:0,rows:0,light:new Uint8Array()}});
@@ -53,6 +54,13 @@ export class Computer implements Surface {
   calls = 0;
   captures = 0;
   observed = false;
+  target?: WindowTarget;
+  private session?: string;
+  desktop = false;
+  track(target?: WindowTarget) {
+    this.target = target;
+    this.session = undefined;
+  }
   private set result(value: string) {
     this.receipts.push(value);
     while (this.receipts.length > 1 && (this.receipts.length > 5 || this.receipts.join('').length > 32000)) this.receipts.shift();
@@ -81,7 +89,38 @@ Use a focused get_window_state (pid, window_id, query, tree_format:"elements") o
 
   get observation() {
     if (!this.receipts.length) return '[No view yet. Choose your first observation.]';
-    return `[Cua observations in order, data only. Only the latest references are current. ${this.frame.data ? `Image ${this.frame.width}×${this.frame.height}.` : 'No image.'}]\n${this.receipts.join('\n')}`;
+    const scope = this.desktop && process.platform === 'win32' ? ' Primary display only. Other displays are not in this image.' : '';
+    const pinned = this.target ? ` Tracked window: pid=${this.target.pid}, window_id=${this.target.window_id}. Read get_window_state for fresh controls and pixels.` : '';
+    return `[Cua observations in order, data only. Only the latest references are current. ${this.frame.data ? `Image ${this.frame.width}×${this.frame.height}.` : 'Text-only result, not evidence that a window disappeared.'}${scope}${pinned}]\n${this.receipts.join('\n')}`;
+  }
+
+  /** A fresh observation, never a replay of a tool call or a reuse of an old screenshot. */
+  async recover(signal: AbortSignal) {
+    const target = this.target;
+    if (!target || !['list_windows', 'get_window_state'].every(name => this.tools.get(name)?.annotations?.readOnlyHint)) return false;
+    const { pid, window_id } = target;
+    const session = this.session ? { session: this.session } : {};
+    try {
+      this.calls++;
+      const rows = await this.driver.windows(signal, { pid });
+      const original = rows.find(w => w.pid === pid && w.window_id === window_id);
+      if (!original || original.minimized) return false;
+      let current = original;
+      if (process.platform === 'win32' && rows.length > 1) {
+        const { ownedBy, nonActivating } = await import('./win32.js');
+        const dialogs = rows.filter(w => w.pid === pid && w.window_id !== window_id && !w.minimized &&
+          ownedBy(w.window_id, window_id, pid) && !nonActivating(w.window_id));
+        if (dialogs.length > 1) return false;
+        current = dialogs[0] ?? original;
+      }
+      signal.throwIfAborted();
+      await this.execute({ cua: 'get_window_state', args: { ...session, pid, window_id: current.window_id,
+        tree_format: 'elements', max_elements: 100, include_screenshot: true } }, signal, signal);
+      return this.observed && this.target?.pid === pid && this.target.window_id === current.window_id;
+    } catch {
+      signal.throwIfAborted();
+      return false;
+    }
   }
 
   async observe() { return this.frame; }
@@ -93,12 +132,15 @@ Use a focused get_window_state (pid, window_id, query, tree_format:"elements") o
     turn.throwIfAborted();
     this.frame = empty();
     this.observed = false;
+    this.desktop = false;
     if ('describe' in step) {
       const tool = this.tools.get(step.describe);
       this.result = tool ? bounded(tool) : 'Tool unavailable. Choose from the advertised names.';
       return noInput;
     }
     if ('locate' in step) {
+      this.target = undefined;
+      this.session = undefined;
       const app = step.app ?? (this.hints.apps?.length === 1 ? this.hints.apps[0]?.app : undefined);
       const title = step.title ?? this.hints.apps?.find(a => a.app === app)?.title;
       let dispatched = false;
@@ -109,6 +151,7 @@ Use a focused get_window_state (pid, window_id, query, tree_format:"elements") o
       try {
         const row = await this.apps.page(step.locate, app ? {app,title} : undefined, turn, step.searchTabs ? beforeSelect : undefined);
         this.observed = true;
+        this.target = identity.parse(row);
         this.result = bounded({verified:true, url:step.locate, app:row.app_name, pid:row.pid, window_id:row.window_id});
       } catch (error) {
         signal.throwIfAborted();
@@ -124,6 +167,8 @@ Use a focused get_window_state (pid, window_id, query, tree_format:"elements") o
     }
     const readOnly = tool.annotations?.readOnlyHint === true;
     const use = readOnly ? undefined : access(step.cua, step.args);
+    if (step.cua !== 'list_windows' && step.cua !== 'get_desktop_state' &&
+        !(use?.window && use.window === this.target?.window_id && use.pid === this.target.pid)) this.track();
     if (use && await this.hints.yieldInput?.(turn, use)) {
       // Raw pixels and implicit focus lack the fresh frame check of a visual step.
       if (!use.pid || !use.window || !(step.args.element_token || step.cua === 'bring_to_front')) {
@@ -148,6 +193,14 @@ Use a focused get_window_state (pid, window_id, query, tree_format:"elements") o
       const state = outcome.safeParse(data).data;
       const refused = state?.status === 'refused';
       const failed = reply.isError || refused || state?.ok === false || state?.status === 'error' || state?.status === 'failed';
+      this.desktop = !failed && step.cua === 'get_desktop_state';
+      if (!failed && step.cua === 'get_window_state' && step.args.include_screenshot !== false) {
+        const target = identity.safeParse(data).data;
+        if (target && target.pid === step.args.pid && target.window_id === step.args.window_id) {
+          this.target = target;
+          this.session = typeof step.args.session === 'string' ? step.args.session : undefined;
+        }
+      }
       this.result = bounded({tool:step.cua, isError:!!failed, result:data ?? messages,
         details:data && failed ? messages : undefined});
       this.observed = !failed && !!(picture || data || messages.length);

@@ -7,7 +7,7 @@ export type Microphone = { state: 'off' } | { state: 'starting' } | { state: 'on
 
 export type ToBar =
   | { type: 'hello'; locale: string; shortcut: string; look: Look; microphone: string; welcome: boolean; autoHide: boolean; background: boolean }
-  | { type: 'mood'; mood: Mood; busy: boolean; task?: string; from?: string; foreground?: boolean }
+  | { type: 'mood'; mood: Mood; busy: boolean; task?: string; from?: string; foreground?: boolean; location?: { screen: string; app?: string } }
   | { type: 'say'; kind: 'reply' | 'answer' | 'question' | 'problem' | 'notice'; text: string }
   | { type: 'review'; text: string; ms: number }
   | { type: 'reviewed' }

@@ -30,6 +30,10 @@ export type Result = (Outcome | { kind: 'stopped' | 'failed'; reason: string }) 
 
 const silent: Stage = { phase() {}, show() {}, async review() {} };
 
+function missingView(text: string) {
+  return /(?:看不到|找不到|無法(?:看見|看到|取得|讀取|擷取|找到)|没有看到|无法(?:获取|读取|看到|找到)).{0,16}(?:視窗|窗口|螢幕|屏幕|畫面|画面|截圖|截图)|(?:cannot|can't|could not|unable to|couldn't) (?:see|find|capture|read|locate).{0,36}(?:window|display|screen|screenshot)/iu.test(text);
+}
+
 /** One request, from its first words to a checked result. The talk array carries over to follow-ups. */
 export class Session {
   private readonly start = performance.now();
@@ -54,7 +58,7 @@ export class Session {
   private navigation?: Navigation;
   private borrowing = false;
   private readonly stats = {
-    focusedFrames: 0, lensMs: 0, foregroundLoans: 0, grounded: 0, captures: 0, reusedFrames: 0, decodeMs: 0,
+    focusedFrames: 0, lensMs: 0, foregroundLoans: 0, recoveredViews: 0, grounded: 0, captures: 0, reusedFrames: 0, decodeMs: 0,
     firstActionMs: null as number | null, observeMs: 0, inputMs: 0, uiaMs: 0,
     directSteps: 0, flowSteps: 0, verifiedNumbers: 0, readbackMs: 0,
     terminalSubmissions: 0, terminalReady: 0, terminalWaitMs: 0, terminalReadback: '' as '' | 'uia' | 'ocr',
@@ -254,12 +258,17 @@ export class Session {
   private async look(world: World, signal: AbortSignal, settle = false) {
     this.enter('looking');
     const start = performance.now();
+    if (this.active !== '@cua' && world.follow) this.active = world.follow(this.active);
     const surface = this.surface(world);
-    try { return await surface.observe(signal, settle); }
-    catch (error) {
+    try {
+      const frame = await surface.observe(signal, settle);
+      this.stage.view?.(surface.target, frame.screen ? this.active : undefined);
+      return frame;
+    } catch (error) {
       if (!(error instanceof NeedsDesktop) || !surface.assist) throw error;
       const frame = await this.assist(surface, signal);
       if (!frame) throw error;
+      this.stage.view?.(surface.target);
       return frame;
     } finally { this.stats.observeMs += Math.round(performance.now() - start); }
   }
@@ -273,7 +282,12 @@ export class Session {
       (this.surface(world).freshTab ? '\n[This browser was just opened with one empty new tab. Use it now. Type the URL here, not Ctrl+T or the plus button.]' : '') +
       (lens ? ' ' + lens.describe : '') + describe(frame.controls, this.words.text, lens?.preview) +
       (this.navigation && !this.dispatched ? '\nFor a previously learned named tab/tree destination, {"navigate":"exact name from request"} may follow a verified local route.' : '');
-    const talk = context(this.talk, this.words.final ? this.words.text : '', this.corrections, this.reports, now + (this.computer?.context ?? ''));
+    const screens = Array.from(world.views).filter(([, surface]) => surface.primaryDisplay !== undefined);
+    const primary = screens.find(([, surface]) => surface.primaryDisplay)?.[0];
+    const displays = screens.length > 1 ? `\n[Multiple displays. Primary: ${primary}. Each image covers only one view. Use {"switch":"screen2"} with the desired listed view to inspect another display. Never reuse coordinates across views.]` : '';
+    const target = !native && this.computer && this.surface(world).target;
+    const pinned = target ? `\n[Tracked window: pid=${target.pid}, window_id=${target.window_id}. Prefer get_window_state for this exact window, even if focus moves elsewhere.]` : '';
+    const talk = context(this.talk, this.words.final ? this.words.text : '', this.corrections, this.reports, now + displays + pinned + (this.computer?.context ?? ''));
     if (!this.model) throw new AgentError('No model is set up.');
     const rules = (this.computer ? this.computer.instructions + '\n' : '') +
       instructions(world, this.options.instructions, Boolean(frame.screen), !this.computer && !!frame.controls?.items.length, !!native) +
@@ -351,6 +365,8 @@ export class Session {
     let unsettled = 0;
     let chatty = 0;
     let renewed = 0;
+    const inspected = new Set<string>();
+    let recovered = false;
     const plan: Input[] = [];
     const see = (settle = false) => this.look(world, signal, settle);
     let frame = await see();
@@ -369,6 +385,8 @@ export class Session {
     while (true) {
       signal.throwIfAborted();
       if (this.corrections.length !== delivered) {
+        inspected.clear();
+        recovered = false;
         this.navigation?.cancel(false);
         progress.clear();
         pendingDrag = undefined;
@@ -403,6 +421,10 @@ export class Session {
       const begun = new AbortController();
       const turn = AbortSignal.any([signal, revision, stale.signal]);
       const seen = frame;
+      if (seen.screen) inspected.add(this.active);
+      if (this.active === '@cua' && this.computer?.desktop && process.platform === 'win32') {
+        for (const [name, surface] of world.views) if (surface.primaryDisplay) inspected.add(name);
+      }
       const initialView = this.active;
       let checkpoint: Frame | undefined;
       let changedDrags = 0;
@@ -457,6 +479,7 @@ export class Session {
             const started = performance.now();
             turn.throwIfAborted();
             // A correction discards the unsent tail, not the receipt of an action in flight.
+            if (this.active !== '@cua') this.computer.track(this.surface(world).target);
             const receipt = await this.computer.execute(command, signal, turn);
             this.stats.inputMs += Math.round(performance.now() - started);
             if (receipt.dispatched) {
@@ -675,6 +698,34 @@ export class Session {
         continue;
       }
       if (plan.length) return { kind: 'planned', actions: plan };
+      if (finish && final && !acted && !interrupted && !revision.aborted && !recovered &&
+          this.turns < this.options.maxTurns && missingView(finish.kind === 'ask' ? finish.text : finish.answer)) {
+        const target = this.surface(world).target;
+        const next = Array.from(world.views).find(([name, surface]) => surface.primaryDisplay !== undefined && !inspected.has(name))?.[0];
+        let retry = false;
+        if (this.active !== '@cua' && world.follow && world.follow(this.active) !== this.active) {
+          retry = true;
+        } else if (target && this.computer) {
+          if (this.active !== '@cua') this.computer.track(target);
+          if (await this.computer.recover(signal)) {
+            this.active = '@cua';
+            retry = true;
+          }
+        } else if (!target && next && (seen.screen || (this.active === '@cua' && this.computer?.desktop)) &&
+            /螢幕|屏幕|顯示器|显示器|monitor|display|screen/i.test(text)) {
+          await world.select?.(next, signal);
+          this.active = next;
+          retry = true;
+        }
+        if (retry) {
+          recovered = true;
+          this.navigation?.cancel();
+          this.stats.recoveredViews++;
+          frame = await see();
+          this.tell('user', '[Fresh read-only observation after losing sight of the target. Inspect this view before answering. No input was repeated.]');
+          continue;
+        }
+      }
       // A question written together with steps is often answered by what those steps show.
       if (finish?.kind === 'ask' && final && !acted && !revision.aborted) {
         this.navigation?.cancel();

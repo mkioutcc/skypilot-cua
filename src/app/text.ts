@@ -1,4 +1,5 @@
 const zh = {
+  display: '螢幕 {number}',
   placeholder: '想做什麼？打字或直接說', placeholderBusy: '補充或修正…', send: '送出', stop: '停止', mic: '開始聆聽', mute: '關閉麥克風',
   settings: '設定', hide: '收起', unfold: '展開對話', remove: '從畫面移除', clear: '清除標記', quit: '結束 SkyPilot', open: '開啟 SkyPilot',
   pin: '釘選，閒置時保持顯示', unpin: '取消釘選，閒置 10 秒後隱藏', front: '前景', back: '背景', auto: '自動',
@@ -17,6 +18,7 @@ const zh = {
 };
 export type Text = typeof zh;
 const en: Text = {
+  display: 'Display {number}',
   placeholder: 'What should we do? Type or just speak', placeholderBusy: 'Add or correct…', send: 'Send', stop: 'Stop', mic: 'Start listening', mute: 'Mute microphone',
   settings: 'Settings', hide: 'Collapse', unfold: 'Show conversation', remove: 'Remove from screen', clear: 'Clear marks', quit: 'Quit SkyPilot', open: 'Open SkyPilot',
   pin: 'Pin to keep visible when idle', unpin: 'Unpin to hide after 10 idle seconds', front: 'Foreground', back: 'Background', auto: 'Auto',

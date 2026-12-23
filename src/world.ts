@@ -14,8 +14,12 @@ export class NeedsDesktop extends Error {}
 /** A capability rejection with positive evidence that NO input was attempted. */
 export class Unsent extends NeedsDesktop {}
 
+export type WindowTarget = { pid: number; window_id: number; app_name?: string };
+
 /** One view the model can see and control: a single window, or a whole screen. */
 export interface Surface {
+  readonly target?: WindowTarget;
+  readonly primaryDisplay?: boolean;
   /** What it returns is what the model plans on until the next call. */
   observe(signal: AbortSignal, settle?: boolean): Promise<Frame>;
   /** A bounded, local-only UIA read, when bound to one named background window. */
@@ -45,6 +49,7 @@ export interface Surface {
 export interface World {
   readonly kind: 'window' | 'desktop';
   readonly views: ReadonlyMap<string, Surface>;
+  follow?(alias: string): string;
   select?(alias: string, signal: AbortSignal): Promise<void>;
   /** Shows an app and returns the view that contains it. */
   open(app: string, fresh: boolean, signal: AbortSignal, match?: WindowMatch): Promise<string>;
@@ -56,6 +61,7 @@ export type Phase = 'starting' | 'looking' | 'thinking' | 'acting' | 'listening'
 /** Where the user follows along. */
 export interface Stage {
   phase(phase: Phase): void;
+  view?(target?: WindowTarget, screen?: string): void;
   foreground?(active: boolean, keyboard?: boolean): void;
   taken?(): void;
   show(step: Guidance, frame: Frame): void;

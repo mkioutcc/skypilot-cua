@@ -9,6 +9,7 @@ const orb = find('orb', HTMLButtonElement);
 const micButton = find('mic', HTMLButtonElement);
 const go = find('go', HTMLButtonElement);
 const mode = find('mode', HTMLButtonElement);
+const target = find('target', HTMLElement);
 const pin = find('pin', HTMLButtonElement);
 const lines = find('lines', HTMLOListElement);
 const review = find('review', HTMLElement);
@@ -231,6 +232,12 @@ sky.on((message: ToBar) => {
         if (compact) peek();
       }
       ({ mood, busy } = message);
+      {
+        const location = busy && message.location;
+        const name = location ? [fill(text.display, { number: location.screen.replace(/^screen/, '') }), location.app].filter(Boolean).join(' · ') : '';
+        if (target.textContent !== name) target.textContent = target.title = name;
+        target.hidden = !name;
+      }
       activeForeground = Boolean(message.foreground);
       if (!busy) caller = '';
       return showMood();

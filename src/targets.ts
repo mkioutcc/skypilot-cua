@@ -135,6 +135,15 @@ export function pickWindow({ app, title }: App, goal: string, windows: WindowInf
   return exact || (mentioned.length === 1 ? mentioned[0] : undefined) || front[0];
 }
 
+/** Unlike an explicit open, an inferred first view must never use z-order to break a tie. */
+export function soleTarget(goal: string, windows: WindowInfo[], hints = namedApps(goal, windows)) {
+  const [hint] = hints;
+  if (!hint || hints.length !== 1 || wantsNew(goal, hint.app)) return;
+  const rows = windows.filter(w => matchesApp(hint.app, w) &&
+    (!hint.title || normalize(w.title).includes(normalize(hint.title))));
+  if (rows.length === 1 && !rows[0]!.minimized && rows[0]!.is_on_screen) return rows[0];
+}
+
 export const wantsNew = (goal: string, app: string) => {
   const text = withoutQuotes(goal);
   return family(app).names.some(name => new RegExp(`(?:新的?|new)\\s*(?:視窗的?|window of)?\\s*(?:microsoft\\s*)?${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`, 'iu').test(text));
@@ -359,6 +368,7 @@ export class Apps {
 }
 
 type WindowOptions = {
+  initial?: WindowInfo;
   auto?: boolean | import('./assist.js').Assistance;
   foreground?: boolean;
   launch: boolean;
@@ -379,6 +389,7 @@ export class WindowWorld implements World {
   static async start(apps: Apps, goal: string, hints: App[], options: WindowOptions, signal: AbortSignal) {
     const world = new WindowWorld(apps, goal, options);
     try {
+      if (!hints.length && options.initial) await world.add(options.initial, signal);
       for (const hint of hints) {
         const row = await apps.show(hint.app, {title:hint.title, goal, fresh:false, launch:false, existing:true}, signal);
         await world.add(row, signal);
@@ -444,7 +455,7 @@ export class WindowWorld implements World {
     let alias = base;
     for (let i = 2; this.views.has(alias); i++) alias = `${base}_${i}`;
     const input = nativeConsole(name) ? 'native' : isShell(name) || webRemote(source.title ?? '') ? 'physical' : undefined;
-    const view = new LiveWindow({ ...source, foreground: this.options.foreground, driver: this.apps?.driver,
+    const view = new LiveWindow({ ...source, app: name, foreground: this.options.foreground, driver: this.apps?.driver,
       auto: this.options.auto, input });
     await view.connect(signal);
     this.views.set(alias, view);

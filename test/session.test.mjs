@@ -48,6 +48,24 @@ async function play(replies, world, { goal = 'task', during, options = {}, stage
 }
 const sent = world => world.sent.map(s => s.kind);
 
+test('a missing display gets one more read, not another input or an endless monitor loop', async () => {
+  const world = new Fake('window');
+  const screen = world.views.get('notepad');
+  world.views.clear();
+  for (const [i,name] of ['screen1','screen2'].entries()) world.views.set(name,{
+    ...screen,primaryDisplay:i===0,observe:async()=>({...await screen.observe(),screen:{x:i*800,y:0,width:800,height:600}}),
+  });
+  const {result,requests} = await play([[{ask:'我看不到視窗資料。'}]],world,{goal:'查看兩台螢幕的視窗'});
+  assert.equal(result.kind,'blocked');
+  assert.equal(result.metrics.recoveredViews,1);
+  assert.equal(requests.length,2);
+  assert.match(told(requests[0]), /View: screen1/);
+  assert.match(told(requests[1]), /View: screen2/);
+  assert.deepEqual(world.sent,[]);
+  const question = await play([[{ask:'使用哪個帳號？'}]],world,{goal:'查看兩台螢幕的視窗'});
+  assert.equal(question.requests.length,1);
+});
+
 test('steps run while the model is still writing, and done needs a later look', async () => {
   const world = new Fake();
   let early;

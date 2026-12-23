@@ -4,9 +4,34 @@ import type { Hand } from './hand.js';
 import { channel } from './input.js';
 import type { Apps } from './targets.js';
 import { targetMoved, type Frame, type Grid } from './view.js';
-import { Changed, Taken, type Surface, type World } from './world.js';
+import { Changed, Taken, type Surface, type WindowTarget, type World } from './world.js';
 
-export type Screen = { name: string; area: Rect };
+export type Screen = { name: string; area: Rect; displayId?: number; primary?: boolean };
+
+export function requestedScreen(goal: string, screens: readonly Screen[]) {
+  const number = /(?:螢幕|屏幕|顯示器|显示器|screen|monitor|display)\s*#?(\d+)(?!\d)/iu.exec(goal)?.[1];
+  if (number) return screens.find(s => s.name === `screen${number}`);
+  if (screens.length === 2 && /副(?:螢幕|屏幕|顯示器|显示器)|第二(?:個|台)?(?:螢幕|屏幕)|(?:second|secondary) (?:screen|display|monitor)/iu.test(goal)) {
+    return screens.find(s => s.primary === false);
+  }
+}
+
+/** The centre can fall into a gap between staggered displays. Keep the first on a tie. */
+export function screenFor(screens: readonly Screen[], rect?: Rect) {
+  if (!rect) return;
+  let best: Screen | undefined;
+  let most = 0;
+  for (const screen of screens) {
+    const s = screen.area;
+    const width = Math.min(s.x + s.width, rect.x + rect.width) - Math.max(s.x, rect.x);
+    const height = Math.min(s.y + s.height, rect.y + rect.height) - Math.max(s.y, rect.y);
+    if (width > 0 && height > 0 && width * height > most) {
+      best = screen;
+      most = width * height;
+    }
+  }
+  return best;
+}
 
 /** Live images of whole screens. SkyPilot's own windows never appear in them. */
 export interface Eye {
@@ -21,6 +46,8 @@ export interface Shell {
   reachable(): boolean;
   windowAt(at: Point): number;
   foreground(): number;
+  identify?(window: number): WindowTarget | undefined;
+  owned?(window: number, parent: number, pid: number): boolean;
   refusesInput(window: number): boolean;
   area(window: number): Rect | undefined;
   raise(window: number): boolean;
@@ -36,7 +63,10 @@ class ScreenView implements Surface {
   private seen?: Frame;
   private front = 0;
 
-  constructor(private readonly body: Body, private readonly screen: Screen) {}
+  constructor(private readonly body: Body, private readonly screen: Screen, private readonly world: DesktopWorld) {}
+
+  get target() { return this.world.target; }
+  get primaryDisplay() { return this.screen.primary; }
 
   async observe(signal: AbortSignal, settle = false) {
     if (!this.body.shell.reachable()) throw new AgentError('The screen is locked or shows an administrator prompt. Unlock it, then ask again.');
@@ -66,6 +96,8 @@ class ScreenView implements Surface {
     if (target && targetMoved(seen.grid, now, target)) throw new Changed('The screen changed at the target.');
     await shell.shield(async () => {
       const front = shell.foreground();
+      if (this.world.follow(this.screen.name) !== this.screen.name) throw new Changed('The target moved to another screen. Inspect its new position.');
+      if (!target && !this.world.hasKeyboard(this.screen, front)) throw new Taken('The target no longer has keyboard focus.');
       if (front !== this.front || hand.interrupted) throw new Taken('The user switched to another window or took over before input.');
       const aim = target ? shell.windowAt(place(target)) : front;
       if (aim !== front && shell.refusesInput(front)) shell.raise(aim);
@@ -74,7 +106,9 @@ class ScreenView implements Surface {
       }
       await dispatch(hand, step, place, signal);
     });
-    this.front = shell.foreground();
+    const after = shell.foreground();
+    if (after !== this.front && !hand.touched && (!target || after === shell.windowAt(place(target)))) this.world.track(after);
+    this.front = after;
   }
 }
 
@@ -118,17 +152,47 @@ export class DesktopWorld implements World {
   readonly views: ReadonlyMap<string, Surface>;
   private readonly screens: Screen[];
 
-  constructor(private readonly body: Body, private readonly goal: string) {
-    this.screens = body.eye.screens();
-    this.views = new Map(this.screens.map(screen => [screen.name, new ScreenView(body, screen)]));
+  private anchor?: WindowTarget;
+  target?: WindowTarget;
+
+  constructor(private readonly body: Body, private readonly goal: string, initial?: WindowTarget) {
+    const screens = body.eye.screens();
+    const requested = requestedScreen(goal, screens);
+    this.screens = requested ? [requested, ...screens.filter(s => s !== requested)] : screens;
+    this.views = new Map(this.screens.map(screen => [screen.name, new ScreenView(body, screen, this)]));
+    if (initial) this.target = this.anchor = initial;
+    else if (!requested) this.track(body.shell.foreground());
   }
 
-  private screenOf(window: number) {
-    const area = this.body.shell.area(window);
-    if (!area) return undefined;
-    const x = area.x + area.width / 2;
-    const y = area.y + area.height / 2;
-    return this.screens.find(({ area: s }) => x >= s.x && x < s.x + s.width && y >= s.y && y < s.y + s.height);
+  hasKeyboard(screen: Screen, front: number) {
+    if (this.screens.length === 1) return true;
+    if (this.target) return this.target.window_id === front;
+    return screenFor(this.screens, this.body.shell.area(front)) === screen;
+  }
+
+  track(window: number) {
+    if (this.screens.length < 2) return;
+    if (this.anchor && this.body.shell.owned?.(window, this.anchor.window_id, this.anchor.pid)) return;
+    this.target = this.anchor = this.body.shell.identify?.(window);
+  }
+
+  async select() {
+    this.target = this.anchor = undefined;
+  }
+
+  follow(alias: string) {
+    const { shell } = this.body;
+    const anchor = this.anchor;
+    if (!anchor) return alias;
+    if (shell.identify?.(anchor.window_id)?.pid !== anchor.pid) {
+      throw new AgentError('The tracked window closed. No other window was substituted.');
+    }
+    const front = shell.foreground();
+    this.target = front !== anchor.window_id && shell.owned?.(front, anchor.window_id, anchor.pid)
+      ? { pid: anchor.pid, window_id: front, app_name: anchor.app_name } : anchor;
+    const screen = screenFor(this.screens, shell.area(this.target.window_id));
+    if (!screen) throw new AgentError('The tracked window is minimized or outside the connected displays.');
+    return screen.name;
   }
 
   async open(app: string, fresh: boolean, signal: AbortSignal, match: WindowMatch = {}) {
@@ -148,7 +212,8 @@ export class DesktopWorld implements World {
       for (let i = 0; i < 20 && shell.foreground() !== window.window_id; i++) await delay(50, undefined, { signal });
       if (shell.foreground() !== window.window_id) throw new StepError('The requested window did not come to the front. Check the current screen.');
     }
-    return (this.screenOf(shell.foreground()) ?? this.screens[0])?.name ?? '';
+    this.track(shell.foreground());
+    return (screenFor(this.screens, shell.area(shell.foreground())) ?? this.screens[0])?.name ?? '';
   }
 
   async close() {}

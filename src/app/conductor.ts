@@ -3,15 +3,15 @@ import { setTimeout as delay } from 'node:timers/promises';
 import type { ModelConfig } from '../config.js';
 import { AgentError, StepError, type App, type Mark } from '../contract.js';
 import { reserveInput, type Delegated } from '../control.js';
-import { Driver } from '../cua.js';
-import { DesktopWorld, type Body, type Shell } from '../desktop.js';
+import { Driver, type WindowInfo } from '../cua.js';
+import { DesktopWorld, requestedScreen, screenFor, type Body, type Shell } from '../desktop.js';
 import { doubleEscape, Hand } from '../hand.js';
 import type { Message } from '../model.js';
 import type { Preferences } from '../preferences.js';
 import { Session, type Result } from '../session.js';
-import { Apps, WindowWorld } from '../targets.js';
-import { desktopReachable, device, foreground, raise, refusesInput, windowAt, windowExists, windowRect, wake } from '../win32.js';
-import type { Stage, World } from '../world.js';
+import { Apps, soleTarget, WindowWorld } from '../targets.js';
+import { belongsTo, desktopReachable, device, foreground, identify, ownedBy, raise, refusesInput, windowAt, windowExists, windowRect, wake } from '../win32.js';
+import type { Stage, WindowTarget, World } from '../world.js';
 import { LiveEye } from './eye.js';
 import type { Mood } from './messages.js';
 import type { Text } from './text.js';
@@ -39,6 +39,8 @@ export class Conductor {
   private userWindow = 0;
   private approve?: () => void;
   private task?: Request;
+  private target?: WindowTarget;
+  private location?: { screen: string; app?: string };
   nextForeground?: boolean;
   private halo?: NodeJS.Timeout;
   private oldMarks = false;
@@ -87,7 +89,7 @@ export class Conductor {
 
   private shell(): Shell {
     return {
-      reachable: desktopReachable, windowAt, refusesInput,
+      reachable: desktopReachable, windowAt, refusesInput, identify, owned: ownedBy,
       foreground: () => this.ours(foreground()) ? this.lastUserWindow() : foreground(),
       area: windowRect, raise,
       external: async target => {
@@ -113,9 +115,19 @@ export class Conductor {
     };
   }
 
+  private locate(screen?: string) {
+    const target = this.target;
+    if (target && belongsTo(target.window_id, target.pid)) screen = this.eye.location(target.window_id);
+    const app = target?.app_name?.replace(/\.exe$/i, '');
+    if (this.location?.screen === screen && (!screen || this.location?.app === app)) return;
+    this.location = screen ? { screen, app } : undefined;
+    this.feel(this.mood);
+  }
+
   private feel(mood: Mood) {
     this.mood = mood;
-    this.setup.bar.send({ type: 'mood', mood: this.control ?? mood, busy: this.busy, task: this.task?.goal, from: this.task?.from, foreground: this.usingForeground });
+    this.setup.bar.send({ type: 'mood', mood: this.control ?? mood, busy: this.busy, task: this.task?.goal, from: this.task?.from,
+      foreground: this.usingForeground, location: this.location });
   }
 
   /** Marks explain one answer. They stay for follow-up questions and go once the next request does something. */
@@ -128,6 +140,10 @@ export class Conductor {
   private stage(): Stage {
     const { bar, overlay } = this.setup;
     return {
+      view: (target, screen) => {
+        this.target = target;
+        this.locate(screen);
+      },
       foreground: (active, keyboard) => {
         this.control = active ? keyboard ? 'typing' : 'pointing' : undefined;
         this.feel(this.mood);
@@ -170,17 +186,30 @@ export class Conductor {
   private async arrive({ goal, apps: named, foreground: visible, backgroundOnly, plan }: Request, signal: AbortSignal): Promise<World> {
     const apps = new Apps(this.driver);
     const auto = !plan && !backgroundOnly && { hand: this.hand, shield: this.body.shell.shield };
+    const displays = this.eye.screens();
+    let initial: WindowInfo | undefined;
+    if (auto && displays.length > 1 && (visible || !named?.length)) {
+      try {
+        const rows = await this.driver.windows(signal);
+        initial = soleTarget(goal, rows, named?.length ? named : undefined);
+      } catch { signal.throwIfAborted(); }
+    }
     if (visible && !plan) {
-      return new DesktopWorld({ ...this.body, apps }, goal);
+      return new DesktopWorld({ ...this.body, apps }, goal, initial);
     }
 
     const requested = named ?? [];
-    const options = { launch: !plan, wake: plan ? undefined : wake, auto };
+    const first = requestedScreen(goal, displays) ?? (initial && screenFor(displays, windowRect(initial.window_id)));
+    if (first) displays.sort((a, b) => Number(b === first) - Number(a === first));
+    // Annotations need screen coordinates, not pixels relative to a background window.
+    if (/圈出|標註|標示|指出|在哪裡|在哪裏|怎么|怎麼|where is|show me|point (?:at|to)|highlight/i.test(goal)) initial = undefined;
+    const options = { launch: !plan, wake: plan ? undefined : wake, auto, initial };
     const world = auto ? await WindowWorld.start(apps, goal, requested, options, signal)
       : await WindowWorld.forApps(apps, goal, requested, options, signal);
     // An overview can answer questions and locate apps, but has no access to Hand.
     if (!requested.length) {
-      for (const screen of this.eye.screens()) world.views.set(screen.name, {
+      for (const screen of displays) world.views.set(screen.name, {
+        primaryDisplay: screen.primary,
         observe: async (inner, settle) => {
           if (!desktopReachable()) throw new AgentError('The screen is locked or shows an administrator prompt.');
           return await this.eye.shoot(screen, Boolean(settle), inner);
@@ -205,6 +234,7 @@ export class Conductor {
     this.session = session;
     if (request.speaking) this.spoken = session;
     const watch = this.watchEscape();
+    const track = setInterval(() => { if (this.target) this.locate(); }, 350);
     let unlock: (() => void) | undefined;
     try {
       try { unlock = await reserveInput(); }
@@ -216,6 +246,8 @@ export class Conductor {
     } finally {
       unlock?.();
       clearInterval(watch);
+      clearInterval(track);
+      this.target = this.location = undefined;
       this.hand.release();
       await this.eye.release();
       this.session = undefined;

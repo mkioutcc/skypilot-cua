@@ -291,6 +291,63 @@ test('marks of an earlier request stay for a follow-up question and go once the 
   });
 });
 
+test('a primary-only native screenshot never stands for the full dual-monitor desktop', options, async t=>{
+  const {default:koffi}=await import('koffi');
+  const metrics=koffi.load('user32.dll').func('int __stdcall GetSystemMetrics(int)');
+  if (metrics(80)!==2) return t.skip('Needs two displays');
+  await withApp((res,n)=>stream(res,[
+    n===1 ? {cua:'get_desktop_state',args:{}} :
+    n===2 ? {ask:'我看不到副螢幕的視窗。'} : {done:'已查看副螢幕',proof:'第二個畫面'},
+  ]),async({env,requests})=>{
+    await withMcp([],env,async(_,call)=>{
+      const result=(await call('desktop_run',{goal:'查看兩台螢幕上的視窗'})).structuredContent;
+      const primary=/Primary: (screen\d+)/.exec(told(requests[0]))?.[1];
+      assert.ok(primary);
+      assert.match(told(requests[1]),/Primary display only/);
+      if (told(requests[0]).includes('View: '+primary)) {
+        assert.equal(result.kind,'done');
+        assert.equal(requests.length,3);
+        assert.match(told(requests[2]),/View: screen\d+/);
+        assert.ok(!told(requests[2]).includes('View: '+primary));
+      } else {
+        assert.equal(result.kind,'blocked');
+        assert.equal(requests.length,2,'Both displays were already seen');
+      }
+      assert.equal(result.metrics.dispatched,0);
+    });
+  });
+});
+
+test('a text-only lookup recovers the named window before giving up without borrowing focus', options, async () => {
+  await withPanel(async ({pid,events})=>{
+    let release;
+    await withApp((res,n)=>{
+      if (n===1) return stream(res,[{cua:'list_windows',args:{pid}}]);
+      if (n===2) return stream(res,[{describe:'get_window_state'}]);
+      if (n===3) return stream(res,[{ask:'我看不到視窗資料。'}]);
+      release=()=>stream(res,[{done:'找到視窗',proof:'MINT'}]);
+    },async({env,requests,bar})=>{
+      await withMcp([],env,async(_,call)=>{
+        const pending=call('desktop_run',{goal:'查看 SkyPilotFixture 的 MINT 按鈕',apps:[{app:'SkyPilotFixture'}]});
+        await until(async()=>release,'a new observation of the same window');
+        const label=await bar('document.getElementById("target").textContent');
+        release();
+        const result=(await pending).structuredContent;
+        if (label) assert.match(label,/螢幕 \d+ · SkyPilotFixture/i);
+        assert.equal(result.kind,'done');
+        assert.equal(result.metrics.recoveredViews,1);
+        assert.equal(result.metrics.foregroundLoans,0);
+        assert.equal(result.metrics.dispatched,0);
+        assert.equal(requests.length,4);
+        assert.deepEqual(requests.map(req=>req.input.at(-1).content.some(c=>c.type==='input_image')),[true,false,false,true]);
+        assert.match(told(requests[3]),new RegExp(`Tracked window: pid=${pid},`));
+        assert.equal(events.length,1);
+        await until(async()=>bar('document.getElementById("target").hidden'),'target cleared at idle');
+      });
+    });
+  });
+});
+
 test('background work on a named app runs inside the app, and others wait their turn', options, async () => {
   await withPanel(async ({ mint, events }) => {
     let release;

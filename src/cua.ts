@@ -224,7 +224,12 @@ export class LiveWindow implements Surface {
   get changedView() { return !!this.current && !!this.seen && !sameView(this.current, this.seen); }
   readonly terminal?: Surface['terminal'];
 
-  constructor(private readonly options: { pid: number; window?: number; title?: string; launched?: boolean; foreground?: boolean; driver?: Driver; auto?: boolean | Assistance; input?: 'native' | 'physical' }) {
+  get target() {
+    const window_id = this.seen?.window ?? this.options.window;
+    if (window_id) return { pid: this.options.pid, window_id, app_name: this.seen?.controls?.app ?? this.options.app };
+  }
+
+  constructor(private readonly options: { pid: number; window?: number; app?: string; title?: string; launched?: boolean; foreground?: boolean; driver?: Driver; auto?: boolean | Assistance; input?: 'native' | 'physical' }) {
     const { pid, window, auto } = options;
     if (auto && window && process.platform === 'win32') {
       this.input = options.input;
@@ -345,10 +350,18 @@ export class LiveWindow implements Surface {
     try { return await this.readFrame(signal, settle); }
     catch (error) {
       const { driver, pid, window } = this.options;
-      if (!(error instanceof CaptureLost) || this.reconnected || !driver || !window) throw error;
+      if (!(error instanceof NeedsDesktop) || !driver || !window || this.options.foreground) throw error;
+      signal.throwIfAborted();
       const row = (await driver.windows(signal, { pid })).find(w => w.pid === pid && w.window_id === window);
       if (!row) throw new AgentError('The selected window closed or is no longer available. No other window was substituted. Check any input already sent.');
       if (row.minimized) throw new AgentError('The selected window was minimized. Restore it and check any input already sent.');
+      if (!(error instanceof CaptureLost)) {
+        // A lost selection or blank preview is not evidence that input needs focus.
+        this.current = undefined;
+        this.receiptVersion = -1;
+        return this.readFrame(signal, false);
+      }
+      if (this.reconnected) throw error;
       // A new live connection has a new view namespace. Recover only an observation,
       // never an input receipt, and start by explicitly selecting the original HWND.
       this.reconnected = true;
@@ -609,6 +622,7 @@ export class LiveWindow implements Surface {
     if (!image) {
       this.current = undefined;
       if (sent) throw new NeedsDesktop('The driver returned no image after input. Check what reached the app.');
+      if (!this.options.foreground && this.options.window && this.options.driver) throw new NeedsDesktop('The driver returned no image.');
       throw new AgentError('The driver returned no image.');
     }
     const started = performance.now();

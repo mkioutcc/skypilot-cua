@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { Driver, LiveWindow } from '../dist/cua.js';
-import { Apps, namedApps, pickWindow, wantsNew } from '../dist/targets.js';
+import { Apps, namedApps, pickWindow, soleTarget, wantsNew } from '../dist/targets.js';
 
 const open = (id, name, title, z = id, minimized = false) => ({ pid: id * 10, window_id: id, app_name: name, title, is_on_screen: true, minimized, z_index: z });
 const windows = [
@@ -10,6 +10,14 @@ const windows = [
 ];
 const apps = goal => namedApps(goal, windows).map(a => a.app);
 const pick = (app, goal = '', list = windows) => pickWindow(typeof app === 'string' ? { app } : app, goal, list)?.window_id;
+
+test('the first view follows a unique named app, never a guess between documents or a minimized app', () => {
+  assert.equal(soleTarget('查看 Excel',windows)?.window_id,22);
+  assert.equal(soleTarget('查看 Excel',[...windows,open(99,'EXCEL.EXE','Other')]),undefined);
+  assert.equal(soleTarget('查看 Excel',[open(99,'EXCEL.EXE','Other',1,true)]),undefined);
+  assert.equal(soleTarget('開新的 Excel',windows),undefined);
+  assert.equal(soleTarget('查看 Word 和 Excel',windows),undefined);
+});
 
 test('apps are recognized in the order the user names them', () => {
   assert.deepEqual(apps('用小算盤計算，將結果填入記事本'), ['calculatorapp', 'notepad']);

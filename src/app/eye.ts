@@ -1,7 +1,7 @@
 import { BrowserWindow, desktopCapturer, screen, type Display } from 'electron';
 import { fileURLToPath } from 'node:url';
 import { AgentError, type Rect } from '../contract.js';
-import type { Eye, Screen } from '../desktop.js';
+import { screenFor, type Eye, type Screen } from '../desktop.js';
 import type { Frame, Grid } from '../view.js';
 import { foreground, windowRect } from '../win32.js';
 import type { CaptureApi } from './capture.js';
@@ -21,16 +21,21 @@ export class LiveEye implements Eye {
   constructor(private readonly preferred: () => number) {}
 
   private sources(): Source[] {
-    return screen.getAllDisplays().map((display, i) => ({ name: `screen${i + 1}`, area: physicalArea(display), display }));
+    const primary = screen.getPrimaryDisplay().id;
+    return screen.getAllDisplays().map((display, i) => ({ name: `screen${i + 1}`, area: physicalArea(display),
+      display, displayId: display.id, primary: display.id === primary }));
+  }
+
+  location(window: number) {
+    const all = this.sources();
+    return all.length > 1 ? screenFor(all, windowRect(window))?.name : undefined;
   }
 
   screens(): [Screen, ...Screen[]] {
     const all = this.sources();
     const area = windowRect(this.preferred() || foreground());
-    const [x, y] = area ? [area.x + area.width / 2, area.y + area.height / 2] : [0, 0];
     const cursor = screen.getDisplayNearestPoint(screen.getCursorScreenPoint()).id;
-    const holds = ({ area: s }: Screen) => x >= s.x && x < s.x + s.width && y >= s.y && y < s.y + s.height;
-    const first = (area && all.find(holds)) ?? all.find(s => s.display.id === cursor) ?? all[0];
+    const first = screenFor(all, area) ?? all.find(s => s.display.id === cursor) ?? all[0];
     if (!first) throw new AgentError('No screen is connected.');
     return [first, ...all.filter(s => s !== first)];
   }
@@ -57,9 +62,16 @@ export class LiveEye implements Eye {
     return await window.webContents.executeJavaScript(`capture.${method}(...${JSON.stringify(args)})`, true);
   }
 
-  private async live({ name, area }: Screen) {
+  private validate({ name, area, displayId }: Screen) {
     const source = this.sources().find(s => s.name === name);
-    if (!source || source.area.width !== area.width || source.area.height !== area.height) throw new AgentError('The screen setup changed. Ask again.');
+    if (!source || source.displayId !== displayId || source.area.x !== area.x || source.area.y !== area.y ||
+      source.area.width !== area.width || source.area.height !== area.height) throw new AgentError('The screen setup changed. Ask again.');
+    return source;
+  }
+
+  private async live(target: Screen) {
+    const { name, area } = target;
+    const source = this.validate(target);
     this.wanted = String(source.display.id);
     // Text stays readable at this size, and larger images only slow the model down.
     await this.call('start', name, area.width, area.height, 1920);
@@ -82,6 +94,7 @@ export class LiveEye implements Eye {
   }
 
   async grid(target: Screen): Promise<Grid> {
+    this.validate(target);
     return await this.call('grid', target.name);
   }
 

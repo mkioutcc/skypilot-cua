@@ -155,9 +155,13 @@ export const windowAt = ([x, y]: Point) => physical(() => Number(GetAncestor(Win
 export const windowExists = (window: number) => Boolean(IsWindow(window));
 export const nonActivating = (window: number) => !!(GetWindowLongW(window, -20) & 0x08000000); // WS_EX_NOACTIVATE
 
-export function belongsTo(window: number, pid: number) {
+export function identify(window: number) {
   const owner = [0];
-  return Boolean(GetWindowThreadProcessId(window, owner)) && owner[0] === pid;
+  if (window && GetWindowThreadProcessId(window, owner) && owner[0]) return { pid: owner[0], window_id: window };
+}
+
+export function belongsTo(window: number, pid: number) {
+  return identify(window)?.pid === pid;
 }
 
 /** GW_OWNER follows top-level dialogs, unlike child control ancestry. */

@@ -7,10 +7,47 @@ import { withMcp } from './client.mjs';
 import { Session } from '../dist/session.js';
 import { stream, told, withRouter } from './router.mjs';
 import { Driver } from '../dist/cua.js';
+import { Computer } from '../dist/computer.js';
 import { reserveInput } from '../dist/control.js';
 
 const env = { SKYPILOT_HEADLESS:'1', SKYPILOT_CHANNEL:'native-test-'+process.pid };
 const windows = {skip:process.platform!=='win32',timeout:30000};
+
+test('recovery checks both window identifiers, respects refusals and never repeats an input', async () => {
+  const target = {pid:123,window_id:456};
+  const signal = AbortSignal.timeout(4000);
+  const calls = [];
+  let available = target, refused = false;
+  const driver = {
+    tools:async()=>['get_window_state','list_windows','click'].map(name=>({name,annotations:{readOnlyHint:name!=='click'}})),
+    windows:async()=>[available],
+    call:async(name,args)=>{
+      calls.push([name,args]);
+      return {content:[], structuredContent:refused ? {status:'refused'} : {...target,ok:true}};
+    },
+  };
+  const computer = new Computer({}, driver);
+  const run = (cua,args)=>computer.execute({cua,args},signal,signal);
+  await computer.start(signal);
+  await run('get_window_state',{...target,session:'work'});
+  await run('click',{...target,x:7,y:5});
+  await run('list_windows',{pid:target.pid});
+  await computer.execute({describe:'click'},signal,signal);
+  assert.match(computer.observation,/Tracked window: pid=123, window_id=456/);
+  for (available of [{...target,pid:321},{...target,window_id:654},{...target,minimized:true}]) {
+    assert.equal(await computer.recover(signal),false);
+  }
+  assert.equal(calls.length,3);
+  available = target;
+  assert.equal(await computer.recover(signal),true);
+  assert.equal(calls.at(-1)[1].session,'work');
+  assert.equal(calls.at(-1)[1].include_screenshot,true);
+  assert.deepEqual(calls.map(([name])=>name),['get_window_state','click','list_windows','get_window_state']);
+  refused=true;
+  await run('get_window_state',target);
+  assert.equal(await computer.recover(signal),false);
+  assert.equal(calls.length,5);
+});
 
 test('only task controls are published, regardless of the internal driver capabilities', async () => {
   for (const args of [[],['--plan'],['--background'],['--pid',String(process.pid),'--execute']]) {
