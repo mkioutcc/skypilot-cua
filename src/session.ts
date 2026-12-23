@@ -13,6 +13,7 @@ import { Timing } from './timing.js';
 import { Navigation } from './navigation.js';
 import { instructions } from './prompt.js';
 import { dragEffect, identical, mostlySame, sameView, type Frame } from './view.js';
+import { AddressBlocked } from './address.js';
 import { Progress } from './progress.js';
 import { Changed, NeedsDesktop, Unsent, type Phase, type Stage, type Surface, type World } from './world.js';
 
@@ -186,8 +187,8 @@ export class Session {
       }
       // Console hosts can acknowledge background typing without putting text
       // in the shell. For ordinary mouse/keyboard input use the focused pane.
-      const alternative = surface.assist && !target && !learned && (step.kind === 'drag' || surface.preferFocus?.(step) ||
-        (previous.length && previous.every(input => input.kind !== step.kind)));
+      const alternative = surface.assist && !learned && (surface.preferFocus?.(step, target) ||
+        (!target && (step.kind === 'drag' || (previous.length && previous.every(input => input.kind !== step.kind)))));
       if (!alternative) {
         try {
           await surface.perform(step, signal, learned, target, receipt);
@@ -580,6 +581,7 @@ export class Session {
         signal.throwIfAborted();
         if (stale.signal.aborted) this.turns--;
         else if (revision.aborted) fact = acted ? 'New words from the user. Your remaining steps were not sent.' : '';
+        else if (error instanceof AddressBlocked) return { kind: 'blocked', reason: error.message };
         else if (error instanceof Changed) {
           interrupted = true;
           fact = error.message + ' Remaining actions were not sent. Inspect the new image for partial input before choosing another action.';

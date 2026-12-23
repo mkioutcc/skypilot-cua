@@ -12,6 +12,7 @@ import { center, controls, editOf, sameControl, unique, type Control } from './c
 import { navigationMap } from './navigation.js';
 import { version } from './version.js';
 import { identical, pngGrid, sameView, targetMoved, type Frame } from './view.js';
+import { AddressBar } from './address.js';
 import type { Assistance } from './assist.js';
 import { Changed, NeedsDesktop, Unsent, type Surface } from './world.js';
 
@@ -176,17 +177,21 @@ export class LiveWindow implements Surface {
 
   readonly assist?: Surface['assist'];
   private readonly input?: 'native' | 'physical';
-  preferFocus(step: Input) {
+  private readonly address?: AddressBar;
+  preferFocus(step: Input, target?: Control) {
+    if (this.seen && this.address?.entry(step, this.seen)) return true;
+    if (target) return false;
     return !!this.input || this.unreliable.has(channel(step)) ||
       (channel(step) === 'keyboard' && this.seen?.window !== this.options.window);
   }
   get changedView() { return !!this.current && !!this.seen && !sameView(this.current, this.seen); }
   readonly terminal?: Surface['terminal'];
 
-  constructor(private readonly options: { pid: number; window?: number; title?: string; foreground?: boolean; driver?: Driver; auto?: boolean | Assistance; input?: 'native' | 'physical' }) {
+  constructor(private readonly options: { pid: number; window?: number; app?: string; title?: string; foreground?: boolean; driver?: Driver; auto?: boolean | Assistance; input?: 'native' | 'physical' }) {
     const { pid, window, auto } = options;
     if (auto && window && process.platform === 'win32') {
       this.input = options.input;
+      if (!this.input && (options.app === 'msedge' || options.app === 'chrome')) this.address = new AddressBar(window);
       let fallback: Assistance | undefined;
       const assistance = async () => auto === true ? fallback ??= (await import('./assist.js')).standalone() : auto;
       this.terminal = async (query, signal, submitted, focus) => {
@@ -226,7 +231,7 @@ export class LiveWindow implements Surface {
           if (frame.window !== target) throw new Changed('Another window opened.');
           if (!step) this.seen = frame;
           return frame;
-        }, await assistance(), step, this.seen, this.input === 'physical', window);
+        }, await assistance(), step, this.seen, this.input === 'physical', window, this.address);
       };
     }
     this.client.setNotificationHandler(ResourceUpdatedNotificationSchema, event => {
@@ -451,6 +456,7 @@ export class LiveWindow implements Surface {
         throw error;
       }
     }
+    this.address?.sent(step, seen);
   }
 
   private async capture(args: { window?: number; view?: number; actions?: Action[]; wait_for?: string; wait_ms?: number }, signal: AbortSignal): Promise<LiveFrame> {

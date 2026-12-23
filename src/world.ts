@@ -24,7 +24,7 @@ export interface Surface {
   /** How the view looks right now, without a new image for the model. */
   peek(signal: AbortSignal): Promise<Grid>;
   /** Prefer a real focus lease when background insertion is unreliable. */
-  preferFocus?(step: Input): boolean;
+  preferFocus?(step: Input, target?: Control): boolean;
   /** The driver selected a different surface in its last receipt. */
   readonly changedView?: boolean;
   /** Optional one-line echo verification; ordinary input is always independent. */

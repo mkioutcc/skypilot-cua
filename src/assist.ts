@@ -1,4 +1,6 @@
 import { setTimeout as delay } from 'node:timers/promises';
+import { AddressBlocked, type AddressBar } from './address.js';
+import { lineReader } from './ocr.js';
 import type { Input, Point } from './contract.js';
 import { dispatch, type Shell } from './desktop.js';
 import { Hand } from './hand.js';
@@ -16,7 +18,7 @@ export function standalone(): Assistance {
 
 /** Borrow focus for one step only. Never reinterpret window pixels as desktop pixels. */
 export async function borrow(pid: number, window: number, signal: AbortSignal, read: () => Promise<Frame>,
-  controls?: Assistance, step?: Input, seen?: Frame, physical = false, owner = window) {
+  controls?: Assistance, step?: Input, seen?: Frame, physical = false, owner = window, address?: AddressBar) {
   // Non-activating menus keep keyboard focus on their owner. Their screenshot
   // and hit-test coordinates still belong to the menu, never to its owner.
   const focus = owner !== window && nonActivating(window) ? owner : window;
@@ -25,8 +27,9 @@ export async function borrow(pid: number, window: number, signal: AbortSignal, r
     if (!step) return frame;
     if (owner !== window && !ownedBy(window, owner, pid)) throw new Changed('The popup closed or changed owners.');
     const target = step.kind === 'drag' ? step.path[0] : 'at' in step ? step.at : undefined;
+    const entry = seen && address?.entry(step, seen);
     if (!seen || !sameView(seen, frame) ||
-      (target && (!frame.grid.columns || targetMoved(seen.grid, frame.grid, target)))) {
+      (!entry && target && (!frame.grid.columns || targetMoved(seen.grid, frame.grid, target)))) {
       throw new Changed('The target changed while coming to the front.');
     }
     check();
@@ -47,7 +50,17 @@ export async function borrow(pid: number, window: number, signal: AbortSignal, r
         throw new Changed('The window moved or the drag path is covered. Check any partial input.');
       }
     };
+    if (entry && address) {
+      const at = entry.at && place(entry.at);
+      const reader = lineReader(signal);
+      if (!reader) throw new AddressBlocked('Address bar verification unavailable.');
+      try {
+        await address.write(entry, hand, check, signal, async () => (await reader.read({ window, pid, at }))[0]);
+      } finally { reader.close(); }
+      return;
+    }
     await dispatch(hand, step, place, signal, physical, guard);
+    address?.sent(step, seen);
   }, !!step && step.kind !== 'key' && step.kind !== 'hover');
 }
 

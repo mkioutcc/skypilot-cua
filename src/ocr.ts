@@ -52,11 +52,23 @@ if (!$line -or $line.Length -gt 4300) { throw 'unavailable' }
 return $line
 `;
 
-// One short-lived worker per terminal transaction. No network, files, clipboard,
+// One short-lived worker per readback transaction. No network, files, clipboard,
 // shell interpolation or evaluation.
 const reader = String.raw`
 $ErrorActionPreference='Stop'
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+function Address-Bar {
+  Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes,WindowsBase
+  $e = [Windows.Automation.AutomationElement]::FocusedElement
+  $info = $e.Current
+  if ($info.ProcessId -ne $request.pid -or $info.ClassName -ne 'OmniboxViewViews' -or
+      !$info.HasKeyboardFocus -or $info.IsPassword -or $info.IsOffscreen -or !$info.IsEnabled) { throw 'not focused' }
+  if ($request.at -and !$info.BoundingRectangle.Contains([double]$request.at[0], [double]$request.at[1])) { throw 'wrong target' }
+  $parent = $e
+  while (!$parent.Current.NativeWindowHandle) { $parent = [Windows.Automation.TreeWalker]::RawViewWalker.GetParent($parent) }
+  if ($parent.Current.NativeWindowHandle -ne $request.window) { throw 'wrong window' }
+  return $e.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).Current.Value
+}
 function Visible-Line {
 ${visibleLine}
 }
@@ -102,13 +114,13 @@ return $last
 while ($null -ne ($data=[Console]::ReadLine())) {
   try {
     $request=ConvertFrom-Json -InputObject $data
-    $lines=if ($request.window) { Visible-Line } else { Image-Lines }
+    $lines=if ($request.pid) { Address-Bar } elseif ($request.window) { Visible-Line } else { Image-Lines }
     [Console]::WriteLine((ConvertTo-Json -Compress -InputObject @($lines)))
   } catch { [Console]::WriteLine('[]') }
 }
 `;
 
-type Read = { window: number; focused?: boolean } | { image: string; full?: boolean; area?: number[] };
+type Read = { window: number; pid: number; at?: [number, number] } | { window: number; focused?: boolean } | { image: string; full?: boolean; area?: number[] };
 
 export function lineReader(signal: AbortSignal) {
   signal.throwIfAborted();

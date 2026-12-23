@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { z } from 'zod';
 import { AgentError, pidSchema, StepError, type App, type Targets, type WindowMatch } from './contract.js';
-import { diagnostics, isShell, nativeConsole, projectLookup, remoteTask, webRemote } from './terminal.js';
+import { diagnostics, isShell, nativeConsole, projectLookup, remoteTask, routingText, webRemote } from './terminal.js';
 import { Driver, LiveWindow, type WindowInfo } from './cua.js';
 import type { Surface, World } from './world.js';
 
@@ -62,7 +62,7 @@ const withoutQuotes = (goal: string) => goal.normalize('NFKC').replace(/「[^」
 
 /** Finds apps the goal names, in the order it names them. */
 export function namedApps(goal: string, windows: WindowInfo[]): App[] {
-  const text = withoutQuotes(goal);
+  const text = routingText(withoutQuotes(goal));
   const candidates = new Set([...families, ...windows.map(w => family(windowName(w))).filter(f => f.names[0])]);
   const unique = new Map(Array.from(candidates, f => [f.names[0], f]));
   const matches = Array.from(unique.values(), f => ({ app: f.names[0], index: Math.min(...f.names.map(name => position(text, name)).filter(i => i >= 0)) }))
@@ -395,7 +395,7 @@ export class WindowWorld implements World {
     let alias = base;
     for (let i = 2; this.views.has(alias); i++) alias = `${base}_${i}`;
     const input = nativeConsole(name) ? 'native' : isShell(name) || webRemote(source.title ?? '') ? 'physical' : undefined;
-    const view = new LiveWindow({ ...source, foreground: this.options.foreground, driver: this.apps?.driver,
+    const view = new LiveWindow({ ...source, app: name, foreground: this.options.foreground, driver: this.apps?.driver,
       auto: this.options.auto, input });
     await view.connect(signal);
     this.views.set(alias, view);

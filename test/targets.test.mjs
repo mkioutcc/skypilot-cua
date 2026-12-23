@@ -43,6 +43,51 @@ test('with several windows the named document wins, otherwise the one in front',
   assert.equal(pick({ app: 'Excel', title: '週報' }, '', books), undefined);
 });
 
+test('browser requests do not select prohibited tools or require a connected host', async () => {
+  const local = '請自己在瀏覽器新分頁開啟網頁版貪吃蛇（可用 https://www.google.com/fbx?fbx=snake_arcade ），看著畫面玩。不用程式碼、開發者工具或終端機。';
+  const explicit = '在本機使用 Microsoft Edge，不使用任何遠端主機或遠端工作階段。不用程式碼、開發者工具或終端機。確認得分。';
+  const sessions = [open(5, 'WindowsTerminal.exe', 'PowerShell'), open(8, 'chrome.exe', 'RDP — Production')];
+  assert.deepEqual(namedApps(local, sessions), []);
+  assert.deepEqual(namedApps(explicit, sessions), [{ app: 'msedge' }]);
+  for (const goal of [local, explicit, 'Use Edge without SSH or a remote host. Do not use a terminal.']) {
+    const rows = [];
+    const apps = new Apps({ windows: async () => [...rows], call: async name => {
+      assert.equal(name, 'launch_app');
+      rows.push(open(30, 'msedge.exe', 'New tab'));
+      return { structuredContent: { pid: 300 } };
+    } });
+    assert.equal((await apps.prepare({ app: 'Edge' }, goal, true, never)).window_id, 30);
+    assert.equal(rows.length, 1);
+  }
+});
+
+test('an excluded tool does not cancel the requested remote session', async () => {
+  const sessions = [open(5, 'WindowsTerminal.exe', 'PowerShell'), open(8, 'chrome.exe', 'RDP — Production')];
+  for (const goal of ['不用本機終端，改用瀏覽器中的終端', '用網頁 RDP，不用 SSH', '透過瀏覽器操作終端']) {
+    assert.deepEqual(namedApps(goal, sessions), [{ app: 'chrome', title: 'RDP — Production' }]);
+    await assert.rejects(new Apps({ windows: async () => [] }).prepare({ app: 'PowerShell' }, goal, true, never), /remote desktop/);
+  }
+});
+
+test('an RDP production terminal stays inside the connected desktop even when the caller names a shell', async () => {
+  const goal = '在 RDP 正式環境開啟終端機排查問題，不要使用本機 PowerShell。';
+  const local = open(1, 'WindowsTerminal.exe', 'PowerShell', 50);
+  const staging = open(2, 'mstsc.exe', 'api-test - Remote Desktop Connection');
+  for (const [app, title] of [['mstsc','api-prod - 遠端桌面連線'], ['msrdc','api-prod'], ['msedge','RDP — api-prod']]) {
+    const prod = open(3, app + '.exe', title);
+    const rows = [local, prod];
+    const apps = new Apps({ windows: async () => rows, call: async () => assert.fail('Must not launch a local app') });
+    const terminal = { app:'Terminal' };
+    assert.deepEqual(namedApps(goal, rows), [{app, title}]);
+    assert.equal(await apps.prepare(terminal, goal, true, never), prod);
+    rows.push(staging);
+    await assert.rejects(apps.prepare(terminal, goal, true, never), /remote desktop/);
+    assert.equal(await apps.prepare(terminal, goal + ' 使用 api-prod。', true, never), prod);
+    rows.splice(1);
+    await assert.rejects(apps.prepare(terminal, goal, true, never), /remote desktop/);
+  }
+});
+
 test('web RDP diagnostics never pick the local terminal or guess between two production sessions', () => {
   const sessions = [open(5, 'WindowsTerminal.exe', 'PowerShell'), open(8, 'chrome.exe', 'RDP — Production')];
   const goal = '在網頁 RDP 終端確認正式站狀態';
@@ -58,6 +103,7 @@ test('web RDP diagnostics never pick the local terminal or guess between two pro
 test('a project question can choose a shell without a special instruction or title', {skip:process.platform!=='win32'},()=>{
   assert.deepEqual(namedApps('幫我看看專案上傳資料夾最近有哪些檔案',[]),[{app:'powershell'}]);
   assert.deepEqual(namedApps('用 PowerShell 找專案程式碼',[]),[{app:'powershell'}]);
+  assert.deepEqual(namedApps('查看C:/work 內有哪些檔案',[]),[{app:'powershell'}]);
   const sessions=[open(4,'WindowsTerminal.exe','ops@api-prod:~'),open(6,'WindowsTerminal.exe','ops@dev:~')];
   assert.deepEqual(namedApps('在 SSH 的 api-prod 查程式碼',sessions),[{app:'windowsterminal',title:'ops@api-prod:~'}]);
   assert.deepEqual(namedApps('在正式站查上傳資料夾',[]),[]);

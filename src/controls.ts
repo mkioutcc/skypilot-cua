@@ -9,14 +9,14 @@ const snapshot = z.object({
   snapshot_id: z.string().optional(), ui_tree_revision: z.int().optional(),
   window_bounds: z.object({ x: z.number(), y: z.number(), width: z.number().positive(), height: z.number().positive() }),
   elements: z.array(z.object({ role: z.string(), label: z.string().nullish(), selected: z.boolean().nullish(),
-    element_token: z.string().optional(), value: z.unknown().optional(),
+    automation_id: z.string().optional(), element_token: z.string().optional(), value: z.unknown().optional(),
     enabled: z.boolean().optional(), actions: z.array(z.string()).optional(), frame: bounds.nullish(),
     is_password: z.boolean().optional(), password: z.boolean().optional(), offscreen: z.boolean().optional() })).max(250),
   observations: z.array(z.object({ role: z.string(), label: z.string().nullish() })).optional(),
 });
 
 const roles = new Set(['Button', 'CheckBox', 'RadioButton', 'ComboBox', 'Edit', 'TabItem', 'TreeItem', 'MenuItem', 'Hyperlink']);
-export type Control = { ref: string; role: string; label: string; selected?: boolean; selectable: boolean; rect: Rect };
+export type Control = { addressBar?: boolean; ref: string; role: string; label: string; selected?: boolean; selectable: boolean; rect: Rect };
 export type Controls = { app: string; title: string; width: number; height: number; items: Control[]; texts: string[] };
 export const center = (r: Rect): Point => [Math.floor(r.x + r.width / 2), Math.floor(r.y + r.height / 2)];
 export const contains = (r: Rect, [x, y]: Point) => x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height;
@@ -47,7 +47,9 @@ export function controls(raw: unknown, pid: number, window: number, view: number
         px >= o.frame.x && px < o.frame.x + o.frame.w && py >= o.frame.y && py < o.frame.y + o.frame.h)) continue;
     const selectable = ['TabItem','TreeItem'].includes(e.role) && typeof e.selected === 'boolean' &&
       e.actions?.length === 1 && e.actions[0] === 'select';
-    const item = { ref: `v${view}.${items.length + 1}`, role: e.role, label: e.label.trim(), rect, selected: e.selected ?? undefined, selectable };
+    const item: Control = { ref: `v${view}.${items.length + 1}`, role: e.role, label: e.label.trim(), rect, selected: e.selected ?? undefined, selectable };
+    // Candidate only. The focused native OmniboxViewViews must still verify it.
+    if (e.role === 'Edit' && e.automation_id === 'view_1017' && e.is_password === false) item.addressBar = true;
     items.push(item);
     if (e.role === 'Edit' && e.is_password === false && e.actions?.length === 1 && e.actions[0] === 'set_value' &&
         tree.ui_tree_revision !== undefined && e.element_token && /^s[0-9a-f]{8}:[0-9]+$/.test(e.element_token) &&
