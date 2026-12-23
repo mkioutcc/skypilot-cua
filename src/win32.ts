@@ -28,6 +28,9 @@ const SetForegroundWindow = user32.func('bool __stdcall SetForegroundWindow(intp
 const ShowWindow = user32.func('bool __stdcall ShowWindow(intptr_t window, int command)');
 const IsIconic = user32.func('bool __stdcall IsIconic(intptr_t window)');
 const IsWindow = user32.func('bool __stdcall IsWindow(intptr_t window)');
+const IsWindowEnabled = user32.func('bool __stdcall IsWindowEnabled(intptr_t window)');
+const IsWindowVisible = user32.func('bool __stdcall IsWindowVisible(intptr_t window)');
+const GetLastActivePopup = user32.func('intptr_t __stdcall GetLastActivePopup(intptr_t window)');
 const GetWindowRect = user32.func('bool __stdcall GetWindowRect(intptr_t window, _Out_ SkyRect *rect)');
 const GetWindowThreadProcessId = user32.func('uint32 __stdcall GetWindowThreadProcessId(intptr_t window, _Out_ uint32 *pid)');
 const SetThreadDpiAwarenessContext = user32.func('intptr_t __stdcall SetThreadDpiAwarenessContext(intptr_t context)');
@@ -162,6 +165,12 @@ export function identify(window: number) {
 
 export function belongsTo(window: number, pid: number) {
   return identify(window)?.pid === pid;
+}
+
+/** A single-window snapshot must not look through an owned popup or modal dialog. */
+export function standaloneWindow(window: number, pid: number) {
+  return belongsTo(window, pid) && IsWindowVisible(window) && IsWindowEnabled(window) &&
+    !IsIconic(window) && Number(GetLastActivePopup(window)) === window;
 }
 
 /** GW_OWNER follows top-level dialogs, unlike child control ancestry. */

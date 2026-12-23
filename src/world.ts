@@ -20,6 +20,8 @@ export type WindowTarget = { pid: number; window_id: number; app_name?: string }
 export interface Surface {
   readonly target?: WindowTarget;
   readonly primaryDisplay?: boolean;
+  /** First pixels are available, but the live change subscription still needs a read. */
+  readonly previewOnly?: boolean;
   /** What it returns is what the model plans on until the next call. */
   observe(signal: AbortSignal, settle?: boolean): Promise<Frame>;
   /** A bounded, local-only UIA read, when bound to one named background window. */

@@ -130,15 +130,16 @@ sealed class Trial : Form {
             if (mode == "duplicate") tabs.TabPages.Add("Overview");
             if (mode == "form" || mode.StartsWith("profile")) {
                 var page = tabs.TabPages[1];
-                var entry = new TextBox { AccessibleName = "City", UseSystemPasswordChar = mode == "profilePassword" };
+                var entry = new TextBox { AccessibleName = "City", UseSystemPasswordChar = mode.EndsWith("Password") };
                 entry.SetBounds(75, 95, 260, 36);
                 if (mode == "profilePrefilled") entry.Text = "Existing";
                 if (mode == "profileReject") entry.MaxLength = 3;
                 entry.TextChanged += delegate { Console.WriteLine("city " + entry.Text); };
                 page.Controls.Add(entry);
                 if (mode.StartsWith("profile")) {
-                    var second = new TextBox { AccessibleName = mode == "profileDuplicate" ? "City" : "District" };
+                    var second = new TextBox { AccessibleName = mode.EndsWith("Duplicate") ? "City" : "District" };
                     second.SetBounds(75, 165, 260, 36);
+                    if (mode == "profileVisibleOccupied") second.Text = "Existing";
                     second.TextChanged += delegate { Console.WriteLine("district " + second.Text); };
                     page.Controls.Add(second);
                     page.Controls.Add(new Label { Text = "City", Left = 75, Top = 66 });
@@ -153,6 +154,7 @@ sealed class Trial : Form {
             }
             tabs.TabPages[mode == "moved" ? 1 : 2].Controls.Add(result);
             result.Text = "Verified  " + code;
+            if (mode.StartsWith("profileVisible")) tabs.SelectedIndex = 1;
             tabs.Selecting += delegate(object sender, TabControlCancelEventArgs e) {
                 if (mode == "refuse" && e.TabPageIndex != 0) { Console.WriteLine("refused"); e.Cancel = true; }
             };
@@ -207,6 +209,8 @@ sealed class Trial : Form {
 
     [STAThread]
     static void Main() {
+        // The test runner reads UTF-8 even on a Windows host using a legacy code page.
+        Console.SetOut(new System.IO.StreamWriter(Console.OpenStandardOutput(), new System.Text.UTF8Encoding(false)) { AutoFlush = true });
         Application.EnableVisualStyles();
         Application.Run(new Trial());
     }

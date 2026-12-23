@@ -135,9 +135,13 @@ export class Session {
       signal.throwIfAborted();
       if (this.options.execute && this.options.computer) {
         this.computer = new Computer(this.options.computer, undefined, this.stage);
-        await this.computer.start(signal);
-      }
-      world = await arrive(signal);
+        // The tool catalogue and the visual window have independent driver sessions.
+        // Drain both before cleanup, including when just one connection fails.
+        const [catalogue, visual] = await Promise.allSettled([this.computer.start(signal), arrive(signal)]);
+        if (visual.status === 'rejected') throw visual.reason;
+        world = visual.value;
+        if (catalogue.status === 'rejected') throw catalogue.reason;
+      } else world = await arrive(signal);
       if (process.env.SKYPILOT_TRANSPORT === 'websocket') {
         const { ResponsesSocket } = await import('./socket.js');
         this.socket = new ResponsesSocket(this.model);
@@ -329,16 +333,21 @@ export class Session {
     let sampled = -Infinity;
     try {
       while (true) {
-        if (surface.waitForChange && mostlySame(last, seen.grid)) {
+        // Start the live watch while the model is reading the first snapshot.
+        const starting = surface.previewOnly;
+        if (!starting && surface.waitForChange && mostlySame(last, seen.grid)) {
           if (!await surface.waitForChange(1000, signal)) continue;
           const gap = 80 - (performance.now() - sampled);
           if (gap > 0) await delay(gap, undefined, { signal });
-        } else await delay(100, undefined, { signal });
+        } else if (!starting) await delay(100, undefined, { signal });
         sampled = performance.now();
         // Cancelling a packed MCP observation tears down the live watch on some
         // drivers. Drain an in-flight read before acting; only a hard stop cancels it.
         signal.throwIfAborted();
         const now = await surface.peek(lifetime);
+        // The first live read may finish after a fast reply. Even then, discard
+        // a plan for a different window or a substantially different layout.
+        if (starting && (surface.changedView || !mostlySame(seen.grid, now))) return true;
         if (!mostlySame(seen.grid, now) && mostlySame(last, now)) return !signal.aborted;
         last = now;
       }
@@ -362,6 +371,7 @@ export class Session {
     let editCandidate: { frame: Frame; at: Point } | undefined;
     let remaining: Condition[] = [];
     let task: ReturnType<typeof exactTask>;
+    let direct = false;
     let fromMemory = false;
     let selectedPage: Control | undefined;
     const filled: Extract<Condition, { field: string }>[] = [];
@@ -384,6 +394,12 @@ export class Session {
           task?.fields?.map(f => f.field));
       }
       if (task?.route && task.route.length <= maxTurns) remaining.push(...task.route);
+      else if (task?.fields && task.fields.length <= maxTurns && this.surface(world).fill &&
+          task.fields.every(f => editOf(unique(frame.controls, f.field, 'Edit'))?.matches(''))) {
+        // No navigation inference. Every named destination must already be visible and empty.
+        remaining.push(...task.fields);
+      }
+      direct = remaining.length > 0;
       this.stats.uiaMs += Math.round(performance.now() - start);
     }
     while (true) {
@@ -645,7 +661,7 @@ export class Session {
             }
             if (condition) {
               this.stats.flowSteps++;
-              if (task?.route && local) this.stats.directSteps++;
+              if (local && direct && task) this.stats.directSteps++;
             }
             if (step.kind === 'click' && resolved.item?.selectable && !resolved.item.selected) expected = resolved.item;
             if (plain && target?.toggle) toggle = target;

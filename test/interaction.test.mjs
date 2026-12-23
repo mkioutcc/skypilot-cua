@@ -98,6 +98,48 @@ test('multiple exact tab switches verify locally and reject a partially matching
   }
 });
 
+test('a local tab refusal cancels the rest even when the driver posted the click', windows, async t => {
+  await run(t, 'refuse', '依序切換到「Overview」、「Details」分頁。', () => ({ ask: 'Check the page' }),
+    (result, events, requests) => {
+      assert.equal(result.kind, 'blocked');
+      assert.deepEqual(events, ['refused']);
+      assert.equal(requests.length, 1);
+      assert.equal(result.metrics.localCompletions, 0);
+    });
+});
+
+test('only a complete request for unique visible empty fields skips the model', windows, async t => {
+  const goal = '在「City」欄位輸入「台北」，在「District」欄位輸入「北投」。';
+  for (const mode of ['', 'Password', 'Duplicate', 'Occupied', 'Submit']) {
+    const submit = mode === 'Submit';
+    await run(t, 'profileVisible' + mode, submit ? goal + '然後送出。' : goal, () => ({ ask: 'Check before writing' }),
+      (result, events, requests) => {
+        assert.equal(result.kind, mode ? 'blocked' : 'done', JSON.stringify(result));
+        assert.deepEqual(events, mode ? [] : ['city 台北', 'district 北投']);
+        assert.equal(requests.length, mode ? 1 : 0);
+        assert.equal(result.metrics.verifiedFields, mode ? 0 : 2);
+        assert.equal(result.metrics.foregroundLoans, 0);
+      });
+  }
+});
+
+test('switching from a snapshot to live updates never clicks a moved button', windows, async t => {
+  const home = await mkdtemp(join(tmpdir(), 'sky-moving-'));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  await withPanel(async ({ events, change }) => {
+    await withRouter(async (res, n, req) => {
+      if (n === 1) await change();
+      await stream(res, [n === 1 ? { click: ref(req, 'MINT') } : { ask: 'Check new layout' }]);
+    }, async env => {
+      const proc = await invoke(['run', '--app', 'SkyPilotFixture', '--max-turns', '3', 'Click MINT'], { ...env, SKYPILOT_HOME: home });
+      const result = JSON.parse(proc.output);
+      assert.equal(result.kind, 'blocked');
+      assert.equal(result.metrics.dispatched, 0);
+      assert.deepEqual(events.slice(1), ['changed']);
+    });
+  });
+});
+
 test('cursor moves already received together share one lease; no waiting for another delta', windows, async t => {
   const home=await mkdtemp(join(tmpdir(),'sky-chords-'));
   t.after(()=>rm(home,{recursive:true,force:true}));

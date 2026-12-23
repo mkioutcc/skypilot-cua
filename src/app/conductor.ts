@@ -191,14 +191,16 @@ export class Conductor {
     };
   }
 
-  private async arrive({ goal, apps: named, foreground: visible, backgroundOnly, plan }: Request, signal: AbortSignal, origin?: WindowTarget): Promise<World> {
+  private async arrive({ goal, apps: named, foreground: visible, backgroundOnly, plan, speaking }: Request, signal: AbortSignal, origin?: WindowTarget): Promise<World> {
     const auto = !plan && !backgroundOnly && { hand: this.hand, shield: this.body.shell.shield };
     const displays = this.eye.screens();
     const requestedDisplay = requestedScreen(goal, displays);
     let initial: WindowInfo | undefined;
     let destination;
     const current = auto && !named?.length && !requestedDisplay && refersToCurrent(goal) && origin;
-    if (current || (!plan && displays.length > 1 && (requestedDisplay || (auto && (visible || !named?.length))))) {
+    // A named background app can be found directly even on a single display.
+    const findNamed = auto && !visible && !named?.length && !speaking;
+    if (current || findNamed || (!plan && displays.length > 1 && (requestedDisplay || (auto && (visible || !named?.length))))) {
       try {
         const rows = await this.driver.windows(signal);
         if (requestedDisplay) destination = displayLaunch(goal, rows, displays, this.body.shell);

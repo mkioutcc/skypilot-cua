@@ -36,7 +36,7 @@ function tabs(goal: string, frame: Frame): Tab[] | undefined {
 }
 
 export function sameWindow(before: Frame, after: Frame) {
-  return !!before.controls && !!after.controls && before.controls.app === after.controls.app &&
+  return before.window === after.window && !!before.controls && !!after.controls && before.controls.app === after.controls.app &&
     before.controls.title === after.controls.title && !after.screen;
 }
 

@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { StepError } from './contract.js';
 import { editOf, unique, type Control } from './controls.js';
-import { literalFields } from './workflow.js';
+import { literalFields, sameWindow } from './workflow.js';
 import { readLines } from './ocr.js';
 import { identical, type Frame } from './view.js';
 
@@ -42,7 +42,7 @@ export function resolveCondition(step: Condition, frame: Frame) {
 
 export function selected(item: Control, before: Frame, after: Frame) {
   const match = unique(after.controls, item.label, item.role);
-  return before.controls?.app === after.controls?.app && before.controls?.title === after.controls?.title &&
+  return sameWindow(before, after) &&
     match?.selected && match.selectable && !identical(before.grid, after.grid);
 }
 

@@ -138,6 +138,14 @@ const live = z.object({
   requested: z.int(), attempted: z.int(), completed: z.int(), unattempted: z.int().default(0), missing_receipt: z.boolean().default(false),
 });
 const imageBlock = z.object({ type: z.literal('image'), data: z.string().min(1), mimeType: z.enum(['image/png', 'image/jpeg', 'image/webp']) });
+// Match the packed Windows preview's long edge. A size change still invalidates input.
+const previewLimit = 1024;
+const windowSnapshot = z.object({
+  pid: pidSchema, window_id: z.int(), coordinate_frame: z.literal('window'), screenshot_frame_valid: z.literal(true),
+  capture_id: z.string().min(1), screenshot_width: z.int().positive(), screenshot_height: z.int().positive(),
+  elements_complete: z.literal(true), truncated: z.literal(false),
+});
+const posted = z.object({ delivery: z.object({ mode: z.literal('background') }), effect: z.enum(['confirmed', 'unverifiable']) });
 
 type Action = Record<string, unknown>;
 const shortcuts: Record<string, string> = { 'ctrl+f': 'find', 'ctrl+a': 'select_all', 'ctrl+s': 'save', 'ctrl+z': 'undo' };
@@ -184,7 +192,8 @@ function translate(step: Input): Action[] {
 // Driver view numbers restart on every connection. Never resolve a ref from a
 // different app (or a previous request) against a coincidentally equal view number.
 let snapshotSerial = 0;
-type LiveFrame = Frame & { view: number; window: number };
+type WindowFrame = Frame & { window: number; view?: number };
+type LiveFrame = WindowFrame & { view: number };
 function capability(step: Input, target?: Control) {
   if (step.kind === 'key') return JSON.stringify([step.chord, ...step.following ?? []]);
   if (step.kind === 'type') return step.at ? 'point-entry' : 'insert';
@@ -213,7 +222,10 @@ export class LiveWindow implements Surface {
 
   counters() { return { ...this.totals }; }
   private current?: LiveFrame;
-  private seen?: LiveFrame;
+  private seen?: WindowFrame;
+  private liveStarted = false;
+
+  get previewOnly() { return !this.liveStarted && !!this.seen; }
 
   readonly assist?: Surface['assist'];
   private readonly input?: 'native' | 'physical';
@@ -336,23 +348,57 @@ export class LiveWindow implements Surface {
     }
   }
 
-  /** Start the bounded accessibility walk while Windows is producing pixels. The first
-   * capture may cost hundreds of milliseconds; an unavailable tree is never a blocker. */
-  private async tree(signal: AbortSignal) {
+  /** An unavailable accessibility tree must leave the live image path usable. */
+  private async windowState(signal: AbortSignal, pixels: boolean) {
     const { pid, window, foreground, driver } = this.options;
     if (foreground || !driver || !window || process.platform !== 'win32') return;
     const start = performance.now();
+    if (pixels) this.totals.captures++;
     try {
       const result = await driver.call('get_window_state', {
-        pid, window_id: window, include_screenshot: false, tree_format: 'elements', max_elements: 250, timeout_ms: 180,
+        pid, window_id: window, include_screenshot: pixels, ...(pixels && { max_image_dimension: previewLimit }),
+        tree_format: 'elements', max_elements: 250, timeout_ms: 180,
       }, signal, 320);
-      if (!result.isError) return result.structuredContent;
-    } catch { /* The image-only path also supports older drivers. */ }
+      if (!result.isError) return result;
+    } catch { signal.throwIfAborted(); }
     finally { this.totals.accessibilityMs += Math.round(performance.now() - start); }
   }
 
-  private project(frame: LiveFrame, tree: unknown) {
+  private async tree(signal: AbortSignal, matchSnapshot = false) {
+    // Windows reports the DWM border on a tree-only read, but the cropped
+    // rectangle with pixels. Repeat the same projection for a snapshot ref.
+    const result = await this.windowState(signal, matchSnapshot);
+    if (matchSnapshot && !windowSnapshot.safeParse(result?.structuredContent).success) return;
+    return result?.structuredContent;
+  }
+
+  private project(frame: WindowFrame, tree: unknown) {
     if (tree && frame.window === this.options.window) return controls(tree, this.options.pid, frame.window, ++snapshotSerial, frame);
+  }
+
+  /** A bounded HWND read can return pixels and UIA before a live stream starts.
+   * Never pass its capture id as a packed view, or reuse it for a later input. */
+  private async snapshot(signal: AbortSignal) {
+    const { driver, pid, window, foreground, launched, title } = this.options;
+    if (this.liveStarted || !driver || !window || foreground || launched || this.options.input || process.platform !== 'win32') return;
+    const { standaloneWindow } = await import('./win32.js');
+    if (!standaloneWindow(window, pid)) return;
+    const result = await this.windowState(signal, true);
+    if (!result || this.liveStarted) return;
+    const meta = windowSnapshot.safeParse(result.structuredContent).data;
+    if (!meta || meta.pid !== pid || meta.window_id !== window || !standaloneWindow(window, pid)) return;
+    try {
+      const image = z.array(z.unknown()).parse(result.content).map(b => imageBlock.safeParse(b).data).find(Boolean);
+      if (image?.mimeType !== 'image/png') return;
+      const decode = performance.now();
+      const grid = pngGrid(Buffer.from(image.data, 'base64'));
+      this.totals.decodeMs += Math.round(performance.now() - decode);
+      if (grid.size.width !== meta.screenshot_width || grid.size.height !== meta.screenshot_height) return;
+      const frame: WindowFrame = { ...grid.size, window, data: image.data, mimeType: image.mimeType, grid };
+      frame.controls = this.project(frame, result.structuredContent);
+      if (!frame.controls || (title && frame.controls.title !== title) || frame.controls.items.some(c => c.addressBar)) return;
+      return { frame, id: meta.capture_id };
+    } catch { /* Unsupported pixels: use the normal live observation. */ }
   }
 
   /** Hovering can cause Cua to select a passive tooltip as the new dialog.
@@ -402,7 +448,21 @@ export class LiveWindow implements Surface {
     }
   }
 
-  private async readFrame(signal: AbortSignal, settle: boolean) {
+  private async readFrame(signal: AbortSignal, settle: boolean): Promise<WindowFrame> {
+    let pending: Promise<unknown> | undefined;
+    if (!this.liveStarted) {
+      const attempt = this.snapshot(signal);
+      // Do not serialize a slow accessibility walk ahead of live capture.
+      // Only the initial read can race. A post-action observation must finish.
+      const preview = this.seen ? await attempt : await Promise.race([attempt, delay(160, 'slow' as const, { ref: false })]);
+      if (preview === 'slow') pending = attempt;
+      else if (preview) {
+        signal.throwIfAborted();
+        this.dirty = false;
+        this.seen = preview.frame;
+        return this.seen;
+      }
+    }
     const current = this.current;
     const answered = !!(settle && this.receiptVersion >= 0 && current && this.seen && current !== this.seen && current.grid.columns &&
       current.window === this.seen.window && !identical(this.seen.grid, current.grid));
@@ -427,8 +487,14 @@ export class LiveWindow implements Surface {
     };
     // Don't pair a pre-update tree with a frame we are still waiting for.
     const parallel = !settle || answered;
-    let [frame, tree] = await Promise.all([read(), parallel ? this.tree(signal) : undefined]);
-    if (!parallel || (answered && !identical(current.grid, frame.grid)) || (!current && !tree && this.totals.accessibilityMs >= 300)) {
+    // A snapshot and a tree share the driver's token namespace. Finish the
+    // outstanding read before asking for fresh tokens, with no third attempt.
+    const walk = pending ? pending.then(() => this.tree(signal)) : parallel ? this.tree(signal) : undefined;
+    const [pixels, state] = await Promise.allSettled([read(), walk]);
+    if (pixels.status === 'rejected') throw pixels.reason;
+    if (state.status === 'rejected') throw state.reason;
+    let frame = pixels.value, tree = state.value;
+    if (!parallel || (answered && !identical(current.grid, frame.grid)) || (!pending && !current && !tree && this.totals.accessibilityMs >= 300)) {
       tree = await this.tree(signal);
     }
     frame.controls = this.project(frame, tree);
@@ -519,15 +585,17 @@ export class LiveWindow implements Surface {
     const seen = this.seen;
     if (!driver || !window || !seen || seen.window !== window || !seen.controls?.items.includes(target) ||
         !editOf(target)?.matches('')) throw new Changed('The field is not an empty, writable text control.');
-    const [frame, tree] = await Promise.all([this.capture({}, signal), this.tree(signal)]);
-    const map = this.project(frame, tree);
+    await this.admit(window, signal);
+    const fresh = this.previewOnly ? await this.snapshot(signal) : undefined;
+    if (this.previewOnly && !fresh) throw new Changed('The field preview is no longer available. No text was sent.');
+    const [frame, tree] = fresh ? [fresh.frame, undefined] : await Promise.all([this.capture({}, signal), this.tree(signal, seen.view === undefined)]);
+    const map = fresh ? frame.controls : this.project(frame, tree);
     const current = unique(map, target.label, 'Edit');
     const edit = editOf(current);
     const at = center(target.rect);
-    if (!current || !edit?.matches('') || frame.window !== window || map?.title !== seen.controls.title ||
+    if (!current || !edit?.matches('') || !sameView(seen, frame) || map?.title !== seen.controls.title ||
         !sameControl(current, target) || center(current.rect).some((v, axis) => v !== at[axis]) ||
         targetMoved(seen.grid, frame.grid, at)) throw new Changed('The empty field changed. No text was sent.');
-    await this.admit(window, signal);
     signal.throwIfAborted();
     this.dirty = true;
     // From here the write may have reached the app. A rejection, timeout or absent
@@ -554,9 +622,30 @@ export class LiveWindow implements Surface {
     for (let i = 0; i < actions.length; i += 12) {
       await this.admit(seen.window, signal, step);
       const bound = i === 0 && target;
+      if (bound && bound.role === 'TabItem' && bound.selectable && bound.selected === false &&
+          step.kind === 'click' && !step.hold.length && this.previewOnly && this.options.driver) {
+        const fresh = await this.snapshot(signal);
+        const match = unique(fresh?.frame.controls, bound.label);
+        if (!fresh || !match?.selectable || !sameView(seen, fresh.frame) || !sameControl(match, bound) ||
+            fresh.frame.controls?.title !== seen.controls?.title || center(match.rect).some((v, axis) => v !== step.at[axis]) ||
+            targetMoved(seen.grid, fresh.frame.grid, step.at) || (learned && !identical(seen.grid, fresh.frame.grid))) {
+          throw new Changed('The tab changed before input. Inspect the new view.');
+        }
+        // SelectionPattern alone may miss an app event. Use the exact capture once;
+        // Session requires a changed image AND the named tab selected before continuing.
+        signal.throwIfAborted();
+        const result = await this.options.driver.call('click', {
+          pid: this.options.pid, window_id: seen.window, capture_id: fresh.id,
+          x: step.at[0], y: step.at[1], delivery_mode: 'background',
+        }, receipt).catch(() => { throw new NeedsDesktop('The tab click lost its receipt. Check the selected tab.'); });
+        if (result.isError || !posted.safeParse(result.structuredContent).success) {
+          throw new NeedsDesktop('The driver could not confirm tab delivery. Check the selected tab.');
+        }
+        return;
+      }
       const [now, tree] = await Promise.all([
         !learned && !bound && this.current && !this.dirty ? this.current : this.capture({}, signal),
-        bound ? this.tree(signal) : undefined,
+        bound ? this.tree(signal, seen.view === undefined) : undefined,
       ]);
       let handle;
       if (bound) {
@@ -606,6 +695,8 @@ export class LiveWindow implements Surface {
 
   private async capture(args: { window?: number; view?: number; actions?: Action[]; wait_for?: string; wait_ms?: number }, signal: AbortSignal): Promise<LiveFrame> {
     signal.throwIfAborted();
+    if (!this.liveStarted && this.options.window !== undefined) args = { window: this.options.window, ...args };
+    this.liveStarted = true;
     this.dirty = false;
     // A focus preflight or a peek is never the result of a later input.
     this.receiptVersion = -1;
