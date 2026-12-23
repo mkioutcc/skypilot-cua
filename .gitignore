@@ -5,3 +5,4 @@ dist/
 .audit/
 e2e-report/
 *.local.json
+.pi/
