@@ -7,7 +7,7 @@ import type { ModelConfig } from './config.js';
 import { AgentError, groupKeys, StepError } from './contract.js';
 
 export type Message = { role: 'user' | 'assistant'; text: string };
-export type Request = { instructions: string; talk: Message[]; image: { data: string; mimeType: string } };
+export type Request = { instructions: string; talk: Message[]; image?: { data: string; mimeType: string } };
 
 /** A failure that a new request may fix. */
 class Transient extends Error {
@@ -89,7 +89,7 @@ async function open(config: ModelConfig, request: Request, signal: AbortSignal, 
   const input = talk.map(({ role, text }, i) => ({
     role, content: [
       { type: role === 'user' ? 'input_text' : 'output_text', text },
-      ...(i === talk.length - 1 ? [{ type: 'input_image', image_url: `data:${image.mimeType};base64,${image.data}` }] : []),
+      ...(i === talk.length - 1 && image ? [{ type: 'input_image', image_url: `data:${image.mimeType};base64,${image.data}` }] : []),
     ],
   }));
   const payload = {

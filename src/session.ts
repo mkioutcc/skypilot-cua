@@ -1,6 +1,7 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import type { ModelConfig } from './config.js';
 import { AgentError, brief, isGuidance, isInput, parseStep, StepError, type Input, type Step } from './contract.js';
+import { Computer, computerAction, type ComputerHints } from './computer.js';
 import { think, type Message } from './model.js';
 import { parseFlow, parseReadback, readNumber, resolveCondition, selected, type Condition, type Readback } from './flow.js';
 import { describe, editOf, ground, unique, type Control } from './controls.js';
@@ -13,12 +14,12 @@ import { Timing } from './timing.js';
 import { Navigation } from './navigation.js';
 import { instructions } from './prompt.js';
 import { dragEffect, identical, mostlySame, sameView, type Frame } from './view.js';
-import { AddressBlocked } from './address.js';
+import { AddressBlocked, opensTab } from './address.js';
 import { Progress } from './progress.js';
 import { Changed, NeedsDesktop, Unsent, type Phase, type Stage, type Surface, type World } from './world.js';
 
 export type Limits = { maxTurns: number; timeoutMs: number };
-export type Options = Limits & { model: () => Promise<ModelConfig>; execute: boolean; instructions: string };
+export type Options = Limits & { computer?: ComputerHints; model: () => Promise<ModelConfig>; execute: boolean; instructions: string };
 
 type Outcome =
   | { kind: 'done'; answer: string; evidence: string }
@@ -45,6 +46,7 @@ export class Session {
   private active = '';
   private model?: ModelConfig;
   private socket?: ResponsesSocket;
+  private computer?: Computer;
   private turns = 0;
   private dispatched = 0;
   private modelMs = 0;
@@ -71,7 +73,8 @@ export class Session {
 
   status() {
     return { phase: this.phase, target: this.active, turns: this.turns, dispatched: this.dispatched,
-      ...this.stats, ...this.timing.status(), borrowingFocus: this.borrowing, modelMs: Math.round(this.modelMs), elapsedMs: Math.round(performance.now() - this.start) };
+      ...this.stats, cuaCalls: this.computer?.calls ?? 0, captures: this.stats.captures + (this.computer?.captures ?? 0),
+      ...this.timing.status(), borrowingFocus: this.borrowing, modelMs: Math.round(this.modelMs), elapsedMs: Math.round(performance.now() - this.start) };
   }
 
   stop() {
@@ -122,14 +125,19 @@ export class Session {
     let outcome: Outcome | { kind: 'stopped' | 'failed'; reason: string };
     try {
       this.enter('starting');
-      const [model, arrived] = await Promise.all([this.options.model(), arrive(signal).then(ready => world = ready)]);
-      this.model = model;
+      this.model = await this.options.model();
+      signal.throwIfAborted();
+      if (this.options.execute && this.options.computer) {
+        this.computer = new Computer(this.options.computer);
+        await this.computer.start(signal);
+      }
+      world = await arrive(signal);
       if (process.env.SKYPILOT_TRANSPORT === 'websocket') {
         const { ResponsesSocket } = await import('./socket.js');
-        this.socket = new ResponsesSocket(model);
+        this.socket = new ResponsesSocket(this.model);
         void this.socket.preconnect(signal);
       }
-      outcome = await this.loop(arrived, signal);
+      outcome = await this.loop(world, signal);
       signal.throwIfAborted();
     } catch (error) {
       if (signal.aborted) outcome = { kind: 'stopped', reason: timeout.aborted ? 'Time budget exhausted. Check any input already sent.' : 'Stopped. Check any input already sent.' };
@@ -137,6 +145,7 @@ export class Session {
       else outcome = { kind: 'failed', reason: error instanceof AgentError ? error.message : `Unexpected problem: ${error instanceof Error ? error.message : 'unknown'}` };
     }
     this.socket?.close();
+    await this.computer?.close().catch(() => {});
     this.enter('closing');
     if (this.navigation?.finish(outcome.kind === 'done' && !!outcome.evidence && !this.corrections.length,
         !!this.stats.localCompletions && !!this.stats.verifiedFields)) this.stats.learnedRoutes++;
@@ -155,6 +164,7 @@ export class Session {
   }
 
   private surface(world: World): Surface {
+    if (this.active === '@cua' && this.computer) return this.computer;
     const found = world.views.get(this.active);
     if (!found) throw new AgentError('The current view is gone.');
     return found;
@@ -255,14 +265,17 @@ export class Session {
     const others = Array.from(world.views.keys()).filter(name => name !== this.active);
     const size = lens ?? frame;
     const image = lens?.image ?? frame;
-    const now = `[View: ${this.active}, ${size.width}×${size.height}.${others.length ? ` Other views: ${others.join(', ')}.` : ''}]` +
+    const native = this.active === '@cua' && this.computer;
+    const now = native ? native.observation + (others.length ? '\n[Visual views: ' + others.join(', ') + ']' : '') : `[View: ${this.active}, ${size.width}×${size.height}.${others.length ? ` Other views: ${others.join(', ')}.` : ''}]` +
+      (this.surface(world).freshTab ? '\n[This browser was just opened with one empty new tab. Use it now. Type the URL here, not Ctrl+T or the plus button.]' : '') +
       (lens ? ' ' + lens.describe : '') + describe(frame.controls, this.words.text, lens?.preview) +
       (this.navigation && !this.dispatched ? '\nFor a previously learned named tab/tree destination, {"navigate":"exact name from request"} may follow a verified local route.' : '');
-    const talk = context(this.talk, this.words.final ? this.words.text : '', this.corrections, this.reports, now);
+    const talk = context(this.talk, this.words.final ? this.words.text : '', this.corrections, this.reports, now + (this.computer?.context ?? ''));
     if (!this.model) throw new AgentError('No model is set up.');
-    const rules = instructions(world, this.options.instructions, Boolean(frame.screen), !!frame.controls?.items.length) +
+    const rules = (this.computer ? this.computer.instructions + '\n' : '') +
+      instructions(world, this.options.instructions, Boolean(frame.screen), !this.computer && !!frame.controls?.items.length, !!native) +
       (this.surface(world).terminal && !frame.screen && diagnostics(this.words.text, frame.controls?.app ?? this.active) ? terminalHint : '');
-    return think(this.model, { instructions: rules, talk, image }, signal,
+    return think(this.model, { instructions: rules, talk, image: image.data ? image : undefined }, signal,
       this.timing.record(this.turns, Buffer.byteLength(image.data, 'base64')), this.socket,
       this.options.execute && world.kind === 'window' && !frame.screen);
   }
@@ -316,7 +329,7 @@ export class Session {
   }
 
   private async loop(world: World, signal: AbortSignal): Promise<Outcome> {
-    this.active = world.views.keys().next().value ?? '';
+    this.active = world.views.keys().next().value ?? '@cua';
     let told = '';
     let toldAll = false;
     let delivered = 0;
@@ -413,7 +426,8 @@ export class Session {
       this.stats.lensMs += Math.round(performance.now() - encoding);
       if (lens) this.stats.focusedFrames++;
       this.enter(local ? 'acting' : 'thinking');
-      const watching = !local && final && renewed < 2 ? this.outdated(world, seen, AbortSignal.any([turn, begun.signal]), signal).then(late => { if (late) stale.abort(); }) : undefined;
+      let nativeStep = false;
+      const watching = this.active !== '@cua' && !local && final && renewed < 2 ? this.outdated(world, seen, AbortSignal.any([turn, begun.signal]), signal).then(late => { if (late) stale.abort(); }) : undefined;
       try {
         const source = reuse ? [reuse] : continuation ? [{}] : this.reply(world, seen, turn, lens);
         for await (const raw of source) {
@@ -425,6 +439,33 @@ export class Session {
           // A stroke has its own readback. A later, non-drag operation needs
           // the new view and its own references before it can be planned.
           if (checkpoint && !(raw && typeof raw === 'object' && 'drag' in raw)) break;
+          const command = computerAction(raw);
+          if (nativeStep && !command) break;
+          if (command) {
+            if (!this.computer) throw new StepError('Native tools are not available in this restricted session. Use the scoped visual view.');
+            if (!final || acted) break;
+            this.navigation?.cancel(false);
+            remaining = [];
+            task = undefined;
+            progress.clear();
+            this.timing.mark('validStepMs');
+            this.enter('acting');
+            written.push(brief('cua' in command ? {cua:command.cua} : command));
+            const started = performance.now();
+            turn.throwIfAborted();
+            // A correction discards the unsent tail, not the receipt of an action in flight.
+            const receipt = await this.computer.execute(command, signal, turn);
+            this.stats.inputMs += Math.round(performance.now() - started);
+            if (receipt.dispatched) {
+              this.stats.firstActionMs ??= Math.round(started - this.start);
+              this.dispatched++;
+            }
+            this.active = '@cua';
+            nativeStep = true;
+            if (!receipt.more || turn.aborted) break;
+            this.enter('thinking');
+            continue;
+          }
           const query = parseQuery(raw);
           if (query) {
             progress.clear();
@@ -496,6 +537,10 @@ export class Session {
             if (!this.options.execute) {
               plan.push(step);
               continue;
+            }
+            if (this.surface(world).freshTab && opensTab(step, seen)) {
+              fact = 'The launch already supplied the requested empty new tab. No extra tab or later steps were sent. Use this tab for the URL.';
+              break;
             }
             if (!local) this.timing.mark('firstInputMs');
             if (condition && 'field' in condition) writing = resolved.item;
@@ -580,7 +625,7 @@ export class Session {
         this.navigation?.cancel(!revision.aborted);
         signal.throwIfAborted();
         if (stale.signal.aborted) this.turns--;
-        else if (revision.aborted) fact = acted ? 'New words from the user. Your remaining steps were not sent.' : '';
+        else if (revision.aborted && !(error instanceof AgentError)) fact = acted ? 'New words from the user. Your remaining steps were not sent.' : '';
         else if (error instanceof AddressBlocked) return { kind: 'blocked', reason: error.message };
         else if (error instanceof Changed) {
           interrupted = true;
@@ -594,7 +639,8 @@ export class Session {
             ' Remaining actions cancelled. Inspect the new view before choosing another action.';
         } else if (error instanceof StepError) {
           if (++confused > 3) throw new AgentError(`The model could not continue: ${error.message}`);
-          fact = `${error.message}${acted ? ' The steps before it were sent.' : ' Nothing was sent.'}`;
+          fact = error.message + (nativeStep ? ' Inspect the earlier Cua receipts. Do not replay them.' :
+            acted ? ' The steps before it were sent.' : ' Nothing was sent.');
         } else throw error;
         const last = steps.at(-1);
         if (interrupted && last?.kind === 'drag') {
@@ -612,6 +658,13 @@ export class Session {
         continue;
       }
       renewed = 0;
+      if (nativeStep) {
+        if (fact) this.tell('user', '[' + fact + ']');
+        frame = await see();
+        unconfirmed = [];
+        still = 0;
+        continue;
+      }
       if (plan.length) return { kind: 'planned', actions: plan };
       // A question written together with steps is often answered by what those steps show.
       if (finish?.kind === 'ask' && final && !acted && !revision.aborted) {
@@ -729,6 +782,10 @@ export class Session {
         if (repeated >= 4 && steps.some(s => s.kind !== 'switch')) return { kind: 'blocked', reason: 'The same actions and views keep recurring without confirmed progress.' };
       }
       if (finish?.kind === 'done') {
+        if (this.active === '@cua' && !this.computer?.observed) {
+          this.tell('user', '[No successful observation yet. Inspect the target before reporting success or explain what is missing with ask.]');
+          continue;
+        }
         if (pendingDrag) {
           if (++unsupportedClaims >= 2) return { kind: 'blocked', reason: 'No visible result at the drag target. The requested change is unconfirmed.' };
           this.tell('user', '[No visible result at the drag target. A pointer or toolbar change is insufficient evidence. Inspect the image, try a different strategy, or report the unresolved step with ask.]');

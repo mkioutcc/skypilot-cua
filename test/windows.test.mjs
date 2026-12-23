@@ -118,6 +118,24 @@ test('a pinned process cannot be redirected by a request', windows, async () => 
   });
 });
 
+test('plan, fixed PID and background-only cannot escape through native JSON actions', windows, async () => {
+  await withPanel(async ({ pid, events }) => {
+    for (const args of [['--plan'], ['--pid', String(pid), '--execute'], ['--background'], []]) {
+      await withRouter((res,n) => json(res,n===1 ? [{cua:'get_screen_size'}] : [{ask:'Restricted'}]), async (env,requests) => {
+        await withMcp(args,env,async (_,call) => {
+          const target = args.includes('--pid') ? {} : {apps:[{app:'SkyPilotFixture'}]};
+          const result = (await call('desktop_run',{goal:'Read the test panel',...target,...(!args.length ? {foreground:false} : {})})).structuredContent;
+          assert.equal(result.kind,'blocked',result.reason);
+          assert.equal(result.metrics.cuaCalls,0);
+          assert.doesNotMatch(requests[0].instructions,/Available tools:/);
+          assert.match(told(requests[1]),/restricted session/);
+          assert.equal(clicks(events).length,0);
+        });
+      });
+    }
+  });
+});
+
 test('planning sends no input, by PID or by app name and title', windows, async () => {
   await withPanel(async ({ pid, mint, events }) => {
     await withRouter(res => json(res, click(mint)), async (env, requests) => {

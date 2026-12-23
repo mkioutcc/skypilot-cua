@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { AddressBar, AddressBlocked } from '../dist/address.js';
+import { AddressBar, AddressBlocked, opensTab } from '../dist/address.js';
 import { parseStep } from '../dist/contract.js';
 import { Changed } from '../dist/world.js';
 
@@ -22,6 +22,24 @@ function browser() {
   };
   return {bar, events, send};
 }
+
+test('only a new launch may supply the requested tab; a draft arriving before input is protected', async () => {
+  const tab = {role:'TabItem',label:'新分頁',selected:true};
+  const plus = {role:'Button',label:'新分頁',rect:{x:250,y:0,width:32,height:32}};
+  const empty = {...frame, controls:{blankTab:true,items:[...frame.controls.items, tab, plus]}};
+  const launched = new AddressBar(frame.window, true);
+  assert.equal(new AddressBar(frame.window).freshTab(empty), false);
+  assert.equal(launched.freshTab(frame), false);
+  assert.equal(launched.freshTab(empty), true);
+  assert.ok(opensTab(step({key:'ctrl+t'}),empty));
+  assert.ok(opensTab(step({click:[265,16]}),empty));
+  assert.ok(!opensTab(step({click:[300,150]}),empty));
+  const events = [];
+  const hand = {checkKeyboard() {}, async key(chord) { events.push(chord.key); }, async type(text) { events.push(text); }};
+  const entry = launched.entry(step({type:url+'\n'}), empty);
+  await assert.rejects(launched.write(entry,hand,()=>{},AbortSignal.timeout(1000),async ()=>'user draft'), AddressBlocked);
+  assert.deepEqual(events,['l']);
+});
 
 test('check the entire address before Enter, even when only a prefix is initially visible', async () => {
   const {bar, events, send} = browser();

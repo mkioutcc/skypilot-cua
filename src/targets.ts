@@ -5,6 +5,7 @@ import { z } from 'zod';
 import { AgentError, pidSchema, StepError, type App, type Targets, type WindowMatch } from './contract.js';
 import { diagnostics, isShell, nativeConsole, projectLookup, remoteTask, routingText, webRemote } from './terminal.js';
 import { Driver, LiveWindow, type WindowInfo } from './cua.js';
+import { findPage } from './page.js';
 import type { Surface, World } from './world.js';
 
 type Family = { names: [string, ...string[]]; start?: Record<string, unknown> };
@@ -29,6 +30,7 @@ const families: Family[] = [
 
 const normalize = (text: string) => text.normalize('NFKC').trim().toLowerCase();
 const appName = (text: string) => normalize(text).replace(/\.(exe|app)$/u, '').replace(/\s+/gu, ' ');
+const productKey = (text: string) => appName(text).replace(/[\s()_.-]+/gu, '');
 const familyOf = (name: string) => families.find(f => f.names.includes(name));
 
 /** Accepts "Paint", "小畫家", "mspaint.exe" and mixtures such as "Paint 小畫家". */
@@ -138,9 +140,6 @@ export const wantsNew = (goal: string, app: string) => {
   return family(app).names.some(name => new RegExp(`(?:新的?|new)\\s*(?:視窗的?|window of)?\\s*(?:microsoft\\s*)?${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`, 'iu').test(text));
 };
 
-/** Location questions need a read-only screen for marks, not permission to move the mouse. */
-export const needsScreen = (goal: string) => /哪裡|哪里|怎麼|怎么|如何|指給|指出|圈出|標出|教我|\b(?:where|how|show me|point out|circle)\b/iu.test(withoutQuotes(goal));
-
 type OpenOptions = WindowMatch & { goal: string; fresh: boolean; launch: boolean; initial?: boolean };
 type Binding = { pid: number; window: number; owner: string; prepared: boolean };
 const identity = (w: WindowInfo) => w.pid + ':' + w.window_id;
@@ -158,6 +157,7 @@ const launches = new WeakMap<Driver, Launches>();
 
 /** The apps of one task. */
 export class Apps {
+  readonly launched = new WeakSet<WindowInfo>();
   private readonly bindings = new Map<string, Binding>();
   private readonly launches: Launches;
 
@@ -244,10 +244,38 @@ export class Apps {
     const byPid = new Map(windows.filter(w => !/^applicationframehost/i.test(w.app_name)).map(w => [w.pid, w]));
     const matches = new Set<string>();
     for (const [pid,w] of byPid) {
-      if (productNames(pid).some(name => appName(name) === key)) matches.add(windowName(w));
+      if (productNames(pid).some(name => productKey(name) === productKey(key))) matches.add(windowName(w));
     }
     if (matches.size > 1) throw new StepError('More than one program matches this product. Use its executable name.');
     return matches.values().next().value ?? app;
+  }
+
+  /** Resolve product names as reported by installed executables, not a browser list. */
+  async named(goal: string, signal: AbortSignal) {
+    const windows = await this.driver.windows(signal);
+    const known = namedApps(goal, windows);
+    if (known.length || process.platform !== 'win32' || remoteTask(goal)) return known;
+    const { productNames } = await import('./win32.js');
+    const text = routingText(withoutQuotes(goal)).replace(/https?:\/\/\S+/giu,' ');
+    const names = new Set<string>();
+    for (const w of windows) {
+      if (productNames(w.pid).some(product => {
+        const key = productKey(product);
+        return key.length >= 4 && (position(text, product) >= 0 || position(text, key) >= 0 ||
+          position(text, appName(product).replace(/[()]/gu, '')) >= 0);
+      })) names.add(windowName(w));
+    }
+    return [...names].map(app => ({app}));
+  }
+
+  async page(url: string, wanted: App | undefined, signal: AbortSignal, beforeSelect?: () => Promise<void>) {
+    let rows = await this.driver.windows(signal);
+    if (wanted) {
+      const name = await this.resolveName(wanted.app, rows);
+      rows = rows.filter(w => matchesApp(name, w) && (!wanted.title || normalize(w.title).includes(normalize(wanted.title))));
+    }
+    const row = await findPage(this.driver, rows, url, signal, wanted && beforeSelect);
+    return this.bind(windowName(row), row);
   }
 
   private async select(app: string, options: OpenOptions, signal: AbortSignal): Promise<WindowInfo> {
@@ -303,6 +331,7 @@ export class Apps {
     signal.throwIfAborted();
     this.launches.pending.add(key);
     const row = await this.start(app, key, local, options.goal, before, signal);
+    this.launched.add(row);
     this.bind(key, row, !!options.initial);
     if (!matchesApp(app, row)) this.launches.hosts.set(key, { ...this.bindings.get(key)!, prepared: false });
     return row;
@@ -345,6 +374,26 @@ export class WindowWorld implements World {
 
   private constructor(private readonly apps: Apps | undefined, private readonly goal: string, private readonly options: WindowOptions) {}
 
+  /** Optional hints can supply a first image, not permission to launch a
+   * missing application or a reason to fail before the agent can decide. */
+  static async start(apps: Apps, goal: string, hints: App[], options: WindowOptions, signal: AbortSignal) {
+    const world = new WindowWorld(apps, goal, options);
+    try {
+      for (const hint of hints) {
+        const row = await apps.show(hint.app, {title:hint.title, goal, fresh:false, launch:false, existing:true}, signal);
+        await world.add(row, signal);
+      }
+      if (world.views.size > 1) await world.select(world.views.keys().next().value!, signal);
+      return world;
+    } catch (error) {
+      await world.close();
+      signal.throwIfAborted();
+      if (!(error instanceof AgentError || error instanceof StepError)) throw error;
+      if (hints.some(h => h.title)) throw new AgentError(error.message);
+      return new WindowWorld(apps, goal, options);
+    }
+  }
+
   static async forApps(apps: Apps, goal: string, requested: App[], options: WindowOptions, signal: AbortSignal) {
     const world = new WindowWorld(apps, goal, options);
     try {
@@ -372,13 +421,13 @@ export class WindowWorld implements World {
     }
   }
 
-  private async add({ app_name, pid, window_id: window, minimized, title }: WindowInfo, signal: AbortSignal) {
+  private async add(row: WindowInfo, signal: AbortSignal) {
+    const { app_name, pid, window_id: window, minimized, title } = row;
     if (minimized && this.options.wake) {
       this.options.wake(window);
       await delay(350, undefined, { signal });
     }
-    const alias = await this.connect(appName(app_name), { pid, window, title }, signal);
-    return alias;
+    return this.connect(appName(app_name), { pid, window, title, launched: this.apps?.launched.has(row) }, signal);
   }
 
   async select(alias: string, signal: AbortSignal) {
@@ -388,14 +437,14 @@ export class WindowWorld implements World {
     await this.add(row, signal);
   }
 
-  private async connect(name: string, source: { pid: number; window?: number; title?: string }, signal: AbortSignal) {
+  private async connect(name: string, source: { pid: number; window?: number; title?: string; launched?: boolean }, signal: AbortSignal) {
     for (const [alias, known] of this.sources) if (known.pid === source.pid && known.window !== undefined && known.window === source.window) return alias;
     const safe = name.replace(/[^a-zA-Z0-9_-]+/g, '_').slice(0, 26);
     const base = /^[a-zA-Z]/.test(safe) ? safe : 'app';
     let alias = base;
     for (let i = 2; this.views.has(alias); i++) alias = `${base}_${i}`;
     const input = nativeConsole(name) ? 'native' : isShell(name) || webRemote(source.title ?? '') ? 'physical' : undefined;
-    const view = new LiveWindow({ ...source, app: name, foreground: this.options.foreground, driver: this.apps?.driver,
+    const view = new LiveWindow({ ...source, foreground: this.options.foreground, driver: this.apps?.driver,
       auto: this.options.auto, input });
     await view.connect(signal);
     this.views.set(alias, view);

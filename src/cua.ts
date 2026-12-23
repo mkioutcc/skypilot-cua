@@ -8,7 +8,7 @@ import { imageSize } from 'image-size';
 import { z } from 'zod';
 import { AgentError, pidSchema, type Input, type Point } from './contract.js';
 import { setTimeout as delay } from 'node:timers/promises';
-import { center, controls, editOf, sameControl, unique, type Control } from './controls.js';
+import { center, clickHandle, controls, editOf, sameControl, unique, type Control } from './controls.js';
 import { navigationMap } from './navigation.js';
 import { version } from './version.js';
 import { identical, pngGrid, sameView, targetMoved, type Frame } from './view.js';
@@ -75,6 +75,19 @@ export class Driver {
     return this.client;
   }
 
+  async tools(signal: AbortSignal) {
+    signal.throwIfAborted();
+    const client = await this.connected();
+    const tools = [];
+    let cursor: string | undefined;
+    do {
+      const page = await client.listTools({ cursor }, { signal, timeout: 10000 });
+      tools.push(...page.tools);
+      cursor = page.nextCursor;
+    } while (cursor);
+    return tools;
+  }
+
   async call(name: string, args: Record<string, unknown>, signal: AbortSignal, timeout = 8000) {
     signal.throwIfAborted();
     const client = await this.connected();
@@ -83,6 +96,20 @@ export class Driver {
     } catch (error) {
       signal.throwIfAborted();
       throw new AgentError(`Cua Driver did not answer (${name}).`, { cause: error });
+    }
+  }
+
+  async clickElement(pid: number, window_id: number, handle: {token:string;revision:number}, signal: AbortSignal) {
+    const result = await this.call('run_steps', {
+      pid, window_id, delivery_mode:'background', foreground_fallback:false,
+      steps:[{tool:'click',args:{element_token:handle.token,ui_tree_revision:handle.revision}}], observe:{},
+    }, signal).catch(() => {
+      signal.throwIfAborted();
+      throw new NeedsDesktop('The element action lost its receipt. Check the selected window.');
+    });
+    const ack = z.object({ok:z.literal(true),executed:z.literal(1)});
+    if (result.isError || !ack.safeParse(result.structuredContent).success) {
+      throw new NeedsDesktop('The element action was not confirmed. Do not repeat the click.');
     }
   }
 
@@ -159,9 +186,12 @@ let snapshotSerial = 0;
 type LiveFrame = Frame & { view: number; window: number };
 const channel = (step: Input) => step.kind === 'key' || step.kind === 'type' ? 'keyboard' : 'pointer';
 
+class CaptureLost extends NeedsDesktop {}
+
 /** One app window, controlled in the background through Cua's live view. */
 export class LiveWindow implements Surface {
-  private readonly client = new Client({ name: 'skypilot-cua', version });
+  private client = this.createClient();
+  private reconnected = false;
   private dirty = false;
   private readonly watchers = new Set<() => void>();
   private readonly totals = { captures: 0, reusedFrames: 0, accessibilityMs: 0, decodeMs: 0 };
@@ -177,21 +207,21 @@ export class LiveWindow implements Surface {
 
   readonly assist?: Surface['assist'];
   private readonly input?: 'native' | 'physical';
-  private readonly address?: AddressBar;
+  private address?: AddressBar;
   preferFocus(step: Input, target?: Control) {
     if (this.seen && this.address?.entry(step, this.seen)) return true;
     if (target) return false;
     return !!this.input || this.unreliable.has(channel(step)) ||
       (channel(step) === 'keyboard' && this.seen?.window !== this.options.window);
   }
+  get freshTab() { return !!this.seen && !!this.address?.freshTab(this.seen); }
   get changedView() { return !!this.current && !!this.seen && !sameView(this.current, this.seen); }
   readonly terminal?: Surface['terminal'];
 
-  constructor(private readonly options: { pid: number; window?: number; app?: string; title?: string; foreground?: boolean; driver?: Driver; auto?: boolean | Assistance; input?: 'native' | 'physical' }) {
+  constructor(private readonly options: { pid: number; window?: number; title?: string; launched?: boolean; foreground?: boolean; driver?: Driver; auto?: boolean | Assistance; input?: 'native' | 'physical' }) {
     const { pid, window, auto } = options;
     if (auto && window && process.platform === 'win32') {
       this.input = options.input;
-      if (!this.input && (options.app === 'msedge' || options.app === 'chrome')) this.address = new AddressBar(window);
       let fallback: Assistance | undefined;
       const assistance = async () => auto === true ? fallback ??= (await import('./assist.js')).standalone() : auto;
       this.terminal = async (query, signal, submitted, focus) => {
@@ -234,13 +264,18 @@ export class LiveWindow implements Surface {
         }, await assistance(), step, this.seen, this.input === 'physical', window, this.address);
       };
     }
-    this.client.setNotificationHandler(ResourceUpdatedNotificationSchema, event => {
+  }
+
+  private createClient() {
+    const client = new Client({ name: 'skypilot-cua', version });
+    client.setNotificationHandler(ResourceUpdatedNotificationSchema, event => {
       if (event.params.uri === preview.uri) {
         this.dirty = true;
         this.updates++;
         for (const notify of this.watchers) notify();
       }
     });
+    return client;
   }
 
   async connect(signal: AbortSignal) {
@@ -300,6 +335,26 @@ export class LiveWindow implements Surface {
   }
 
   async observe(signal: AbortSignal, settle = false) {
+    try { return await this.readFrame(signal, settle); }
+    catch (error) {
+      const { driver, pid, window } = this.options;
+      if (!(error instanceof CaptureLost) || this.reconnected || !driver || !window) throw error;
+      const row = (await driver.windows(signal, { pid })).find(w => w.pid === pid && w.window_id === window);
+      if (!row) throw new AgentError('The selected window closed or is no longer available. No other window was substituted. Check any input already sent.');
+      if (row.minimized) throw new AgentError('The selected window was minimized. Restore it and check any input already sent.');
+      // A new live connection has a new view namespace. Recover only an observation,
+      // never an input receipt, and start by explicitly selecting the original HWND.
+      this.reconnected = true;
+      await this.client.close().catch(() => {});
+      this.client = this.createClient();
+      this.current = undefined;
+      this.receiptVersion = -1;
+      await this.connect(signal);
+      return this.readFrame(signal, false);
+    }
+  }
+
+  private async readFrame(signal: AbortSignal, settle: boolean) {
     const current = this.current;
     const answered = !!(settle && this.receiptVersion >= 0 && current && this.seen && current !== this.seen && current.grid.columns &&
       current.window === this.seen.window && !identical(this.seen.grid, current.grid));
@@ -329,15 +384,30 @@ export class LiveWindow implements Surface {
       tree = await this.tree(signal);
     }
     frame.controls = this.project(frame, tree);
+    // Chrome can report a complete tree for the window frame before its tab
+    // document exists. Refresh pixels and UIA together before planning Ctrl+T.
+    if (!this.seen && this.options.launched && this.assist && !this.input && frame.controls?.items.some(c => c.role === 'TabItem')) {
+      for (const ms of [80, 160, 320, 480]) {
+        if (frame.controls?.blankTab !== undefined || frame.window !== this.options.window) break;
+        await delay(ms, undefined, { signal });
+        [frame, tree] = await Promise.all([this.capture({}, signal), this.tree(signal)]);
+        frame.controls = this.project(frame, tree);
+      }
+    }
     if (frame === current) {
       const changedSelection = frame.controls?.items.some(c => c.selectable && c.selected &&
         this.seen?.controls?.items.some(old => old.selectable && !old.selected && old.role === c.role && old.label === c.label));
       if (this.dirty && (!changedSelection || this.receiptVersion !== this.updates)) {
         frame = await this.capture({}, signal);
-        frame.controls = this.project(frame, await this.tree(signal));
+        tree = await this.tree(signal);
+        frame.controls = this.project(frame, tree);
       } else this.totals.reusedFrames++;
     }
     signal.throwIfAborted();
+    if (!this.address && this.assist && !this.input && frame.window === this.options.window &&
+        (frame.controls?.blankTab !== undefined || frame.controls?.items.some(c => c.addressBar))) {
+      this.address = new AddressBar(frame.window, this.options.launched);
+    }
     this.seen = frame;
     return frame;
   }
@@ -427,6 +497,7 @@ export class LiveWindow implements Surface {
         !learned && !bound && this.current && !this.dirty ? this.current : this.capture({}, signal),
         bound ? this.tree(signal) : undefined,
       ]);
+      let handle;
       if (bound) {
         const map = this.project(now, tree);
         const candidates = map?.items.filter(c => sameControl(c, bound));
@@ -435,6 +506,7 @@ export class LiveWindow implements Surface {
             center(match.rect).some((v, axis) => v !== center(bound.rect)[axis])) {
           throw new Changed('The control moved or changed. No input went to it.');
         }
+        if (step.kind === 'click' && !step.hold.length) handle = clickHandle(match);
       }
       if (learned && (!now.grid.columns || !identical(now.grid, seen.grid))) throw new Changed('The learned view changed before input.');
       if (!sameView(seen, now)) throw new Changed('A different window or layout appeared.');
@@ -444,6 +516,13 @@ export class LiveWindow implements Surface {
         // Steering discards the tail, but must drain an already submitted receipt before
         // re-observing. A hard stop or deadline still cancels the in-flight call.
         signal.throwIfAborted();
+        if (handle && this.options.driver && !this.options.foreground) {
+          this.dirty = true;
+          this.receiptVersion = -1;
+          await this.options.driver.clickElement(this.options.pid, now.window, handle, receipt);
+          this.address?.sent(step, seen);
+          return;
+        }
         this.current = await this.capture({ view: now.view, actions: actions.slice(i, i + 12), wait_for: 'change', wait_ms: this.responseMs }, receipt);
         this.receiptVersion = this.updates;
         this.responseMs = identical(now.grid, this.current.grid) ? Math.min(180, this.responseMs + 40) : Math.max(48, this.responseMs - 16);
@@ -472,7 +551,7 @@ export class LiveWindow implements Surface {
     } catch {
       this.dirty = true;
       signal.throwIfAborted();
-      if (!sent && !this.options.foreground) throw new NeedsDesktop('The window is gone or cannot be seen in the background.');
+      if (!sent && !this.options.foreground) throw new CaptureLost('The driver lost the connection while reading the window.');
       if (sent) throw new NeedsDesktop('The driver stopped during a step. The input may have arrived.');
       throw new AgentError('The app window is gone or cannot be captured.');
     }

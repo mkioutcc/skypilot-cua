@@ -79,7 +79,7 @@ npm 12 預設不允許從 Git 下載套件。`--allow-git=all` 只對這次打�
 
 ### 確認與偏好
 
-傳送訊息、付款、發布或永久刪除之前，SkyPilot 會先說明並倒數 4 秒。你可以取消，也可以立即執行。
+SkyPilot 會要求模型在傳送訊息、付款、發布或永久刪除前先提出預告。桌面程式收到預告後會倒數 4 秒，你可以取消，也可以立即執行。這項提醒依靠模型判斷，並非 Driver 的權限檢查。
 
 在「設定」裡可以調整動作速度、模型速度、快捷鍵、麥克風、註記顏色，以及「寄信一律用 Outlook」這類固定偏好。也可以直接說「把註記改成黃底黑字」。
 
@@ -140,6 +140,20 @@ skypilot status
 skypilot stop
 ```
 
+## 讓 SkyPilot 自己操作
+
+主 Agent 只需呼叫一次 `desktop_run`，交代目標與使用者原本的限制。例如：
+
+```json
+{"goal":"我已經在 EgoLite 打開 https://agentarium.geosense.tw/tools，幫我查看裡面有哪些工具。","apps":[{"app":"EgoLite"}]}
+```
+
+網址是起點。SkyPilot 能切換既有分頁、核對文件網址，再依目標繼續操作。若瀏覽器不支援原生綁定，模型可改看視窗的無障礙資訊或截圖。找不到頁面時，模型會收到原因，能再換方法。遠端任務請提供連線方式和主機名稱，避免誤用本機終端。
+
+一般執行模式下，SkyPilot 的內部模型可以查詢並使用當前 Cua Driver 公告的所有工具。每項任務使用獨立連線，模型可沿用工作階段與元素參照。截圖與工具回條會交給設定的模型，請留意畫面、剪貼簿和應用程式中的敏感資料。規劃、固定 PID、純背景模式只提供受限視窗操作，不開放任意 Driver 呼叫。
+
+模型每輸出一個完整的 JSON 動作，SkyPilot 就能執行，不必等整段串流結束。已知的連續動作可交給 Driver 一次執行；需要判讀結果時，回條和最新畫面會送回模型。主 Agent 可以用 `desktop_status` 查進度、`desktop_steer` 修正方向、`desktop_stop` 停止。已送出的輸入無法撤回。
+
 ## 減少來回與誤點
 
 Windows 具名視窗會並行取得畫面和 UI Automation（UIA）控制項，不必先開啟學習，也不需要本機 LLM 或獨立顯示卡。模型服務仍須支援 Responses API 圖片輸入。
@@ -177,6 +191,8 @@ node test/navigation.mjs adaptive
 
 每次任務的 `metrics.samples` 保留最近 32 個請求的時間點：`startMs` 從任務開始起算，其餘為發出該請求後的毫秒數，包括 HTTP 回應標頭 `headersMs`、首段文字 `firstTextMs`、第一個可解析步驟 `validStepMs` 與第一次準備輸入 `firstInputMs`。UIA 與截圖時間有重疊，不能將所有欄位相加。`imageBytes` 是編碼成 Base64 前的圖片大小，不是模型帳單。
 
+**串流及分頁驗收**：`node --test test/native-tools.test.mjs` 驗證 HTTP 及 WebSocket 的執行時機。Windows 桌面閒置時，用 `node test/existing-page.mjs` 在隔離 Chrome 設定檔核對兩個本機分頁。加 `--live` 會使用設定的模型並產生 API 用量；加 `--live --native` 另要求模型透過 Cua 無障礙資訊讀取隨機編號。
+
 **額外驗收**：`node test/native.mjs` 僅切換 Windows 滑鼠與音效內容的分頁；`node test/profile.mjs` 重開六次隔離表單、更換值並核對結果。`node test/terminal.mjs` 會借用鍵盤，在獨立 cmd 視窗執行 ver，並在不連網的 Chromium 畫布模擬輸入延遲、掉字、忙碌、重複與錯誤指令。請在電腦閒置時依序執行。結果寫入 `e2e-report/`。`terminalSubmissions`、`terminalReady`、`terminalReadback` 與 `terminalWaitMs` 分別記錄按 Enter 的嘗試次數、確認提示字元回來的次數、最後的核對方式與等待時間。不記錄命令內容。
 
 **實際雲端測試（會產生 API 費用）**：`.\node_modules\electron\dist\electron.exe test\terminal-cloud.mjs --live` 只把離線模擬終端交給現有模型，核對一次 uptime 及回報天數；加上 `--direct` 可測試已知提示字元的捷徑。一般按鈕測試：確認桌面模型設定後，從已完成建置且已下載 Electron 的目錄執行 `.\node_modules\electron\dist\electron.exe test\cloud.mjs --live`。測試只傳送隔離按鈕視窗，每次只允許一次背景點擊，從實際視窗事件核對隨機數字。加上 `--tabs` 可改測分頁切換（本機驗證成功時不發出模型請求），`--pixels-only` 用於停用語意定位及自動讀回的傳輸對照，`--low` 可測試低推理強度。預設 4 次結果與耗時會寫入 `e2e-report/cloud.json`，不記錄金鑰、任務畫面及模型回答。
@@ -197,13 +213,13 @@ node test/navigation.mjs adaptive
 
 ## 隱私
 
-- 執行任務時，SkyPilot 會把螢幕畫面、你的文字和必要的控制項提示（編號、類型、中心點和選取狀態）傳到你設定的模型服務。控制項名稱只回傳要求中已出現的部分，不會附上整棵 UIA 資料樹。閒置時不擷取畫面。
-- 畫面與聲音不會存檔。SkyPilot 自己的視窗也不會出現在傳出去的畫面中。
+- 任務執行期間，設定的模型服務會收到你的指示、畫面和操作結果。視覺捷徑只提供篩選過的控制項提示；模型直接呼叫 Cua 工具時，結果可能包含視窗標題、網址、無障礙樹、欄位值或剪貼簿內容。閒置時不擷取畫面。
+- SkyPilot 不會把一般任務的截圖與語音存檔。使用者要求的錄製、匯出等操作則依 Driver 的行為處理。
 - 執行前請先關閉不想讓模型看到的內容。
 
 ## 限制
 
-- 反應速度取決於你的模型服務。Skydive 使用專屬的即時影音串流模型，SkyPilot 則在每次需要模型判斷時傳送一張最新畫面，一次回覆可執行多步。已驗證的本機導覽步驟能減少模型請求。
+- 反應速度取決於你的模型服務。Skydive 使用專屬的即時影音串流模型，SkyPilot 則在需要模型判斷時傳送最新觀察（文字或附圖），一次串流回覆可執行多步。已驗證的本機導覽步驟能減少模型請求。
 - 桌面程式目前只支援 Windows。macOS 與 Linux 可以使用命令列與 MCP，操作 Cua Driver 支援的視窗。
 - Windows 不允許一般程式操作以系統管理員身分執行的視窗，也不允許操作鎖定畫面。這種視窗在最前面時，請先把它最小化，再請 SkyPilot 繼續。
 

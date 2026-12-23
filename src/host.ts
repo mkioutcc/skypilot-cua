@@ -5,11 +5,11 @@ import { dirname, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import type { ModelConfig } from './config.js';
-import { ask, hold, reachable, type Delegated } from './control.js';
+import { ask, hold, reachable, reserveInput, type Delegated } from './control.js';
 import { AgentError, type Targets } from './contract.js';
 import { Driver } from './cua.js';
 import { Session, type Limits } from './session.js';
-import { Apps, namedApps, WindowWorld } from './targets.js';
+import { Apps, WindowWorld } from './targets.js';
 
 export type Settings = Limits & {
   model: () => Promise<ModelConfig>;
@@ -61,7 +61,9 @@ export async function startApp(executable: string, args: string[] = []) {
 }
 
 async function here(settings: Settings, task: Task, signal: AbortSignal, started: (running: Running) => void) {
-  const session = new Session({ model: settings.model, execute: settings.execute, instructions: '', maxTurns: settings.maxTurns, timeoutMs: settings.timeoutMs }, task.goal);
+  const computer = settings.execute && !settings.targets && !settings.backgroundOnly && !task.backgroundOnly
+    ? {apps:task.apps, foreground:settings.foreground || task.foreground} : undefined;
+  const session = new Session({ computer, model: settings.model, execute: settings.execute, instructions: '', maxTurns: settings.maxTurns, timeoutMs: settings.timeoutMs }, task.goal);
   started(session);
   const release = await hold(async request => {
     if (request.op === 'stop') session.stop();
@@ -70,17 +72,21 @@ async function here(settings: Settings, task: Task, signal: AbortSignal, started
     return session.status();
   });
   const driver = new Driver();
+  let unlock;
   try {
+    unlock = await reserveInput();
     return await session.run(signal, async inner => {
       const options = { foreground: !settings.backgroundOnly && !task.backgroundOnly && (settings.foreground || task.foreground), launch: settings.execute,
         auto: settings.execute && !settings.targets && !settings.backgroundOnly && !task.backgroundOnly };
       if (settings.targets) return await WindowWorld.forTargets(settings.targets, options, inner);
       const apps = new Apps(driver);
-      const named = task.apps?.length ? task.apps : namedApps(task.goal, await driver.windows(inner)).slice(0, 4);
-      if (!named.length) throw new AgentError('Name the app to use in the task, or start the desktop app with skypilot app.');
+      if (computer) return WindowWorld.start(apps, task.goal, task.apps ?? [], options, inner);
+      const named = task.apps ?? (await apps.named(task.goal, inner)).slice(0,4);
+      if (!named.length) throw new AgentError('Name an app for a restricted session.');
       return await WindowWorld.forApps(apps, task.goal, named, options, inner);
     });
   } finally {
+    unlock?.();
     release();
     await driver.close();
   }

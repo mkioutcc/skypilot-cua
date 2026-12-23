@@ -61,8 +61,9 @@ function Address-Bar {
   Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes,WindowsBase
   $e = [Windows.Automation.AutomationElement]::FocusedElement
   $info = $e.Current
-  if ($info.ProcessId -ne $request.pid -or $info.ClassName -ne 'OmniboxViewViews' -or
+  if ($info.ProcessId -ne $request.pid -or $info.ControlType -ne [Windows.Automation.ControlType]::Edit -or
       !$info.HasKeyboardFocus -or $info.IsPassword -or $info.IsOffscreen -or !$info.IsEnabled) { throw 'not focused' }
+  if (!$request.at -and $info.ClassName -ne 'OmniboxViewViews') { throw 'no verified location' }
   if ($request.at -and !$info.BoundingRectangle.Contains([double]$request.at[0], [double]$request.at[1])) { throw 'wrong target' }
   $parent = $e
   while (!$parent.Current.NativeWindowHandle) { $parent = [Windows.Automation.TreeWalker]::RawViewWalker.GetParent($parent) }

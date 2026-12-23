@@ -5,11 +5,11 @@ import type { Frame } from './view.js';
 const bounds = z.object({ x: z.number(), y: z.number(), w: z.number(), h: z.number() });
 const snapshot = z.object({
   pid: z.int(), window_id: z.int(), app_name: z.string().min(1).max(180), window_title: z.string(),
-  elements_complete: z.literal(true), truncated: z.literal(false),
+  elements_complete: z.boolean(), truncated: z.boolean(),
   snapshot_id: z.string().optional(), ui_tree_revision: z.int().optional(),
   window_bounds: z.object({ x: z.number(), y: z.number(), width: z.number().positive(), height: z.number().positive() }),
   elements: z.array(z.object({ role: z.string(), label: z.string().nullish(), selected: z.boolean().nullish(),
-    automation_id: z.string().optional(), element_token: z.string().optional(), value: z.unknown().optional(),
+    depth: z.number().optional(), automation_id: z.string().nullish(), element_token: z.string().optional(), value: z.unknown().optional(),
     enabled: z.boolean().optional(), actions: z.array(z.string()).optional(), frame: bounds.nullish(),
     is_password: z.boolean().optional(), password: z.boolean().optional(), offscreen: z.boolean().optional() })).max(250),
   observations: z.array(z.object({ role: z.string(), label: z.string().nullish() })).optional(),
@@ -17,13 +17,16 @@ const snapshot = z.object({
 
 const roles = new Set(['Button', 'CheckBox', 'RadioButton', 'ComboBox', 'Edit', 'TabItem', 'TreeItem', 'MenuItem', 'Hyperlink']);
 export type Control = { addressBar?: boolean; ref: string; role: string; label: string; selected?: boolean; selectable: boolean; rect: Rect };
-export type Controls = { app: string; title: string; width: number; height: number; items: Control[]; texts: string[] };
+export type Controls = { blankTab?: boolean; app: string; title: string; width: number; height: number; items: Control[]; texts: string[] };
 export const center = (r: Rect): Point => [Math.floor(r.x + r.width / 2), Math.floor(r.y + r.height / 2)];
 export const contains = (r: Rect, [x, y]: Point) => x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height;
 
 // Never put UIA values or tokens in a frame's enumerable properties, history or memory.
 // The driver omits value on an empty Edit. Only its explicit non-password ValuePattern
 // is eligible. Every write uses a new, revision-bound snapshot (not the model's ref).
+type ElementHandle = { token: string; revision: number };
+const clickable = new WeakMap<Control, ElementHandle>();
+export const clickHandle = (control: Control) => clickable.get(control);
 const edits = new WeakMap<Control, { token: string; revision: number; matches: (value: string) => boolean }>();
 export function editOf(item?: Control) { return item && edits.get(item); }
 
@@ -31,11 +34,32 @@ export function editOf(item?: Control) { return item && edits.get(item); }
 export function controls(raw: unknown, pid: number, window: number, view: number, frame: Frame): Controls | undefined {
   const tree = snapshot.safeParse(raw).data;
   if (!tree || tree.pid !== pid || tree.window_id !== window || !frame.grid.columns) return;
+  const complete = tree.elements_complete && !tree.truncated;
   const area = tree.window_bounds;
   const sx = frame.width / area.width, sy = frame.height / area.height;
   if (Math.abs(sx / sy - 1) > 0.02) return;
   const items: Control[] = [];
+  const document = tree.elements.find(e => e.role === 'Document' && !e.offscreen && typeof e.value === 'string' && URL.canParse(e.value));
+  const documentIndex = document ? tree.elements.indexOf(document) : -1;
+  const boundary = tree.elements.findIndex((e, index) => index > documentIndex && (e.depth ?? 0) <= (document?.depth ?? 0));
+  const afterDocument = boundary < 0 ? tree.elements.length : boundary;
+  const tabs = tree.elements.filter(e => e.role === 'TabItem');
+  const tab = tabs.length === 1 && tabs[0]?.selected ? tabs[0] : undefined;
+  const newTab = tab && (typeof document?.value === 'string' ?
+    /^(?:chrome|edge):\/\/(?:new-tab-page|newtab)\/?$/i.test(document.value) :
+    /^(?:新分頁|新索引標籤|新标签页|new tab)$/i.test(tab.label ?? ''));
+  // Only a unique editable toolbar control outside the web document can be
+  // the address bar. Never infer one from the app name or a page field's label.
+  const editsAbovePage = tree.elements.filter(e => e.role === 'Edit' && e.is_password === false && e.enabled && !e.offscreen &&
+    e.actions?.includes('set_value') && e.frame && e.frame.w >= area.width / 5 && (document || tabs.some(t => t.selected)) &&
+    (document?.frame ? e.frame.y + e.frame.h <= document.frame.y : newTab && e.frame.y < area.y + area.height / 4));
+  const bar = editsAbovePage.length === 1 ? editsAbovePage[0] : undefined;
+  const blankTab = complete && bar && (document || newTab) ? !!newTab && !bar.value : undefined;
+  // A truncated tree may identify the toolbar, never the complete set of
+  // selectable controls, unique fields, or number readback candidates.
+  if (!complete && !bar) return;
   for (const e of tree.elements) {
+    if (!complete && e !== bar) continue;
     if (!roles.has(e.role) || !e.enabled || !e.label?.trim() || !e.frame || e.offscreen || e.is_password || e.password) continue;
     const { x, y, w, h } = e.frame;
     const rect = { x: (x - area.x) * sx, y: (y - area.y) * sy, width: w * sx, height: h * sy };
@@ -43,25 +67,34 @@ export function controls(raw: unknown, pid: number, window: number, view: number
         rect.x + rect.width > frame.width || rect.y + rect.height > frame.height) continue;
     const [cx, cy] = center(rect);
     const px = area.x + cx / sx, py = area.y + cy / sy;
-    if (tree.elements.some(o => o !== e && o.actions?.length && o.frame &&
+    // Scrollable page children can extend above their clipped viewport. They
+    // cannot cover the toolbar; independent menus and dialogs still can.
+    if (tree.elements.some((o, index) => o !== e && o.actions?.length && o.frame && !o.offscreen &&
+        !(e === bar && index > documentIndex && index < afterDocument && document?.frame && o.frame.y < document.frame.y &&
+          o.frame.y + o.frame.h > document.frame.y) &&
         px >= o.frame.x && px < o.frame.x + o.frame.w && py >= o.frame.y && py < o.frame.y + o.frame.h)) continue;
     const selectable = ['TabItem','TreeItem'].includes(e.role) && typeof e.selected === 'boolean' &&
       e.actions?.length === 1 && e.actions[0] === 'select';
     const item: Control = { ref: `v${view}.${items.length + 1}`, role: e.role, label: e.label.trim(), rect, selected: e.selected ?? undefined, selectable };
-    // Candidate only. The focused native OmniboxViewViews must still verify it.
-    if (e.role === 'Edit' && e.automation_id === 'view_1017' && e.is_password === false) item.addressBar = true;
+    // Candidate only. Verify the focused control again at input time.
+    if (e === bar) item.addressBar = true;
     items.push(item);
+    if (!complete || tree.ui_tree_revision === undefined || !e.element_token ||
+        !/^s[0-9a-f]{8}:[0-9]+$/.test(e.element_token) || e.element_token.split(':')[0] !== tree.snapshot_id) continue;
+    const handle = { token:e.element_token, revision:tree.ui_tree_revision };
+    // SelectionPattern can flip selected=true without firing the application's
+    // change event. Only substitute Invoke for a click, not Select.
+    if (e.actions?.includes('invoke')) clickable.set(item, handle);
     if (e.role === 'Edit' && e.is_password === false && e.actions?.length === 1 && e.actions[0] === 'set_value' &&
-        tree.ui_tree_revision !== undefined && e.element_token && /^s[0-9a-f]{8}:[0-9]+$/.test(e.element_token) &&
-        e.element_token.split(':')[0] === tree.snapshot_id && (e.value === undefined || typeof e.value === 'string') &&
+        (e.value === undefined || typeof e.value === 'string') &&
         tree.elements.filter(o => o.role === 'Edit' && o.label?.trim() === item.label).length === 1) {
       const current = e.value ?? '';
-      edits.set(item, { token: e.element_token, revision: tree.ui_tree_revision, matches: value => current === value });
+      edits.set(item, { ...handle, matches: value => current === value });
     }
   }
   // Static text is used only for local postconditions, never copied wholesale into a prompt.
-  const texts = (tree.observations ?? []).flatMap(o => o.role === 'Text' && o.label && o.label.length < 256 ? [o.label.trim()] : []);
-  return { app: tree.app_name, title: tree.window_title, width: area.width, height: area.height, items, texts };
+  const texts = !complete ? [] : (tree.observations ?? []).flatMap(o => o.role === 'Text' && o.label && o.label.length < 256 ? [o.label.trim()] : []);
+  return { blankTab, app: tree.app_name, title: tree.window_title, width: area.width, height: area.height, items, texts };
 }
 
 export function describe(map: Controls | undefined, goal: string, project: (p: Point) => Point = p => p) {

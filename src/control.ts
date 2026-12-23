@@ -54,8 +54,16 @@ function answer(socket: Socket, handle: Handler) {
 
 /** Listening is the per-user lease: only one process controls the desktop at a time. */
 export async function hold(handle: Handler) {
-  const path = controlPath();
-  const server = createServer(socket => answer(socket, handle));
+  return listen(controlPath(), socket => answer(socket, handle));
+}
+
+// Independent of Electron's long-lived control socket; held only during a task.
+export async function reserveInput() {
+  return listen(controlPath() + '-input', socket => socket.end());
+}
+
+async function listen(path: string, accept: (socket: Socket) => void) {
+  const server = createServer(accept);
   for (let attempt = 0; ; attempt++) {
     try {
       server.listen(path);
@@ -65,14 +73,14 @@ export async function hold(handle: Handler) {
       const taken = error instanceof Error && 'code' in error && error.code === 'EADDRINUSE';
       if (!taken) throw new AgentError('Cannot reserve the local desktop control channel.');
       // On macOS and Linux a crashed process leaves its socket file behind.
-      if (attempt === 0 && process.platform !== 'win32' && !(await reachable())) rmSync(path, { force: true });
+      if (attempt === 0 && process.platform !== 'win32' && !(await reachable(path))) rmSync(path, { force: true });
       else throw new AgentError('SkyPilot is busy with another task. Run skypilot status, or skypilot stop.');
     }
   }
 }
 
-async function open() {
-  const socket = createConnection(controlPath());
+async function open(path = controlPath()) {
+  const socket = createConnection(path);
   try {
     await once(socket, 'connect', { signal: AbortSignal.timeout(3000) });
     return socket;
@@ -83,8 +91,8 @@ async function open() {
   }
 }
 
-export async function reachable() {
-  const socket = await open().catch(() => undefined);
+export async function reachable(path = controlPath()) {
+  const socket = await open(path).catch(() => undefined);
   socket?.destroy();
   return Boolean(socket);
 }

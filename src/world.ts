@@ -25,6 +25,8 @@ export interface Surface {
   peek(signal: AbortSignal): Promise<Grid>;
   /** Prefer a real focus lease when background insertion is unreliable. */
   preferFocus?(step: Input, target?: Control): boolean;
+  /** A browser launched for this task already supplied a verified empty tab. */
+  readonly freshTab?: boolean;
   /** The driver selected a different surface in its last receipt. */
   readonly changedView?: boolean;
   /** Optional one-line echo verification; ordinary input is always independent. */

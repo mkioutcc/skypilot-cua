@@ -2,14 +2,14 @@ import { shell as system } from 'electron';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { ModelConfig } from '../config.js';
 import { AgentError, StepError, type App, type Mark } from '../contract.js';
-import type { Delegated } from '../control.js';
+import { reserveInput, type Delegated } from '../control.js';
 import { Driver } from '../cua.js';
 import { DesktopWorld, type Body, type Shell } from '../desktop.js';
 import { doubleEscape, Hand } from '../hand.js';
 import type { Message } from '../model.js';
 import type { Preferences } from '../preferences.js';
 import { Session, type Result } from '../session.js';
-import { Apps, namedApps, needsScreen, WindowWorld } from '../targets.js';
+import { Apps, WindowWorld } from '../targets.js';
 import { desktopReachable, device, foreground, raise, refusesInput, windowAt, windowExists, windowRect, wake } from '../win32.js';
 import type { Stage, World } from '../world.js';
 import { LiveEye } from './eye.js';
@@ -155,20 +155,17 @@ export class Conductor {
     };
   }
 
-  private async arrive({ goal, apps: named, foreground: visible, backgroundOnly, plan, speaking }: Request, signal: AbortSignal): Promise<World> {
+  private async arrive({ goal, apps: named, foreground: visible, backgroundOnly, plan }: Request, signal: AbortSignal): Promise<World> {
     const apps = new Apps(this.driver);
+    const auto = !plan && !backgroundOnly && { hand: this.hand, shield: this.body.shell.shield };
     if (visible && !plan) {
-      for (const wanted of named?.toReversed() ?? []) {
-        const window = await apps.prepare(wanted, goal, true, signal);
-        if (!raise(window.window_id)) await this.driver.call('bring_to_front', { pid: window.pid, window_id: window.window_id }, signal);
-        await delay(150, undefined, { signal });
-      }
       return new DesktopWorld({ ...this.body, apps }, goal);
     }
 
-    const requested = named ?? (speaking || needsScreen(goal) ? [] : namedApps(goal, await this.driver.windows(signal)).slice(0, 4));
-    const auto = !plan && !backgroundOnly && { hand: this.hand, shield: this.body.shell.shield };
-    const world = await WindowWorld.forApps(apps, goal, requested, { launch: !plan, wake: plan ? undefined : wake, auto }, signal);
+    const requested = named ?? [];
+    const options = { launch: !plan, wake: plan ? undefined : wake, auto };
+    const world = auto ? await WindowWorld.start(apps, goal, requested, options, signal)
+      : await WindowWorld.forApps(apps, goal, requested, options, signal);
     // An overview can answer questions and locate apps, but has no access to Hand.
     if (!requested.length) {
       for (const screen of this.eye.screens()) world.views.set(screen.name, {
@@ -190,14 +187,22 @@ export class Conductor {
     this.task = request;
     this.oldMarks = true;
     const session = new Session(
-      { model: this.setup.model, execute: !request.plan, instructions, maxTurns: 120, timeoutMs: 30 * 60000 }, request.goal,
+      { model: this.setup.model, execute: !request.plan, instructions, maxTurns: 120, timeoutMs: 30 * 60000,
+        computer: request.plan || request.backgroundOnly ? undefined : {apps:request.apps, foreground:request.foreground, yieldInput: signal => this.hand.yield(signal)} }, request.goal,
       { stage: this.stage(), talk, speaking: request.speaking });
     this.session = session;
     if (request.speaking) this.spoken = session;
     const watch = this.watchEscape();
+    let unlock: (() => void) | undefined;
     try {
+      try { unlock = await reserveInput(); }
+      catch (error) {
+        if (!(error instanceof AgentError)) throw error;
+        return { kind: 'blocked', reason: error.message, metrics: session.status() };
+      }
       return await session.run(gone, signal => this.arrive(request, signal));
     } finally {
+      unlock?.();
       clearInterval(watch);
       this.hand.release();
       await this.eye.release();
