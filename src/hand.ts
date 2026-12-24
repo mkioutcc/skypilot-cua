@@ -1,6 +1,8 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { StepError, type Chord, type Modifier, type Point } from './contract.js';
 import type { Access } from './input.js';
+import { InputLanguage, InputLanguageError, type Keyboard } from './language.js';
+import type { Trace } from './trace.js';
 import { Taken } from './world.js';
 
 export type Pace = 'deliberate' | 'balanced' | 'fast';
@@ -12,10 +14,11 @@ export interface Device {
   move(to: Point): void;
   button(button: Button, down: boolean): void;
   wheel(amount: number, horizontal: boolean): void;
-  key(name: string, down: boolean): void;
+  key(name: string, down: boolean, layout?: number): void;
   text(text: string): void;
   modifiersHeld?(): boolean;
-  printable?(char: string): Chord | undefined;
+  keyboard?(window: number): Keyboard | undefined;
+  printable?(char: string, layout?: number): Chord | undefined;
   /** Milliseconds since the last input of any origin. */
   idle(): number;
   /** Whether any key or button went down since the last call. */
@@ -47,6 +50,7 @@ const discarded = 'Windows discarded the input. This happens while an administra
  * a pointer that is not where it was left belongs to the user now.
  */
 export class Hand {
+  private readonly language: InputLanguage;
   private readonly heldKeys = new Set<string>();
   private readonly heldButtons = new Set<Button>();
   private left?: Point;
@@ -78,7 +82,9 @@ export class Hand {
     if (this.target && this.device.focus() !== this.target) throw new Taken('The target lost focus. Check any input already sent.');
   }
 
-  constructor(private readonly device: Device, private readonly paused: (paused: boolean, taken: boolean) => void = () => {}) {}
+  constructor(private readonly device: Device, private readonly paused: (paused: boolean, taken: boolean) => void = () => {}, trace?: Trace) {
+    this.language = new InputLanguage(trace);
+  }
 
   /** True while an Escape press comes from the agent, not the user. */
   get escaping() {
@@ -230,16 +236,16 @@ export class Hand {
     this.sent();
   }
 
-  private down(key: string) {
+  private down(key: string, layout?: number) {
     this.checkFocus();
     if (key === 'escape') this.escapeAt = performance.now();
     this.heldKeys.add(key);
-    this.device.key(key, true);
+    this.device.key(key, true, layout);
     this.sent();
   }
 
-  private up(key: string) {
-    this.device.key(key, false);
+  private up(key: string, layout?: number) {
+    this.device.key(key, false, layout);
     this.heldKeys.delete(key);
     this.sent();
   }
@@ -344,13 +350,14 @@ export class Hand {
   }
 
   /** A web RDP guest typically listens to KeyboardEvent.code, not VK_PACKET. */
-  private async physicalKeys(keys: Chord[], signal: AbortSignal) {
+  private async physicalKeys(keys: Chord[], signal: AbortSignal, layout?: number) {
     for (const item of keys) {
       signal.throwIfAborted();
       this.checkKeyboard();
+      this.language.check();
       await this.holding(item.hold, async () => {
-        this.down(item.key);
-        this.up(item.key);
+        this.down(item.key, layout);
+        this.up(item.key, layout);
       });
       await delay(this.pace === 'fast' ? 5 : this.pace === 'balanced' ? 12 : 28, undefined, { signal });
     }
@@ -362,17 +369,35 @@ export class Hand {
     this.checkFocus();
   }
 
+  prepareEnglish(window = this.target ?? this.focus()) {
+    if (!this.device.keyboard) return;
+    this.checkKeyboard();
+    if (window !== this.focus()) throw new Taken('The target lost keyboard focus before input.');
+    const keyboard = this.device.keyboard(window);
+    if (!keyboard) throw new InputLanguageError('無法確認本機鍵盤焦點，已停止輸入。請先選取目標視窗。');
+    const layout = this.language.english(keyboard);
+    this.checkKeyboard();
+    this.language.check();
+    return layout;
+  }
+
+  restoreLanguage() { this.language.restore(); }
+  checkLanguage() { this.language.check(); }
+
   async type(text: string, signal: AbortSignal, physical = false) {
     const { chunk, gap } = paces[this.pace];
     for (const part of text.split(/([\n\t])/)) {
+      signal.throwIfAborted();
       if (part === '\n' || part === '\t') await this.tap({ hold: [], key: part === '\n' ? 'enter' : 'tab' }, signal);
       else {
-        // Use Unicode if the active layout cannot map the entire segment.
-        const codes = physical && part ? Array.from(part, c => this.device.printable?.(c)) : undefined;
+        const ascii = physical && /^[ -~]+$/.test(part);
+        const layout = ascii ? this.prepareEnglish() : undefined;
+        const codes = ascii ? Array.from(part, c => this.device.printable?.(c, layout)) : undefined;
         if (codes && codes.every(c => c !== undefined)) {
-          await this.physicalKeys(codes, signal);
+          await this.physicalKeys(codes, signal, layout);
           continue;
         }
+        if (layout) throw new InputLanguageError('目前鍵盤無法正確輸入這段文字，請檢查 Caps Lock 和英文鍵盤。');
         // Whole code points only, so emoji and rare characters stay intact.
         const letters = Array.from(part);
         const focus = this.device.focus();
@@ -394,10 +419,12 @@ export class Hand {
 
   private async tap({ hold, key }: Chord, signal: AbortSignal) {
     signal.throwIfAborted();
+    if (key === 'enter' || key === 'tab') this.language.check();
+    const layout = /^[!-~]$/.test(key) && hold.every(k => k === 'shift') ? this.prepareEnglish() : undefined;
     await this.holding(hold, async () => {
-      this.down(key);
+      this.down(key, layout);
       await delay(18);
-      this.up(key);
+      this.up(key, layout);
       await this.arrived();
     });
     await delay(10, undefined, { signal });

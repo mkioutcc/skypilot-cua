@@ -2,7 +2,10 @@ import type { Input } from './contract.js';
 
 export type Channel = 'background' | 'keyboard' | 'pointer';
 /** own: SkyPilot's bar, which may take the keyboard without a change of window. */
-export type Access = { channel: Channel; window?: number; pid?: number; own?: (window: number) => boolean };
+export type Access = {
+  channel: Channel; window?: number; pid?: number; own?: (window: number) => boolean;
+  language?: 'english' | 'check';
+};
 
 export function channel(step: Input): Channel {
   return step.kind === 'key' || (step.kind === 'type' && !step.at) ? 'keyboard' : 'pointer';
@@ -67,6 +70,7 @@ export function access(tool: string, args: Args): Access | undefined {
       else {
         if (batch.window !== next.window || batch.pid !== next.pid) batch = { channel: batch.channel };
         if (next.channel === 'pointer' || batch.channel === 'background') batch.channel = next.channel;
+        if (next.language && batch.language !== 'english') batch.language = next.language;
       }
     }
     return batch;
@@ -79,5 +83,14 @@ export function access(tool: string, args: Args): Access | undefined {
   if (!pointer.has(tool) && !keyboard.has(tool) && !page.has(tool)) return unknown;
   if (args.delivery_mode === undefined || args.delivery_mode === 'background') return { channel: 'background', window, pid };
   const keys = keyboard.has(tool) && args.x === undefined && args.y === undefined;
-  return { channel: keys ? 'keyboard' : 'pointer', window, pid };
+  const use: Access = { channel: keys ? 'keyboard' : 'pointer', window, pid };
+  if (tool === 'type_text' && !args.element_token && typeof args.text === 'string' && /^[\t\n\r -~]+$/.test(args.text)) {
+    use.language = 'english';
+  }
+  if (tool === 'press_key' && typeof args.key === 'string' &&
+      (!args.modifiers || Array.isArray(args.modifiers) && args.modifiers.every(key => key === 'shift'))) {
+    if (/^[!-~]$/.test(args.key)) use.language = 'english';
+    if (/^(enter|return|tab)$/i.test(args.key)) use.language = 'check';
+  }
+  return use;
 }

@@ -22,6 +22,7 @@ import { AddressBlocked, opensTab } from './address.js';
 import { Progress } from './progress.js';
 import { Changed, NeedsDesktop, Taken, Unsent, followAction, type Phase, type Stage, type Surface, type World } from './world.js';
 import { channel } from './input.js';
+import { InputLanguageError } from './language.js';
 
 export type Limits = { maxTurns?: number; timeoutMs?: number };
 export type Options = Limits & { computer?: ComputerHints; model: () => Promise<ModelConfig>; execute: boolean; instructions: string; trace?: Trace };
@@ -953,11 +954,11 @@ export class Session {
         this.navigation?.cancel(!revision.aborted);
         signal.throwIfAborted();
         ended = stale.signal.aborted ? 'view changed while thinking' : revision.aborted && !(error instanceof AgentError) ? 'new words' :
-          error instanceof Taken ? 'user input' : error instanceof Changed ? 'target changed' :
+          error instanceof InputLanguageError ? 'keyboard layout' : error instanceof Taken ? 'user input' : error instanceof Changed ? 'target changed' :
           error instanceof Unsent ? 'input not accepted' : error instanceof NeedsDesktop ? 'delivery unclear' : error instanceof StepError ? 'invalid step' : 'error';
         if (stale.signal.aborted) this.turns--;
         else if (revision.aborted && !(error instanceof AgentError)) fact = acted ? 'New words from the user. Your remaining steps were not sent.' : '';
-        else if (error instanceof AddressBlocked) return { kind: 'blocked', reason: error.message };
+        else if (error instanceof AddressBlocked || error instanceof InputLanguageError) return { kind: 'blocked', reason: error.message };
         else if (error instanceof Changed) {
           if (error instanceof Taken) this.stage.taken?.();
           interrupted = true;

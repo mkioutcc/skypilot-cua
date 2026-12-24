@@ -1,14 +1,20 @@
 import koffi from 'koffi';
 import type { Point, Rect } from './contract.js';
 import type { Device } from './hand.js';
+import type { Keyboard } from './language.js';
 import { NeedsDesktop } from './world.js';
 
 const user32 = koffi.load('user32.dll');
+const imm32 = koffi.load('imm32.dll');
 const kernel32 = koffi.load('kernel32.dll');
 const advapi32 = koffi.load('advapi32.dll');
 koffi.struct('SkyPoint', { x: 'long', y: 'long' });
 koffi.struct('SkyRect', { left: 'long', top: 'long', right: 'long', bottom: 'long' });
 koffi.struct('SkyLastInput', { cbSize: 'uint32', dwTime: 'uint32' });
+const guiThread = koffi.struct('SkyGuiThread', {
+  cbSize: 'uint32', flags: 'uint32', active: 'intptr_t', focus: 'intptr_t', capture: 'intptr_t',
+  menu: 'intptr_t', move: 'intptr_t', caret: 'intptr_t', caretRect: 'SkyRect',
+});
 
 const SendInput = user32.func('uint32 __stdcall SendInput(uint32 count, void *inputs, int size)');
 const GetCursorPos = user32.func('bool __stdcall GetCursorPos(_Out_ SkyPoint *point)');
@@ -18,6 +24,14 @@ const GetTickCount = kernel32.func('uint32 __stdcall GetTickCount()');
 const GetAsyncKeyState = user32.func('int16 __stdcall GetAsyncKeyState(int key)');
 const GetKeyState = user32.func('int16 __stdcall GetKeyState(int key)');
 const VkKeyScanW = user32.func('int16 __stdcall VkKeyScanW(uint16 character)');
+const VkKeyScanExW = user32.func('int16 __stdcall VkKeyScanExW(uint16 character, intptr_t layout)');
+const MapVirtualKeyExW = user32.func('uint32 __stdcall MapVirtualKeyExW(uint32 code, uint32 type, intptr_t layout)');
+const GetGUIThreadInfo = user32.func('bool __stdcall GetGUIThreadInfo(uint32 thread, _Inout_ SkyGuiThread *info)');
+const GetKeyboardLayout = user32.func('intptr_t __stdcall GetKeyboardLayout(uint32 thread)');
+const GetKeyboardLayoutList = user32.func('int __stdcall GetKeyboardLayoutList(int count, _Out_ intptr_t *layouts)');
+const ImmIsIME = imm32.func('bool __stdcall ImmIsIME(intptr_t layout)');
+const ImmGetDefaultIMEWnd = imm32.func('intptr_t __stdcall ImmGetDefaultIMEWnd(intptr_t window)');
+const SendMessageTimeoutW = user32.func('intptr_t __stdcall SendMessageTimeoutW(intptr_t window, uint32 message, uintptr_t wParam, intptr_t lParam, uint32 flags, uint32 timeout, _Out_ uintptr_t *result)');
 const MapVirtualKeyW = user32.func('uint32 __stdcall MapVirtualKeyW(uint32 code, uint32 type)');
 const WindowFromPoint = user32.func('intptr_t __stdcall WindowFromPoint(SkyPoint point)');
 const GetAncestor = user32.func('intptr_t __stdcall GetAncestor(intptr_t window, uint32 flags)');
@@ -87,17 +101,76 @@ const codes: Record<string, number> = {
 };
 const extended = new Set([0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x2c, 0x2d, 0x2e, 0x5b, 0x5d]);
 
-function virtualKey(name: string) {
+function scan(char: string, layout?: number): number {
+  return layout ? VkKeyScanExW(char.charCodeAt(0), layout) : VkKeyScanW(char.charCodeAt(0));
+}
+
+function virtualKey(name: string, layout?: number) {
   const code = codes[name];
   if (code) return code;
   const f = /^f(\d+)$/.exec(name);
   if (f) return 0x6f + Number(f[1]);
   if (/^[a-z0-9]$/.test(name)) return name.toUpperCase().charCodeAt(0);
-  const found: number = VkKeyScanW(name.charCodeAt(0));
+  const found = scan(name, layout);
   return found === -1 ? 0 : found & 0xff;
 }
 
+// TSF-based CJK keyboards need not report themselves to the legacy IMM API.
+const usesIme = (layout: number) => [0x04, 0x11, 0x12].includes(layout & 0x3ff) || !!ImmIsIME(layout);
+function english() {
+  const count = GetKeyboardLayoutList(0, null);
+  const result: number[] = Array(count).fill(0);
+  const installed = result.slice(0, GetKeyboardLayoutList(count, result)).map(Number);
+  return installed.find(id => id === 0x04090409) ?? installed.find(id => (id & 0x3ff) === 9 && !usesIme(id));
+}
+
+function focusedControl() {
+  const info = { cbSize: koffi.sizeof(guiThread), focus: 0 };
+  return GetGUIThreadInfo(0, info) ? Number(info.focus) : 0;
+}
+
+function keyboardFor(window: number): Keyboard | undefined {
+  const focus = focusedControl();
+  if (!focus || Number(GetAncestor(focus, 2)) !== window) return;
+  const owner = [0];
+  const thread = Number(GetWindowThreadProcessId(focus, owner));
+  if (!thread) return;
+  const control = () => {
+    const pid = [0];
+    const same = (hwnd: number) => GetWindowThreadProcessId(hwnd, pid) === thread && pid[0] === owner[0];
+    // The original edit control may have been destroyed after submission.
+    if (same(focus) && Number(GetAncestor(focus, 2)) === window) return focus;
+    return same(window) ? window : 0;
+  };
+  const ime = (command: number, value = 0) => {
+    const hwnd = control();
+    const target = hwnd && ImmGetDefaultIMEWnd(hwnd);
+    const result = [0];
+    if (target && SendMessageTimeoutW(target, 0x0283, command, value, 0x22, 300, result)) return result[0];
+  };
+  return {
+    window, thread, english, usesIme,
+    focused: () => focusedControl() === focus,
+    current: () => control() && Number(GetKeyboardLayout(thread)),
+    // WM_IME_CONTROL on the target's IME window, not this process's context.
+    open() {
+      const value = ime(0x05);
+      return value === undefined ? undefined : !!value;
+    },
+    setOpen: open => ime(0x06, Number(open)) !== undefined,
+    conversion: () => ime(0x01),
+    setConversion: mode => ime(0x02, mode) !== undefined,
+    // WM_INPUTLANGCHANGEREQUEST may be refused. Bound the wait and check the
+    // thread's layout afterward; the message result is not an acknowledgement.
+    select(layout) {
+      const hwnd = control();
+      return !!hwnd && !!SendMessageTimeoutW(hwnd, 0x0050, 0, layout, 0x22, 300, [0]);
+    },
+  };
+}
+
 export const device: Device = {
+  keyboard: keyboardFor,
   cursor() {
     return physical(() => {
       const point = { x: 0, y: 0 };
@@ -119,17 +192,17 @@ export const device: Device = {
   wheel(amount, horizontal) {
     send(mouse(horizontal ? 0x1000 : 0x800, 0, 0, amount));
   },
-  key(name, down) {
-    const code = virtualKey(name);
-    if (code) send(keyboard(code, Number(MapVirtualKeyW(code, 0)), (extended.has(code) ? 1 : 0) | (down ? 0 : 2)));
+  key(name, down, layout) {
+    const code = virtualKey(name, layout);
+    if (code) send(keyboard(code, Number(layout ? MapVirtualKeyExW(code, 0, layout) : MapVirtualKeyW(code, 0)), (extended.has(code) ? 1 : 0) | (down ? 0 : 2)));
   },
   modifiersHeld() {
     return [0x10,0x11,0x12,0x5b,0x5c].some(vk => (Number(GetAsyncKeyState(vk)) & 0x8000) !== 0);
   },
-  printable(char) {
+  printable(char, layout) {
     if (!/^[ -~]$/.test(char) || (Number(GetKeyState(0x14)) & 1)) return;
-    const key = Number(VkKeyScanW(char.charCodeAt(0)));
-    if (key < 0 || key >> 8 > 1 || (key & 0xff) !== virtualKey(char)) return;
+    const key = scan(char, layout);
+    if (key < 0 || key >> 8 > 1 || (key & 0xff) !== virtualKey(char, layout)) return;
     return { key: char, hold: key >> 8 ? ['shift'] : [] };
   },
   text(text) {

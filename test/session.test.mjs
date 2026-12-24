@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { setTimeout as delay } from 'node:timers/promises';
 import { Session } from '../dist/session.js';
+import { InputLanguageError } from '../dist/language.js';
 import { Driver, LiveWindow } from '../dist/cua.js';
 import { controls, toggleAt } from '../dist/controls.js';
 import { Changed, NeedsDesktop, Unsent } from '../dist/world.js';
@@ -223,6 +224,19 @@ test('asking for a schema preserves the selected window, coordinates and visual 
   assert.doesNotMatch(JSON.stringify(session.talk),/inputSchema/);
 });
 
+test('a local keyboard refusal blocks an entire command without a retry or Enter', async () => {
+  for (const action of [{ terminal:'uptime' }, { type:'uptime' }]) {
+    const blocked = async () => { throw new InputLanguageError('請在本機切換為英文鍵盤。'); };
+    const world = new Fake('window', blocked);
+    world.views.get('notepad').terminal = blocked;
+    const { result, requests } = await play([[action, { key:'enter' }]], world, { goal:'在 RDP 終端查 uptime' });
+    assert.equal(result.kind, 'blocked');
+    assert.match(result.reason, /本機/);
+    assert.equal(requests.length, 1);
+    assert.deepEqual(sent(world), []);
+  }
+});
+
 test('a terminal that cannot be read is asked once, then ordinary input takes over', async () => {
   const world = new Fake('window');
   let reads = 0;
@@ -233,6 +247,7 @@ test('a terminal that cannot be read is asked once, then ordinary input takes ov
   assert.equal(reads, 1);
   assert.match(requests[0].instructions, /Optional shortcut: \{"terminal"/);
   assert.doesNotMatch(requests[1].instructions, /Optional shortcut: \{"terminal"/);
+  for (const request of requests.slice(0, 2)) assert.match(request.instructions, /guest indicator.*ENG.*connection change or user takeover/);
   assert.deepEqual(sent(world), ['type', 'key']);
 });
 

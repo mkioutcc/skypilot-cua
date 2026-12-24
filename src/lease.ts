@@ -102,6 +102,7 @@ export class Lease {
       await hand.yield(signal, access, true);
       signal.throwIfAborted();
       if (desk.pid(window) !== pid) throw new Taken('The target window changed before activation. No input was sent.');
+      if (window !== this.window) hand.restoreLanguage();
       front = desk.foreground();
       const cursor = hand.cursor;
       if (front !== window && !desk.raise(window)) throw new NeedsDesktop('Windows refused to activate the requested window.');
@@ -138,6 +139,8 @@ export class Lease {
     const { channel, window, pid } = access;
     if (channel === 'background' || !window || !pid) return this.hand.yield(signal, access);
     await this.take(window, pid, channel, signal);
+    if (access.language === 'english') this.hand.prepareEnglish(window);
+    if (access.language === 'check') this.hand.checkLanguage();
     this.running = true;
     return false;
   }
@@ -152,6 +155,7 @@ export class Lease {
   private async pause(state: 'taken' | 'waited', signal: AbortSignal) {
     signal.throwIfAborted();
     this.paused = true;
+    this.hand.restoreLanguage();
     this.host.show?.(state);
     if (!this.host.attended) {
       await this.hand.quiet(signal);
@@ -195,19 +199,24 @@ export class Lease {
   rest(ms: number) {
     if (!this.held || this.paused) return;
     this.waited += ms;
-    if (this.waited >= restAfter) this.host.show?.('resting');
+    if (this.waited >= restAfter) {
+      this.hand.restoreLanguage();
+      this.host.show?.('resting');
+    }
   }
 
   /** Tells the user at once that their input was noticed, not only before the next step. */
   watch() {
     if (!this.held || this.running || this.paused || this.waited >= restAfter || !this.lost) return;
     this.paused = true;
+    this.hand.restoreLanguage();
     this.host.show?.('taken');
   }
 
   /** Gives the user's window and pointer back, unless they already went on themselves. */
   end() {
     const { origin, hand, desk } = this;
+    hand.restoreLanguage();
     if (!origin) return 0;
     const front = desk.foreground();
     if (!this.paused && !this.isBar(front) && !this.lost) {

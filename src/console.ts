@@ -1,5 +1,6 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { StepError } from './contract.js';
+import { InputLanguageError } from './language.js';
 import { withFocus, type Assistance } from './assist.js';
 import { lineReader } from './ocr.js';
 import { nativeConsole, type Query, type TerminalResult } from './terminal.js';
@@ -146,6 +147,7 @@ export async function queryTerminal(watch: Watch, query: Query, signal: AbortSig
         if (delta > 6 || ((source === 'uia' || delta) && !await read(latest, query.terminal, true))) continue;
         check();
         hand.checkKeyboard();
+        hand.checkLanguage();
         entered = true;
         submitted();
         await hand.key({ key: 'enter', hold: [] }, signal);
@@ -175,6 +177,7 @@ export async function queryTerminal(watch: Watch, query: Query, signal: AbortSig
     return { ready, source, waitMs: Math.round(performance.now() - start) };
   } catch (error) {
     signal.throwIfAborted();
+    if (error instanceof InputLanguageError) throw error;
     if (entered) throw new NeedsDesktop('The command may have run. Check the terminal output. No retry was attempted.');
     if (!typed) throw new Unsent(error instanceof NeedsDesktop || error instanceof Changed ? error.message : 'Terminal readback is unavailable.');
     if (error instanceof Changed) throw new NeedsDesktop(error.message + ' Check the draft. Enter was not pressed.');

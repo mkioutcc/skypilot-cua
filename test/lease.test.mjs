@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { setTimeout as delay } from 'node:timers/promises';
 import { Hand } from '../dist/hand.js';
+import { InputLanguageError } from '../dist/language.js';
 import { Lease } from '../dist/lease.js';
 import { Computer } from '../dist/computer.js';
 import { Taken } from '../dist/world.js';
@@ -10,12 +11,19 @@ const [mail, remote, dialog, bar] = [1, 2, 3, 9];
 const signal = () => AbortSignal.timeout(9000);
 
 /** A desktop with the user's mail in front, the task's window behind it, and SkyPilot's bar. */
-function desktop({ attended = true } = {}) {
+function desktop({ attended = true, keyboard } = {}) {
   const d = { front: mail, touchedAt: -1e9, keyDown: false, raised: [], shown: [], at: [100, 100] };
   const input = () => { d.touchedAt = performance.now(); };
   d.user = { press(window = d.front) { d.front = window; d.keyDown = true; input(); }, nudge() { d.at = [d.at[0] + 30, 100]; input(); } };
   const hand = new Hand({
-    cursor: () => d.at, move: to => { d.at = to; input(); }, button: input, wheel: input, key: input, text: input,
+    cursor: () => d.at, move: to => { d.at = to; input(); }, button: input, wheel: input,
+    keyboard: keyboard && (() => keyboard),
+    printable: key => ({ key, hold: [] }),
+    key(name, down, layout) {
+      input();
+      if (down) keyboard?.received.push([name, keyboard.layout, layout]);
+    },
+    text(text) { input(); keyboard?.received.push(['unicode', text]); },
     idle: () => performance.now() - d.touchedAt, escapeDown: () => false, focus: () => d.front,
     pressed: () => { const any = d.keyDown; d.keyDown = false; return any; },
   });
@@ -26,6 +34,95 @@ function desktop({ attended = true } = {}) {
   d.step = (work = async () => 'typed', abort = signal()) => d.lease.take(remote, remote * 10, 'keyboard', abort).then(() => d.lease.use(abort, work));
   return d;
 }
+
+const chinese = 0x04040404, english = 0x04090409;
+function ime() {
+  return {
+    window: remote, thread: 12, layout: chinese, enabled: true, mode: 1, received: [], switches: [],
+    focused: () => true, current() { return this.layout; }, english: () => english, usesIme: id => id === chinese,
+    open() { return this.enabled; }, setOpen(open) { this.enabled = open; return true; },
+    conversion() { return this.mode; }, setConversion(mode) { this.mode = mode; return true; },
+    select(layout) { this.switches.push(layout); this.layout = layout; this.enabled = false; this.mode = 0; return true; },
+  };
+}
+
+test('physical text and printable keys share one English switch, then return the original IME mode', async () => {
+  const keyboard = ime();
+  const d = desktop({ keyboard });
+  const hand = d.lease.hand;
+  await d.step(() => hand.type('中英abc', signal(), true));
+  await d.step(() => hand.type('abc', signal()));
+  assert.deepEqual(keyboard.received, [['unicode', '中英abc'], ['unicode', 'abc']]);
+  assert.deepEqual(keyboard.switches, []);
+  await d.step(() => hand.type('ab', signal(), true));
+  await d.step(() => hand.key({ key: 'c', hold: [] }, signal()));
+  assert.deepEqual(keyboard.received.slice(2), [...'abc'].map(key => [key, english, english]));
+  assert.deepEqual(keyboard.switches, [english]);
+  d.lease.end();
+  assert.deepEqual(keyboard.switches, [english, chinese]);
+  assert.equal(keyboard.enabled, true);
+  assert.equal(keyboard.mode, 1);
+});
+
+test('no speculative keystrokes or Unicode retry when the layout cannot be confirmed', async () => {
+  for (const refusal of [
+    { select: () => false },
+    { select: () => true },
+    { current: () => 0 },
+    { english: () => undefined, setOpen: () => true },
+    { focused: () => false },
+  ]) {
+    const keyboard = Object.assign(ime(), refusal);
+    const d = desktop({ keyboard });
+    await assert.rejects(d.step(() => d.lease.hand.type('abc\n', signal(), true)), InputLanguageError);
+    assert.deepEqual(keyboard.received, []);
+    d.lease.end();
+  }
+});
+
+test('a layout change mid-command stops the rest including Enter and is never undone', async () => {
+  const keyboard = ime();
+  const d = desktop({ keyboard });
+  keyboard.current = () => keyboard.received.length ? 0x04110411 : keyboard.layout;
+  await assert.rejects(d.step(() => d.lease.hand.type('ab\n', signal(), true)), InputLanguageError);
+  d.lease.end();
+  assert.deepEqual(keyboard.received, [['a', english, english]]);
+  assert.deepEqual(keyboard.switches, [english]);
+});
+
+test('an IME-only keyboard is reopened on takeover, and cancelling partial input also gives it back', async () => {
+  const keyboard = ime();
+  keyboard.english = () => undefined;
+  const d = desktop({ keyboard });
+  await d.step(() => d.lease.hand.type('a', signal(), true));
+  assert.equal(keyboard.enabled, false);
+  await delay(80);
+  d.user.press();
+  d.lease.watch();
+  assert.equal(keyboard.enabled, true);
+  assert.deepEqual(keyboard.switches, []);
+  d.lease.end();
+
+  const stop = new AbortController();
+  const next = desktop({ keyboard });
+  keyboard.setOpen = open => { keyboard.enabled = open; if (!open) stop.abort(); return true; };
+  await assert.rejects(next.step(() => next.lease.hand.type('b\n', stop.signal, true)), { name: 'AbortError' });
+  next.lease.end();
+  assert.equal(keyboard.enabled, true);
+  assert.deepEqual(keyboard.received, [['a', chinese, chinese]]);
+});
+
+test('an English keyboard needs no switch and a later manual change cancels submission', async () => {
+  const keyboard = ime();
+  keyboard.layout = english;
+  const d = desktop({ keyboard });
+  await d.step(() => d.lease.hand.type('a', signal(), true));
+  keyboard.layout = chinese;
+  await assert.rejects(d.step(() => d.lease.hand.key({key:'enter',hold:[]}, signal())), InputLanguageError);
+  d.lease.end();
+  assert.deepEqual(keyboard.switches, []);
+  assert.deepEqual(keyboard.received, [['a', english, english]]);
+});
 
 test('a task takes the foreground once and gives it back at the end', async () => {
   const d = desktop();
@@ -41,11 +138,13 @@ test('a task takes the foreground once and gives it back at the end', async () =
 });
 
 test('native input and nested batches honor the visual hold without activating another target', async () => {
-  const d = desktop();
-  const tools = ['type_text', 'scroll', 'run_steps'].map(name => ({ name, inputSchema: { properties: { delivery_mode: {} } } }));
+  const keyboard = ime();
+  const d = desktop({ keyboard });
+  const tools = ['type_text', 'press_key', 'scroll', 'run_steps'].map(name => ({ name, inputSchema: { properties: { delivery_mode: {} } } }));
   const calls = [];
   const computer = new Computer({ lease: d.lease }, { tools: async () => tools,
     call: async (name, args) => {
+      assert.equal(keyboard.layout, english);
       calls.push({name, args});
       return {content: [], structuredContent: {ok:true, effect:'confirmed'}};
     } });
@@ -63,10 +162,15 @@ test('native input and nested batches honor the visual hold without activating a
   assert.equal(calls[2].args.steps[0].type_text.delivery_mode, 'foreground');
   assert.equal(calls[2].args.steps[1].args.delivery_mode, 'foreground');
   await assert.rejects(run('type_text', {...target, pid:99, text:'wrong window'}), Taken);
+  keyboard.layout = chinese;
+  keyboard.mode = 0;
+  await assert.rejects(run('press_key', {...target, key:'enter', modifiers:[]}), InputLanguageError);
   assert.equal(calls.length,3);
   assert.deepEqual(d.raised, [remote]);
   d.lease.end();
   assert.equal(d.front,mail);
+  assert.deepEqual(keyboard.switches, [english]);
+  assert.equal(keyboard.mode, 0);
 });
 
 test('the first switch waits for a busy user, however long, and "start now" skips the wait', async () => {

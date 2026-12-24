@@ -66,9 +66,9 @@ export async function startApp(executable: string, args: string[] = []) {
 async function here(settings: Settings, task: Task, signal: AbortSignal, started: (running: Running) => void) {
   const page = settings.targets ? undefined : egoRequest(task.goal,task.apps);
   const automatic = !page && settings.execute && !settings.targets && !settings.backgroundOnly && !task.backgroundOnly;
-  const controls = automatic && process.platform === 'win32' ? (await import('./assist.js')).standalone() : undefined;
-  const computer = automatic ? { apps: task.apps, foreground: settings.foreground || task.foreground, lease: controls?.lease } : undefined;
   const trace = loadPreferences().log ? openTrace() : undefined;
+  const controls = automatic && process.platform === 'win32' ? (await import('./assist.js')).standalone(trace) : undefined;
+  const computer = automatic ? { apps: task.apps, foreground: settings.foreground || task.foreground, lease: controls?.lease } : undefined;
   trace?.('start', { from: 'command line', foreground: settings.foreground || task.foreground,
     backgroundOnly: !!(settings.backgroundOnly || task.backgroundOnly), followUp: false });
   const session = new Session({ computer, trace, model: settings.model, execute: settings.execute, instructions: '', maxTurns: settings.maxTurns, timeoutMs: settings.timeoutMs }, page?.goal ?? task.goal);

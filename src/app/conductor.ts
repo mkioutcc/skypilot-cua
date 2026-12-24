@@ -66,7 +66,7 @@ export class Conductor {
       if (paused) this.resume = this.control;
       this.control = taken ? 'taken' : paused ? 'waiting' : this.resume;
       this.feel(this.mood);
-    });
+    }, (event, detail) => this.trace?.(event, detail));
     this.body = { eye: this.eye, hand: this.hand, shell: this.shell() };
   }
 
@@ -418,6 +418,7 @@ export class Conductor {
   async close() {
     this.stop();
     this.hand.release();
+    this.hand.restoreLanguage();
     await this.driver.close().catch(() => {});
   }
 }

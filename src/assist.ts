@@ -5,6 +5,7 @@ import { dispatch, type Shell } from './desktop.js';
 import { Hand } from './hand.js';
 import { channel } from './input.js';
 import { Lease, type Desk } from './lease.js';
+import type { Trace } from './trace.js';
 import { belongsTo, captureRect, desktopReachable, device, foreground, identify, nonActivating, ownedBy, raise, refusesInput, windowAt } from './win32.js';
 import { sameView, targetMoved, type Frame } from './view.js';
 import { Changed, NeedsDesktop, Taken } from './world.js';
@@ -14,8 +15,8 @@ export const desk: Desk = { foreground, raise: window => !refusesInput(window) &
 
 // The CLI, like the desktop host, must recognize its own last input between
 // consecutive gestures. Never share this history with another task.
-export function standalone(): Assistance {
-  const hand = new Hand(device);
+export function standalone(trace?: Trace): Assistance {
+  const hand = new Hand(device, undefined, trace);
   return { hand, lease: new Lease(hand, desk), shield: work => work() };
 }
 
