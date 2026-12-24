@@ -4,7 +4,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { Session } from '../dist/session.js';
 import { LiveWindow } from '../dist/cua.js';
 import { controls, toggleAt } from '../dist/controls.js';
-import { Changed, NeedsDesktop } from '../dist/world.js';
+import { Changed, NeedsDesktop, Unsent } from '../dist/world.js';
 import { stream, told, withRouter } from './router.mjs';
 
 /** A view whose content is a number. Every step increases it unless told otherwise. */
@@ -165,6 +165,58 @@ test('only a new decision on the unchanged area can request a guarded pixel edit
     assert.equal(result.metrics.foregroundLoans,expected);
     assert.equal(told(requests[1]).includes('No local pixel change'),first[0]===60);
   }
+});
+
+test('foreground steps of one reply run in one go, in one hold, until the target changes', async () => {
+  const world = new Fake('window');
+  const view = world.views.get('notepad');
+  const steps = [], log = [];
+  view.preferFocus = () => true;
+  view.assist = async (_signal, step, acquired) => {
+    if (step.text === 'late') throw new Changed('Another window opened.');
+    acquired(!steps.length);
+    steps.push(step.text ?? step.chord.key);
+    world.light += 20;
+  };
+  const { result, requests } = await play([
+    [{ type: 'uptime' }, { key: 'enter' }, { type: 'whoami' }, { key: 'enter' }],
+    [{ type: 'late' }, { key: 'enter' }],
+    [{ done: 'ok', proof: 'both results' }],
+  ], world, { options: { trace: (event, detail) => log.push({ event, ...detail }) } });
+  assert.equal(result.kind, 'done', result.reason);
+  assert.deepEqual(steps, ['uptime', 'enter', 'whoami', 'enter']);
+  assert.equal(requests.length, 3);
+  assert.equal(result.metrics.foregroundLoans, 1);
+  assert.match(told(requests[2]), /Another window opened.*not sent/);
+  assert.deepEqual(log.filter(e => e.event === 'turn').map(e => [e.inputs, e.ended]),
+    [[4, 'reply complete'], [0, 'target changed'], [0, 'done']]);
+  assert.doesNotMatch(JSON.stringify(log), /uptime|whoami|both results/, 'The log must not contain what was typed or seen.');
+});
+
+test('a window that swallows background input gets the real pointer next, one that reacted before does not', () => {
+  const click = { kind: 'click', at: [30, 30], hold: [] };
+  const mute = new LiveWindow({ pid: 1, window: 2 });
+  mute.reacted([click], false);
+  assert.equal(mute.preferFocus(click), false, 'One click may simply have done nothing.');
+  mute.reacted([click], false);
+  assert.equal(mute.preferFocus(click), true);
+  const normal = new LiveWindow({ pid: 1, window: 3 });
+  normal.reacted([click], true);
+  for (let i = 0; i < 3; i++) normal.reacted([click], false);
+  assert.equal(normal.preferFocus(click), false);
+});
+
+test('a terminal that cannot be read is asked once, then ordinary input takes over', async () => {
+  const world = new Fake('window');
+  let reads = 0;
+  world.views.get('notepad').terminal = async () => { reads++; throw new Unsent('Could not verify an empty terminal prompt.'); };
+  const { result, requests } = await play([[{ terminal: 'uptime' }], [{ terminal: 'uptime' }], [{ type: 'uptime' }, { key: 'enter' }], [{ done: 'ok', proof: 'p' }]],
+    world, { goal: '在終端查 uptime' });
+  assert.equal(result.kind, 'done', result.reason);
+  assert.equal(reads, 1);
+  assert.match(requests[0].instructions, /Optional shortcut: \{"terminal"/);
+  assert.doesNotMatch(requests[1].instructions, /Optional shortcut: \{"terminal"/);
+  assert.deepEqual(sent(world), ['type', 'key']);
 });
 
 test('a missing display gets one more read, not another input or an endless monitor loop', async () => {

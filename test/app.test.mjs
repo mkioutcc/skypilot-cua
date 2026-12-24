@@ -3,7 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { mkdtemp, readFile, rm, symlink, mkdir, writeFile } from 'node:fs/promises';
+import { mkdtemp, readdir, readFile, rm, symlink, mkdir, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -133,15 +133,29 @@ test('an explicit background-only task never takes focus, even with a manual for
   });
 });
 
-test('an unsupported shortcut borrows the exact window once and the next step is background again', options, async () => {
-  await withPanel(async panel => {
+/** Whoever sits at this computer gets their window back, whatever the test did. */
+async function keepingFocus(use) {
+  const { foreground, raise } = await import('../dist/win32.js');
+  const before = foreground();
+  try { await use({ foreground, raise, before }); }
+  finally { if (before && foreground() !== before) raise(before); }
+}
+const watchBar = `window.moods=[]; new MutationObserver(() => window.moods.push(document.querySelector('#mood').textContent))
+  .observe(document.querySelector('#mood'),{childList:true,subtree:true});
+  window.modes=[]; new MutationObserver(() => window.modes.push(document.querySelector('#mode').innerText.trim()))
+  .observe(document.querySelector('#mode'),{childList:true,subtree:true});
+  window.holds=[]; new MutationObserver(() => window.holds.push(document.querySelector('#hold').classList.contains('open') ? document.querySelector('#hold').dataset.hold : ''))
+  .observe(document.querySelector('#hold'),{attributes:true})`;
+
+test('an unsupported shortcut takes the exact window once, says so until the task ends, then gives the user their window back', options, async () => {
+  await keepingFocus(async ({ foreground, before }) => withPanel(async panel => {
     const { events, mint } = panel;
-    await withApp(res => stream(res, !events.includes('shortcut') ? [{ key: 'ctrl+shift+f8' }, { click: [10, 10] }]
-      : [nextStep({ mint, events }, { done: 'Verified', proof: 'MINT' })]), async ({ env, requests, bar }) => {
-      await bar(`window.moods=[]; new MutationObserver(() => window.moods.push(document.querySelector('#mood').textContent))
-        .observe(document.querySelector('#mood'),{childList:true,subtree:true});
-        window.modes=[]; new MutationObserver(() => window.modes.push(document.querySelector('#mode').innerText.trim()))
-        .observe(document.querySelector('#mode'),{childList:true,subtree:true})`);
+    let during;
+    await withApp(res => {
+      if (events.includes('shortcut')) during ??= foreground();
+      stream(res, !events.includes('shortcut') ? [{ key: 'ctrl+shift+f8' }] : [nextStep({ mint, events }, { done: 'Verified', proof: 'MINT' })]);
+    }, async ({ env, requests, bar }) => {
+      await bar(watchBar);
       await withMcp([], env, async (_client, call) => {
         const result = (await call('desktop_run', { goal: 'Use the shortcut then click MINT', apps: [{ app: 'SkyPilotFixture' }] })).structuredContent;
         assert.equal(result.kind, 'done', JSON.stringify(result));
@@ -151,13 +165,103 @@ test('an unsupported shortcut borrows the exact window once and the next step is
         assert.ok(requests.length >= 3);
         assert.equal(events.filter(e => e === 'shortcut').length, 1, JSON.stringify(events));
         assert.equal(events.filter(e => e.startsWith('click MINT')).length, 1);
-        const modes = await bar('window.modes');
-        assert.ok(modes.includes('前景') && modes.lastIndexOf('背景') > modes.indexOf('前景'), JSON.stringify(modes));
-        const moods = await bar('window.moods');
-        const typing = moods.findIndex(s => s.includes('前景輸入中'));
-        assert.ok(typing >= 0 && moods.slice(typing+1).some(s => s.includes('背景操作中')), JSON.stringify(moods));
+        const modes = (await bar('window.modes')).filter((mode, i, all) => mode !== all[i - 1]);
+        assert.equal(modes.filter(mode => mode === '前景').length, 1, JSON.stringify(modes));
+        assert.ok(!modes.slice(modes.indexOf('前景')).includes('背景'), JSON.stringify(modes));
+        const holds = (await bar('window.holds')).filter((hold, i, all) => hold !== all[i - 1]);
+        assert.deepEqual(holds.filter(hold => hold !== 'ready'), ['holding', ''], JSON.stringify(holds));
+        assert.notEqual(during, before, 'The window stays in front while the model thinks.');
+        assert.equal(foreground(), before);
       });
     });
+  }));
+});
+
+test('a key press pauses a foreground task until Continue, and nothing is typed in between', options, async () => {
+  const { device } = await import('../dist/win32.js');
+  await keepingFocus(async () => withPanel(async ({ events }) => {
+    const shortcuts = () => events.filter(e => e === 'shortcut').length;
+    let interrupted;
+    await withApp(async (res, n) => {
+      if (n === 2) {
+        device.key('shift', true);
+        device.key('shift', false);
+        interrupted = true;
+        await delay(900);
+      }
+      await stream(res, [n <= 3 && shortcuts() < 2 ? { key: 'ctrl+shift+f8' } : { done: 'Verified', proof: 'Panel' }]);
+    }, async ({ env, requests, dir, bar, capture }) => {
+      await withMcp([], env, async (_client, call) => {
+        const pending = call('desktop_run', { goal: 'Use the shortcut twice', apps: [{ app: 'SkyPilotFixture' }] });
+        await until(async () => await bar(`document.querySelector('#hold.open')?.dataset.hold === 'holding'`), 'the notice');
+        await delay(350);
+        await capture('bar', 'hold-working.png');
+        await until(async () => interrupted && await bar(`document.querySelector('#hold.open')?.dataset.hold === 'taken'`), 'the pause');
+        await delay(1800);
+        assert.equal(shortcuts(), 1);
+        assert.equal(requests.length, 2, 'A paused task must not ask the model again.');
+        assert.equal(await bar(`document.getElementById('hold-go').checkVisibility()`), true);
+        assert.equal((await call('desktop_status')).structuredContent.hold, 'taken');
+        await capture('bar', 'hold-paused.png');
+        await bar(`document.getElementById('hold-go').click()`);
+        const result = (await pending).structuredContent;
+        assert.equal(result.kind, 'done', JSON.stringify(result));
+        assert.equal(shortcuts(), 2);
+        assert.equal(result.metrics.foregroundLoans, 1);
+        assert.match(told(requests[2]), /handed it back/);
+        const [file] = await readdir(join(dir, 'logs'));
+        const holds = (await readFile(join(dir, 'logs', file), 'utf8')).trim().split('\n').map(line => JSON.parse(line)).filter(e => e.event === 'hold').map(e => e.state);
+        assert.deepEqual(holds.filter(state => state !== 'ready').slice(0, 3), ['holding', 'taken', 'holding'], JSON.stringify(holds));
+        assert.equal(holds.at(-1), 'released');
+      });
+    }, { settings: { log: true } });
+  }));
+});
+
+test('a follow-up stays with the last window; after the user moved on it starts where they are and names the last one', options, async () => {
+  const { withRemote } = await import('./terminal.mjs');
+  await keepingFocus(async ({ raise, before }) => withPanel(async () => withRemote('normal', async ({ window }) => {
+    await withApp((res, n) => stream(res, [{ done: '完成' + n, proof: 'seen' }]), async ({ env, requests, bar }) => {
+      const ask = async (words, n) => {
+        await bar(`(() => { const i = document.getElementById('input'); i.value = ${JSON.stringify(words)}; i.dispatchEvent(new Event('input')); document.getElementById('form').requestSubmit(); })()`);
+        await until(async () => (await bar(`document.getElementById('lines').textContent`)).includes('完成' + n) && (await bar('document.getElementById("card").dataset.busy')) === 'false', '完成' + n);
+        return told(requests[n - 1]);
+      };
+      raise(before);
+      assert.match(await ask('在 SkyPilotFixture 看目前的數字', 1), /View: skypilotfixture/i);
+      const next = await ask('再確認一次', 2);
+      assert.match(next, /View: skypilotfixture/i);
+      assert.match(next, /window the previous request worked in/);
+      raise(window);
+      const moved = await ask('這樣正常嗎', 3);
+      assert.match(moved, /View: electron/i);
+      assert.match(moved, /window the user is in now/);
+      assert.match(moved, /previous request worked in \{"app":"SkyPilotFixture"/);
+      assert.match(await ask('打開小畫家', 4), /View: screen/, 'Another app by name is not replaced by the current window.');
+    });
+  })));
+});
+
+test('the action log is off until it is switched on, and holds no request or answer', options, async () => {
+  await withApp(res => stream(res, [{ done: '祕密答案', proof: '已確認' }]), async ({ env, dir, evaluate, bar, capture }) => {
+    const settings = async expression => (await evaluate('settings', expression))[0];
+    const logs = async () => (await readdir(join(dir, 'logs')).catch(() => []));
+    const run = () => invoke(['run', '查看祕密畫面'], env);
+    await run();
+    assert.deepEqual(await logs(), []);
+    await invoke(['app'], env);
+    await bar("document.getElementById('settings').click()");
+    await until(async () => await settings("document.querySelector('#keep-log')?.checked === false"), 'the switch');
+    await settings(`document.querySelector('button[aria-controls="general"]').click()`);
+    await settings("document.querySelector('#keep-log').click(); document.querySelector('#keep-log').scrollIntoView({block:'center'})");
+    await until(async () => JSON.parse(await readFile(join(dir, 'settings.json'), 'utf8')).log === true, 'the saved choice');
+    await delay(300);
+    await capture('settings', 'log-switch.png');
+    await run();
+    const [file] = await logs();
+    const text = await readFile(join(dir, 'logs', file), 'utf8');
+    assert.deepEqual([...new Set(text.trim().split('\n').map(line => JSON.parse(line).event))], ['start', 'look', 'turn', 'end']);
+    assert.doesNotMatch(text, /祕密|已確認/);
   });
 });
 
@@ -258,7 +362,7 @@ test('a pinned bar and an unsent draft survive idle time; foreground is a one-ta
     assert.equal(await bar('document.getElementById("card").dataset.mode'), 'background');
     await bar('document.getElementById("input").value = "再看一次";document.getElementById("form").requestSubmit()');
     await until(async () => (await bar('document.getElementById("lines").innerText')).includes('完成2'), 'a background observation');
-    assert.match(requests.at(-1).instructions, /only read and annotate/);
+    assert.doesNotMatch(requests.at(-1).instructions, /You see a whole screen/);
   });
 });
 

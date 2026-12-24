@@ -16,8 +16,11 @@ await win.webContents.executeJavaScript(`(() => {
   const prompt='ops@demo:~$';
   let output=['Read-only maintenance console', 'Connected to demo', ''], draft=mode==='occupied'?'pending':'', running=false;
   window.receipts=[];
+  let panel=false;
   function draw(){
-    ctx.fillStyle='#101720';ctx.fillRect(0,0,900,450);ctx.fillStyle='#ffffff';ctx.font='24px Consolas';
+    ctx.fillStyle='#101720';ctx.fillRect(0,0,900,450);
+    // A slow connection repaints a large part of the desktop well after the first echo.
+    if(panel){ctx.fillStyle='#35506b';ctx.fillRect(600,0,300,450)}ctx.fillStyle='#ffffff';ctx.font='24px Consolas';
     if (mode==='area') ctx.fillText('Desktop status bar: 12:34',28,425);
     [...output,...running?[]:[prompt+' '+draft]].forEach((line,i)=>ctx.fillText(line,28,55+i*40));
   }
@@ -25,7 +28,8 @@ await win.webContents.executeJavaScript(`(() => {
   window.addEventListener('keydown', e=>{
     if(running || !e.code || e.code==='Unidentified')return;
     if(e.key==='Enter'){
-      window.receipts.push(draft);output.push(prompt+' '+draft);draft='';running=true;draw();
+      window.receipts.push(draft);output.push(prompt+' '+draft);draft='';running=mode!=='late';draw();
+      if(mode==='late'){output=output.slice(-4);setTimeout(()=>{panel=!panel;draw()},600);return;}
       setTimeout(()=>{output.push('Connecting to service');draw()},150);
       setTimeout(()=>{output.push('System running for 42 days');running=mode==='busy';draw()},950);
     }else if(e.key.length===1 && !e.ctrlKey && !e.metaKey && !e.altKey){
