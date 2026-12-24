@@ -3,6 +3,7 @@ import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { z } from 'zod';
+import { efforts } from './effort.js';
 
 /** Settings, speech model and logs of the desktop app. */
 export const home = process.env.SKYPILOT_HOME ?? join(homedir(), '.skypilot');
@@ -13,6 +14,7 @@ const schema = z.object({
   instructions: z.string().max(8000).catch(''),
   pace: z.enum(['deliberate', 'balanced', 'fast']).catch('balanced'),
   speed: z.enum(['default', 'fastest']).catch('default'),
+  effort: z.enum(efforts).catch(''),
   shortcut: z.string().min(1).max(60).catch('Alt+Shift+Space'),
   corner: z.enum(['left', 'center', 'right']).catch('center'),
   note: z.object({ background: color, text: color }).catch({ background: '#17181c', text: '#ffffff' }),

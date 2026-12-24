@@ -87,7 +87,27 @@ fieldset + small, .switch + small { margin-top: -8px; }
   &.main { background: var(--sky); color: #08233a; min-width: 84px; font-weight: 650; &:hover { background: #bdeaff; } }
   &.remove, .routes & { color: #ffb8b2; background: transparent; margin-left: auto; padding-inline: 8px; &:hover { background: #ff958f12; } }
 }
-.result:empty { display: none; }
+.result:empty, #models-status:empty { display: none; }
+#model .group { gap: 12px; padding-block: 16px; }
+.picker-row, .model-speed { display: grid; align-items: end; gap: 12px; grid-template-columns: minmax(0, 1fr) auto; }
+.picker-row button { min-height: 40px; }
+.model-speed { grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr); gap: 18px; }
+.model-speed select { min-height: 42px; }
+#effort-note { white-space: pre-line; }
+body:has(#model:not([hidden])) #toast { bottom: auto; top: 20px; }
+.model-speed select:disabled { color: var(--soft); cursor: default; }
+@supports (appearance: base-select) {
+  #model select, #model select::picker(select) { appearance: base-select; }
+  #model select { align-items: center; overflow: hidden; white-space: nowrap; }
+  #model select::picker-icon, #model option::checkmark { color: var(--sky); }
+  #model select::picker(select) {
+    max-height: min(320px, 45vh); padding: 5px; margin-block: 4px; border-radius: 11px;
+    border: 1px solid #405670; background: #152233; color: var(--ink); box-shadow: 0 10px 26px #0006; scrollbar-width: thin;
+  }
+  #model option { padding: 7px 10px; border-radius: 6px; overflow-wrap: anywhere; }
+  #model option:checked { color: var(--sky); background: #29445e; }
+  #model option:hover { background: #344c65; }
+}
 .good { color: #80eedb; }
 .bad { color: #ffb8b2; }
 .stats {

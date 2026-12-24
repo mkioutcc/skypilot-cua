@@ -1,3 +1,4 @@
+import { efforts } from '../effort.js';
 import type { Preferences } from '../preferences.js';
 import { find } from './bridge.js';
 import type { SettingsState, ToMain } from './messages.js';
@@ -8,7 +9,12 @@ const zh = {
   offHint: '開啟後才會學習和重用路徑與操作方式。關閉後保留既有記錄。', uses: '路徑重用次數', paths: '已記住的路徑',
   model: '模型', modelName: '模型名稱', baseUrl: 'API 網址', key: 'API 金鑰', keySaved: '已加密儲存。留空表示不變更。', keyInherit: '留空則使用 Windows 環境變數。金鑰只會加密存在這台電腦。',
   inherited: '環境變數提供的預設值：{name}（{host}）', none: '尚未設定模型。', save: '儲存', forget: '移除金鑰', test: '儲存並測試連線', testing: '測試中…', works: '連線正常，回應 {detail}',
-  modelSpeed: '模型速度', default: '預設', fastest: '最快', fastestNote: '「最快」會要求優先處理並減少思考，費用通常較高。',
+  modelSpeed: '模型速度', default: '預設', fastest: '最快', fastestNote: '固定送出 reasoning.effort = "low"（減少思考）\n以及 service_tier = "priority"（優先處理，費用可能較高）。',
+  effort: '思考層級', automatic: '自動', automaticNote: '不送出 reasoning.effort，由模型服務決定思考層級。',
+  inheritedEffort: '沿用環境變數，送出 reasoning.effort = "{value}"。', effortNote: '送出 reasoning.effort = "{value}"。支援的層級依模型而異。',
+  reload: '重新載入', loading: '正在讀取模型清單…', manual: '手動輸入…', customModel: '自訂模型 ID', useDefault: '沿用環境變數 · {name}',
+  loadHint: '填好 API 網址和金鑰後，按「重新載入」取得清單。', chooseModel: '請選擇模型或輸入模型 ID。',
+  emptyList: '服務沒有列出模型，請手動輸入。', listError: '無法取得模型清單（{reason}）。可手動輸入模型 ID。',
   work: '操作', actionSpeed: '動作速度', deliberate: '從容', balanced: '平衡', fast: '快速', quiet: '自動選擇視窗操作方式', quietNote: '打字或點擊遠端畫面時直接使用前景，直到任務結束。可辨識的按鈕能在背景操作。關閉後，手動任務改用整個桌面。', instructions: '自訂指示', instructionsHint: '例如：寄信一律用 Outlook。',
   learning: '記住導覽路徑與操作方式', routes: '導覽路徑（{count}）', removeRoute: '忘記',
   learnHint: '依各程式的驗證結果選擇操作方式，並重用已確認的路徑。記錄只存在本機，不含畫面、輸入內容或指令原文。',
@@ -26,7 +32,12 @@ const en: typeof zh = {
   offHint: 'Turn this on to learn and reuse routes and methods. Turning it off keeps existing records.', uses: 'Route reuses', paths: 'Saved routes',
   model: 'Model', modelName: 'Model name', baseUrl: 'API address', key: 'API key', keySaved: 'Stored encrypted. Leave empty to keep it.', keyInherit: 'Leave empty to use the Windows environment variables. The key is only stored encrypted on this computer.',
   inherited: 'Environment defaults: {name} ({host})', none: 'No model is set up yet.', save: 'Save', forget: 'Remove key', test: 'Save and test', testing: 'Testing…', works: 'Connected in {detail}',
-  modelSpeed: 'Model speed', default: 'Default', fastest: 'Fastest', fastestNote: 'Fastest asks for priority processing and less thinking. It usually costs more.',
+  modelSpeed: 'Model speed', default: 'Default', fastest: 'Fastest', fastestNote: 'Sends reasoning.effort = "low" for less reasoning and\nservice_tier = "priority" for priority processing. This may cost more.',
+  effort: 'Reasoning effort', automatic: 'Automatic', automaticNote: 'Omits reasoning.effort so the service decides how much to reason.',
+  inheritedEffort: 'Sends reasoning.effort = "{value}" from the environment.', effortNote: 'Sends reasoning.effort = "{value}". Supported levels vary by model.',
+  reload: 'Reload', loading: 'Loading models…', manual: 'Enter manually…', customModel: 'Custom model ID', useDefault: 'Environment · {name}',
+  loadHint: 'Enter the API address and key, then select Reload.', chooseModel: 'Select a model or enter its ID.',
+  emptyList: 'No models listed. Enter a model ID manually.', listError: 'Could not load models ({reason}). You can enter a model ID manually.',
   work: 'Actions', actionSpeed: 'Action speed', deliberate: 'Deliberate', balanced: 'Balanced', fast: 'Fast', quiet: 'Choose how to operate each window automatically', quietNote: 'Typing and remote clicks use the foreground until the task ends. Recognized buttons can work in the background. Turn off to use the whole desktop for manual tasks.', instructions: 'Custom instructions', instructionsHint: 'For example: Always use Outlook for email.',
   learning: 'Remember routes and action methods', routes: 'Saved routes ({count})', removeRoute: 'Forget',
   learnHint: 'Choose methods by their results in each app and reuse verified routes. Records stay on this computer without screenshots, typed values or request text.',
@@ -103,30 +114,114 @@ function selectPage(page: Page) {
   find('form', HTMLElement).scrollTop = 0;
 }
 
+function speedSettings() {
+  const select = el('select', { id: 'effort', name: 'effort', 'aria-describedby': 'effort-note' },
+    ...efforts.map(value => el('option', { value }, value || t.automatic)));
+  const note = el('small', { id: 'effort-note', role: 'status' });
+  let selected = state.effort;
+  let speed = state.speed;
+  const update = () => {
+    const fastest = speed === 'fastest';
+    const inherited = !state.model.hasKey && state.model.inherited?.effort;
+    select.disabled = fastest;
+    select.value = fastest ? 'low' : selected;
+    note.textContent = fastest ? t.fastestNote : selected ? fill(t.effortNote, { value: selected }) :
+      inherited ? fill(t.inheritedEffort, { value: inherited }) : t.automaticNote;
+  };
+  const mode = choices(t.modelSpeed, 'speed', [['default', t.default], ['fastest', t.fastest]], speed, value => {
+    speed = value;
+    update();
+    void save({ speed });
+  });
+  select.addEventListener('change', () => {
+    selected = efforts[select.selectedIndex]!;
+    update();
+    void save({ effort: selected });
+  });
+  update();
+  return { element: group(el('div', { class: 'model-speed' }, mode, field(t.effort, select)), note), update };
+}
+
 function modelSection() {
   const { model } = state;
-  const name = el('input', { value: model.name, placeholder: model.inherited?.name ?? 'gpt-6.1-terra', spellcheck: 'false' });
+  const speed = speedSettings();
   const url = el('input', { value: model.baseUrl, placeholder: 'https://api.openai.com/v1', spellcheck: 'false', type: 'url' });
-  const key = el('input', { type: 'password', autocomplete: 'off', placeholder: model.hasKey ? '••••••••••••' : '' });
+  const key = el('input', { type: 'password', autocomplete: 'off' });
   const result = el('div', { class: 'result', role: 'status' });
-  const hint = el('small');
+  const hint = el('small', { id: 'key-hint' });
   const source = el('small', { class: 'source' });
   const remove = el('button', { class: 'act remove', type: 'button', click: () => void store('') }, t.forget);
   const refresh = () => {
     const { hasKey, inherited } = state.model;
-    remove.hidden = hasKey === false;
+    remove.hidden = !hasKey;
     key.value = '';
     key.placeholder = hasKey ? '••••••••••••' : '';
     hint.textContent = hasKey ? t.keySaved : t.keyInherit;
     source.hidden = hasKey;
-    source.textContent = inherited ? fill(t.inherited, inherited) : t.none;
+    source.textContent = inherited ? fill(t.inherited, { name: inherited.name || '—', host: inherited.host }) : t.none;
+    speed.update();
   };
   refresh();
+
+  const picker = el('select', { id: 'model-name', name: 'model', 'aria-describedby': 'models-status' });
+  const manual = el('option', { value: '' }, t.manual);
+  const custom = el('input', { id: 'custom-model', maxlength: '180', spellcheck: 'false', autocomplete: 'off' });
+  const customField = field(t.customModel, custom);
+  const status = el('small', { id: 'models-status', role: 'status' });
+  const reload = el('button', { type: 'button', class: 'act', click: () => void load() }, t.reload);
+  const modelName = () => customField.hidden ? picker.value : custom.value.trim();
+  const populate = (ids: string[], name: string, editing: boolean) => {
+    const inherited = !state.model.hasKey && !key.value && state.model.inherited?.name;
+    picker.replaceChildren();
+    if (inherited) picker.append(el('option', { value: '' }, fill(t.useDefault, { name: inherited })));
+    if (name && !ids.includes(name)) ids.unshift(name);
+    for (const id of ids) picker.append(el('option', { value: id }, id));
+    picker.append(manual);
+    picker.value = name;
+    if (editing || (!name && !inherited)) manual.selected = true;
+    customField.hidden = !manual.selected;
+  };
+  picker.addEventListener('change', () => {
+    customField.hidden = !manual.selected;
+    if (manual.selected) custom.focus();
+  });
+  let revision = 0;
+  const load = async () => {
+    const request = ++revision;
+    reload.disabled = true;
+    status.textContent = t.loading;
+    const reply = await sky.ask({ type: 'models', baseUrl: url.value, key: key.value || undefined });
+    if (request !== revision) return;
+    reload.disabled = false;
+    if (reply.ok && reply.models?.length) {
+      populate(reply.models, modelName(), manual.selected);
+      status.textContent = '';
+    } else status.textContent = reply.ok ? t.emptyList : fill(t.listError, { reason: reply.detail });
+  };
+  const reset = (editing: boolean) => {
+    ++revision;
+    reload.disabled = false;
+    status.textContent = t.loadHint;
+    populate([], editing ? modelName() : state.model.name, editing && manual.selected);
+    if (!editing && (state.model.hasKey || state.model.inherited)) void load();
+  };
+  reset(false);
+  for (const input of [url, key]) input.addEventListener('input', () => reset(true));
+
   const store = async (secret = key.value || undefined) => {
     result.textContent = '';
-    const reply = await ask({ type: 'model', name: name.value, baseUrl: url.value, ...(secret === undefined ? {} : { key: secret }) });
+    const name = modelName();
+    if (secret !== '' && !name && (manual.selected || secret || state.model.hasKey)) {
+      toast(t.chooseModel, true);
+      custom.focus();
+      return false;
+    }
+    const changed = secret !== undefined || url.value !== state.model.baseUrl;
+    const reply = await ask({ type: 'model', name, baseUrl: secret === '' ? '' : url.value, key: secret });
     if (reply.ok) {
       refresh();
+      url.value = state.model.baseUrl;
+      if (changed || manual.selected) reset(false);
       toast(t.saved);
     }
     return reply.ok;
@@ -143,14 +238,14 @@ function modelSection() {
     test.disabled = false;
   })() }, t.test);
   const credentials = field(t.key, key);
-  hint.id = 'key-hint';
   key.setAttribute('aria-describedby', hint.id);
   credentials.append(hint);
-  const connection = group(source, field(t.modelName, name), field(t.baseUrl, url), credentials,
+  const models = field(t.modelName, picker);
+  models.append(el('div', { class: 'picker-row' }, picker, reload), status);
+  const connection = group(source, models, customField, field(t.baseUrl, url), credentials,
     el('div', { class: 'actions' }, el('button', { class: 'act main', type: 'button', click: () => void store() }, t.save), test, remove), result);
   connection.addEventListener('input', () => { result.textContent = ''; });
-  return section('model', connection, group(
-    choices(t.modelSpeed, 'speed', [['default', t.default], ['fastest', t.fastest]], state.speed, speed => void save({ speed })), el('small', {}, t.fastestNote)));
+  return section('model', connection, speed.element);
 }
 
 /** Electron's names for the pressed keys, once a real shortcut is complete. */

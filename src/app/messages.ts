@@ -54,12 +54,13 @@ export type FromOverlay = { type: 'ready' } | { type: 'erase'; id: number } | { 
 
 export type SettingsState = Omit<Preferences, 'model' | 'welcomed' | 'hidden'> & {
   locale: string; version: string;
-  model: { name: string; baseUrl: string; hasKey: boolean; inherited?: { name: string; host: string } };
+  model: { name: string; baseUrl: string; hasKey: boolean; inherited?: { name: string; host: string; effort?: string } };
 };
 export type ToMain =
   | { type: 'memory'; action: 'list' | 'on' | 'off' | 'forget' | 'forget-method'; id?: number }
   | { type: 'load' }
   | { type: 'save'; values: Partial<Omit<Preferences, 'model' | 'welcomed' | 'hidden'>> }
+  | { type: 'models'; baseUrl: string; key?: string }
   | { type: 'model'; name: string; baseUrl: string; key?: string }
   | { type: 'test' };
-export type Reply = { ok: true; state?: SettingsState; memory?: ReturnType<typeof import('../memory.js').manageMemory>; detail?: string } | { ok: false; detail: string };
+export type Reply = { ok: true; state?: SettingsState; models?: string[]; memory?: ReturnType<typeof import('../memory.js').manageMemory>; detail?: string } | { ok: false; detail: string };

@@ -53,7 +53,8 @@ async function inspector(port) {
     await mkdir(folder, { recursive: true });
     await writeFile(join(folder, file), Buffer.from(shot.data, 'base64'));
   };
-  return { capture, evaluate, mouse, bar: async expression => (await evaluate('bar', expression))[0] };
+  const escapePicker = () => command('settings', 'Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
+  return { capture, evaluate, mouse, escapePicker, bar: async expression => (await evaluate('bar', expression))[0] };
 }
 
 async function withApp(reply, use, { switches = [], settings = {}, model = true } = {}) {
@@ -712,6 +713,59 @@ test('a minimized app is brought back and used without taking the mouse or the k
   });
 });
 
+test('model and effort menus control the actual request, and Fastest preserves the default effort', options, async () => {
+  await withApp(res => stream(res, [{ done: 'ok' }]), async ({ env, requests, bar, evaluate, capture, escapePicker }) => {
+    const settings = async expression => (await evaluate('settings', expression))[0];
+    const open = async () => {
+      await bar("document.getElementById('settings').click()");
+      await until(async () => await settings(`document.querySelector('#model-name option[value="vision-b"]') !== null`), 'models from the provider');
+    };
+    const choose = (id, value) => settings(`(() => {
+      const select = document.getElementById('${id}');
+      select.value = '${value}'; select.dispatchEvent(new Event('change'));
+    })()`);
+    const check = async (effort, tier) => {
+      const count = requests.length;
+      await settings("document.querySelector('#model .actions button:nth-child(2)').click()");
+      await until(async () => requests.length > count && await settings("!!document.querySelector('#model .result.good')"), 'connection test');
+      assert.equal(requests[count].model, 'vision-b');
+      assert.deepEqual(requests[count].reasoning, effort ? { effort } : undefined);
+      assert.equal(requests[count].service_tier, tier);
+    };
+    await invoke(['app'], env);
+    await open();
+    assert.equal(await settings("document.querySelector('#model-name').value"), 'unlisted-vision');
+    await settings("document.querySelector('#model-name').showPicker()");
+    await capture('settings', 'model-list.png');
+    await escapePicker();
+    await choose('model-name', 'vision-b');
+    await check();
+    await choose('effort', 'high');
+    await check('high');
+    await settings('window.close()').catch(() => {});
+    await until(async () => !(await evaluate('settings', 'true')).length, 'settings to close');
+    await open();
+    assert.equal(await settings("document.querySelector('#model-name').value"), 'vision-b');
+    assert.equal(await settings("document.querySelector('#effort').value"), 'high');
+    await until(async () => await settings("!document.getAnimations().length"), 'settings animation');
+    await capture('settings', 'model-default.png');
+    await settings("document.querySelector('#effort').showPicker()");
+    await capture('settings', 'effort-list.png');
+    await escapePicker();
+    await settings(`document.querySelector('input[value=fastest]').click()`);
+    assert.equal(await settings("document.querySelector('#effort:disabled').value"), 'low');
+    const help = await settings("document.getElementById('effort-note').innerText");
+    assert.match(help, /reasoning.effort = "low"/);
+    assert.match(help, /service_tier = "priority"/);
+    await until(async () => await settings("!document.getAnimations().length && !document.querySelector('#toast.on')"), 'speed transition');
+    await capture('settings', 'model-fastest.png');
+    await check('low', 'priority');
+    await settings("document.querySelector('input[value=default]').click()");
+    assert.equal(await settings("document.querySelector('#effort:enabled').value"), 'high');
+    await check('high');
+  }, { settings: { model: { name: 'unlisted-vision' } } });
+});
+
 test('a first-time user sets up the model in the settings and the next request uses everything chosen there', options, async () => {
   await withApp((res, _n) => stream(res, [{ done: '收到。' }]), async ({ env, requests, dir, bar, evaluate }) => {
     const settings = async expression => (await evaluate('settings', expression))[0];
@@ -720,14 +774,29 @@ test('a first-time user sets up the model in the settings and the next request u
     await until(async () => await settings(`document.querySelectorAll('input').length > 5`), 'the settings');
     assert.equal(await settings(`document.querySelector('nav [aria-current=page]').getAttribute('aria-controls')`), 'model');
     // An address without a key says so instead of quietly using another service.
-    await settings(`(() => { document.querySelectorAll('section:first-child .field input')[1].value = 'https://elsewhere.example/v1'; document.querySelector('.act.main').click(); })()`);
+    await settings(`(() => { document.querySelector('#model [type=url]').value = 'https://elsewhere.example/v1'; document.querySelector('#custom-model').value = 'chosen-model'; document.querySelector('.act.main').click(); })()`);
     await until(async () => /API 金鑰/.test(await settings(`document.getElementById('toast').textContent`)), 'the hint about the key');
     await settings(`document.querySelector('[aria-controls="general"]').click(); document.querySelector('[aria-controls="model"]').click()`);
     assert.equal(await settings(`document.querySelector('#model [type=url]').value`), 'https://elsewhere.example/v1');
-    await settings(`(() => { const [name, url, key] = document.querySelectorAll('section:first-child .field input');
-      name.value = 'chosen-model'; url.value = ${JSON.stringify(env.SKYPILOT_BASE_URL)}; key.value = 'fixture-only'; document.querySelector('.act.main').click(); })()`);
+    await settings(`(() => {
+      const url = document.querySelector('#model [type=url]');
+      const key = document.querySelector('#model [type=password]');
+      url.value = ${JSON.stringify(env.SKYPILOT_BASE_URL)} + '/responses';
+      key.value = 'incorrect'; key.dispatchEvent(new Event('input'));
+      document.querySelector('.picker-row button').click();
+    })()`);
+    await until(async () => (await settings("document.getElementById('models-status').innerText")).includes('401'), 'model list error');
+    assert.equal(await settings("document.querySelector('#custom-model').value"), 'chosen-model');
+    await settings(`(() => {
+      const key = document.querySelector('#model [type=password]');
+      key.value = 'fixture-only'; key.dispatchEvent(new Event('input'));
+      document.querySelector('.picker-row button').click();
+    })()`);
+    await until(async () => await settings(`!!document.querySelector('#model-name option[value="vision-b"]')`), 'list using unsaved credentials');
+    await settings("document.querySelector('.act.main').click()");
     await until(async () => JSON.parse(await readFile(join(dir, 'settings.json'), 'utf8')).model.name === 'chosen-model', 'the saved model');
     await until(async () => await settings(`!document.querySelector('#model [type=password]').value && document.querySelector('.remove').checkVisibility()`), 'encrypted key indicator');
+    await until(async () => await settings(`!!document.querySelector('#model-name option[value="vision-b"]')`), 'list using saved credentials');
     await settings(`document.querySelector('[aria-controls="work"]').click()`);
     await settings(`(() => { const t = document.querySelector('textarea'); t.value = '寄信一律用 Outlook。'; t.dispatchEvent(new Event('change')); document.querySelector('input[name=pace][value=fast]').click(); })()`);
     const saved = await until(async () => { const raw = await readFile(join(dir, 'settings.json'), 'utf8'); return raw.includes('Outlook') && raw.includes('"fast"') && raw; }, 'the saved preferences');

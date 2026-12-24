@@ -26,6 +26,10 @@ export async function withRouter(reply, use) {
   const server = createServer(async (req, res) => {
     const parts = [];
     for await (const part of req) parts.push(part);
+    if (req.method === 'GET' && req.url === '/v1/models' && req.headers.authorization === 'Bearer fixture-only') {
+      res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ data: [{ id: 'vision-b' }, { id: 'vision-a' }] }));
+      return;
+    }
     if (req.url !== '/v1/responses' || req.headers.authorization !== 'Bearer fixture-only') {
       res.writeHead(401).end();
       return;
@@ -41,7 +45,7 @@ export async function withRouter(reply, use) {
   try {
     await use({
       SKYPILOT_MODEL: 'fixture', SKYPILOT_API_KEY: 'fixture-only', SKYPILOT_BASE_URL: url,
-      SKYPILOT_CONFIG: '', SKYPILOT_PROVIDER: '',
+      SKYPILOT_CONFIG: '', SKYPILOT_PROVIDER: '', SKYPILOT_EFFORT: '',
       SKYPILOT_HEADLESS: '1', SKYPILOT_CHANNEL: `test-${process.pid}`,
     }, requests);
   } finally {

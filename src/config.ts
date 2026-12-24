@@ -59,7 +59,7 @@ async function modelEnvironment(options: ModelOptions): Promise<NodeJS.ProcessEn
     SKYPILOT_API_KEY: apiKey, SKYPILOT_EFFORT: env.SKYPILOT_EFFORT, SKYPILOT_PROVIDER: env.SKYPILOT_PROVIDER };
 }
 
-export async function loadModel(options: ModelOptions): Promise<ModelConfig> {
+export async function loadProvider(options: ModelOptions) {
   const env = await modelEnvironment(options);
   const path = options.config ?? env.SKYPILOT_CONFIG;
   const id = options.provider ?? env.SKYPILOT_PROVIDER;
@@ -69,7 +69,6 @@ export async function loadModel(options: ModelOptions): Promise<ModelConfig> {
     apiKeyEnv: 'SKYPILOT_API_KEY', model: undefined,
   };
   const model = options.model ?? env.SKYPILOT_MODEL ?? settings.model;
-  if (!model?.trim() || model.length > 180) throw new AgentError('Choose a vision model with --model or SKYPILOT_MODEL.');
   const authorizedKey = options['key-env'] ?? env.SKYPILOT_KEY_ENV ?? 'SKYPILOT_API_KEY';
   if (path && settings.apiKeyEnv !== authorizedKey) {
     throw new AgentError('Confirm the provider URL and authorize its key variable with --key-env NAME.');
@@ -77,6 +76,13 @@ export async function loadModel(options: ModelOptions): Promise<ModelConfig> {
   const apiKey = env[settings.apiKeyEnv];
   if (!apiKey?.trim()) throw new AgentError(`Set ${settings.apiKeyEnv} in the host environment.`);
   return { url: responsesUrl(settings.baseUrl), model, apiKey, effort: options.effort ?? env.SKYPILOT_EFFORT };
+}
+
+export async function loadModel(options: ModelOptions): Promise<ModelConfig> {
+  const provider = await loadProvider(options);
+  const { model } = provider;
+  if (!model?.trim() || model.length > 180) throw new AgentError('Choose a vision model with --model or SKYPILOT_MODEL.');
+  return { ...provider, model };
 }
 
 export function responsesUrl(baseUrl: string) {

@@ -3,8 +3,8 @@ import { appendFileSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
-import { loadModel, responsesUrl } from '../config.js';
-import { desktopModel } from './provider.js';
+import { loadProvider } from '../config.js';
+import { connection, desktopModel, listModels } from './provider.js';
 import { hold } from '../control.js';
 import { AgentError } from '../contract.js';
 import { manageMemory } from '../memory.js';
@@ -140,7 +140,7 @@ async function begin(background: boolean) {
 
   const state = async (): Promise<SettingsState> => {
     const { model: own, welcomed: _welcomed, hidden: _hidden, ...rest } = preferences;
-    const inherited = await loadModel({}).then(m => ({ name: m.model, host: new URL(m.url).host }), () => undefined);
+    const inherited = await loadProvider({}).then(m => ({ name: m.model ?? '', host: new URL(m.url).host, effort: m.effort }), () => undefined);
     return { ...rest, locale, version, model: { name: own.name, baseUrl: own.baseUrl, hasKey: Boolean(own.key), inherited } };
   };
 
@@ -168,14 +168,13 @@ async function begin(background: boolean) {
         hello();
         return { ok: true, state: await state() };
       }
+      case 'models': {
+        const provider = await connection(preferences.model, message, text.keyNeeded);
+        return { ok: true, models: await listModels(provider) };
+      }
       case 'model': {
+        if (message.key !== '') await connection(preferences.model, message, text.keyNeeded);
         const key = message.key === undefined ? preferences.model.key : message.key ? safeStorage.encryptString(message.key).toString('base64') : '';
-        if (message.baseUrl) {
-          const url = responsesUrl(message.baseUrl);
-          // A key from the environment belongs to its own service and is never sent to another address.
-          const inherited = key ? undefined : await loadModel({}).catch(() => undefined);
-          if (!key && inherited?.url !== url) return { ok: false, detail: text.keyNeeded };
-        }
         update({ model: { name: message.name.trim(), baseUrl: message.baseUrl.trim(), key } });
         return { ok: true, state: await state() };
       }
