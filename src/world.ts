@@ -39,6 +39,7 @@ export interface Surface {
   peek(signal: AbortSignal): Promise<Grid>;
   /** Prefer a real focus lease when background insertion is unreliable. */
   preferFocus?(step: Input, target?: Control): boolean;
+  readonly holding?: boolean;
   /** A fresh read still shows the original state after a delivered toggle. */
   unchangedToggle?(target: Control): void;
   /** A browser launched for this task already supplied a verified empty tab. */
@@ -46,6 +47,7 @@ export interface Surface {
   /** The driver selected a different surface in its last receipt. */
   readonly changedView?: boolean;
   promptVisible?(signal: AbortSignal): Promise<boolean>;
+  warmTerminal?(signal: AbortSignal): void;
   /** Optional one-line echo verification; ordinary input is always independent. */
   terminal?(query: Query, signal: AbortSignal, submitted: () => void, focus: (active: boolean, first?: boolean) => void): Promise<TerminalResult>;
   /** Wake a read-only condition check on a repaint, with a bounded polling fallback. */
@@ -56,7 +58,7 @@ export interface Surface {
   perform(step: Input, signal: AbortSignal, learned?: boolean, target?: Control, receipt?: AbortSignal): Promise<void>;
   /** Optional, scoped to the already selected window. No step means re-observe only. */
   assist?: (signal: AbortSignal, step?: Input, acquired?: (first?: boolean) => void, target?: Control) => Promise<Frame | undefined>;
-  /** Whether the background input of a whole turn showed in the window. */
+  /** Whether the last background action showed a response near its target. */
   reacted?(steps: Input[], visibly: boolean): void;
   /** The view was still changing this long after it had seemed ready. */
   late?(ms: number): void;

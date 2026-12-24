@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { setTimeout as delay } from 'node:timers/promises';
 import { Hand } from '../dist/hand.js';
 import { Lease } from '../dist/lease.js';
+import { Computer } from '../dist/computer.js';
 import { Taken } from '../dist/world.js';
 
 const [mail, remote, dialog, bar] = [1, 2, 3, 9];
@@ -37,6 +38,35 @@ test('a task takes the foreground once and gives it back at the end', async () =
   assert.equal(d.lease.end(), mail);
   assert.deepEqual(d.raised, [remote, mail]);
   assert.equal(d.shown.at(-1), undefined);
+});
+
+test('native input and nested batches honor the visual hold without activating another target', async () => {
+  const d = desktop();
+  const tools = ['type_text', 'scroll', 'run_steps'].map(name => ({ name, inputSchema: { properties: { delivery_mode: {} } } }));
+  const calls = [];
+  const computer = new Computer({ lease: d.lease }, { tools: async () => tools,
+    call: async (name, args) => {
+      calls.push({name, args});
+      return {content: [], structuredContent: {ok:true, effect:'confirmed'}};
+    } });
+  await computer.start(signal());
+  const target = {pid:20, window_id:remote};
+  const run = (cua, args) => computer.execute({cua, args}, signal(), signal());
+  computer.track(target);
+  await run('type_text', {...target, text:'demo'});
+  await run('scroll', {...target, direction:'down', delivery_mode:'background'});
+  await run('run_steps', {...target, steps:[
+    {type_text:{text:'demo',delivery_mode:'background'}},
+    {tool:'scroll',args:{direction:'up',delivery_mode:'background'}},
+  ]});
+  assert.deepEqual(calls.map(c => c.args.delivery_mode), ['foreground','foreground','foreground']);
+  assert.equal(calls[2].args.steps[0].type_text.delivery_mode, 'foreground');
+  assert.equal(calls[2].args.steps[1].args.delivery_mode, 'foreground');
+  await assert.rejects(run('type_text', {...target, pid:99, text:'wrong window'}), Taken);
+  assert.equal(calls.length,3);
+  assert.deepEqual(d.raised, [remote]);
+  d.lease.end();
+  assert.equal(d.front,mail);
 });
 
 test('the first switch waits for a busy user, however long, and "start now" skips the wait', async () => {

@@ -8,6 +8,7 @@ import { Changed, NeedsDesktop, Unsent } from './world.js';
 
 type Watch = {
   pid: number; window: number; app: string; seen: Frame; controls: Assistance;
+  reader?: ReturnType<typeof lineReader>;
   capture: () => Promise<Frame>;
   /** The window in its own resolution, when the frame for the model is a reduced one. */
   sharp?: () => Promise<Pick<Frame, 'data' | 'width' | 'height'> | undefined>;
@@ -79,17 +80,17 @@ export async function queryTerminal(watch: Watch, query: Query, signal: AbortSig
       throw new StepError('The terminal pane is outside the current view.');
     }
   }
-  const reader = lineReader(signal);
+  const reader = watch.reader ?? lineReader(signal);
   if (!reader) throw new Unsent('Terminal readback is unavailable.');
   const source: TerminalResult['source'] = nativeConsole(watch.app) ? 'uia' : 'ocr';
   let prompt = query.prompt;
   const read = async (frame: Frame, command: string, focused = false) => {
     let lines;
-    if (source === 'uia') lines = await reader.read({ window, focused });
+    if (source === 'uia') lines = await reader.read({ window, focused }, signal);
     else {
       const picture = await watch.sharp?.() ?? frame;
       const area = query.area?.map((v, i) => Math.round(v * (i % 2 ? picture.height / frame.height : picture.width / frame.width)));
-      lines = await reader.read({ image: picture.data, area });
+      lines = await reader.read({ image: picture.data, area }, signal);
       if (!area) lines = inputLines(lines, prompt);
     }
     if (!prompt && !command) prompt = lines.find(idlePrompt);
@@ -178,5 +179,5 @@ export async function queryTerminal(watch: Watch, query: Query, signal: AbortSig
     if (!typed) throw new Unsent(error instanceof NeedsDesktop || error instanceof Changed ? error.message : 'Terminal readback is unavailable.');
     if (error instanceof Changed) throw new NeedsDesktop(error.message + ' Check the draft. Enter was not pressed.');
     throw new NeedsDesktop('Could not verify the command echo. Enter was not pressed. Check the draft before continuing.');
-  } finally { reader.close(); }
+  } finally { if (!watch.reader) reader.close(); }
 }

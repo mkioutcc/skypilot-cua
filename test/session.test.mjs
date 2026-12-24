@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { setTimeout as delay } from 'node:timers/promises';
 import { Session } from '../dist/session.js';
-import { LiveWindow } from '../dist/cua.js';
+import { Driver, LiveWindow } from '../dist/cua.js';
 import { controls, toggleAt } from '../dist/controls.js';
 import { Changed, NeedsDesktop, Unsent } from '../dist/world.js';
 import { stream, told, withRouter } from './router.mjs';
@@ -193,7 +193,7 @@ test('foreground steps of one reply run in one go, in one hold, until the target
   assert.doesNotMatch(JSON.stringify(log), /uptime|whoami|both results/, 'The log must not contain what was typed or seen.');
 });
 
-test('a window that swallows background input gets the real pointer next, one that reacted before does not', () => {
+test('a past response does not hide later missed clicks on the same window', () => {
   const click = { kind: 'click', at: [30, 30], hold: [] };
   const mute = new LiveWindow({ pid: 1, window: 2 });
   mute.reacted([click], false);
@@ -202,8 +202,25 @@ test('a window that swallows background input gets the real pointer next, one th
   assert.equal(mute.preferFocus(click), true);
   const normal = new LiveWindow({ pid: 1, window: 3 });
   normal.reacted([click], true);
-  for (let i = 0; i < 3; i++) normal.reacted([click], false);
+  normal.reacted([click], false);
   assert.equal(normal.preferFocus(click), false);
+  normal.reacted([click], false);
+  assert.equal(normal.preferFocus(click), true);
+});
+
+test('asking for a schema preserves the selected window, coordinates and visual action route', async t => {
+  const world = new Fake('window');
+  world.views.get('notepad').target = {pid:10,window_id:20};
+  t.mock.method(Driver.prototype,'tools',async () => [{name:'click',inputSchema:{type:'object'}}]);
+  const {result,requests,session} = await play([
+    [{describe:'click'}],[{click:[20,30]}],[{done:'clicked',proof:'checked'}],
+  ],world,{options:{computer:{}}});
+  assert.equal(result.kind,'done');
+  assert.deepEqual(sent(world),['click']);
+  assert.doesNotMatch(requests[0].instructions,/Available tools:|Prefer background/);
+  assert.match(told(requests[1]), /View: notepad.*\n[\s\S]*inputSchema/);
+  assert.doesNotMatch(told(requests[2]),/inputSchema/);
+  assert.doesNotMatch(JSON.stringify(session.talk),/inputSchema/);
 });
 
 test('a terminal that cannot be read is asked once, then ordinary input takes over', async () => {
@@ -436,6 +453,46 @@ test('a page that finishes loading while the model thinks is looked at again bef
   assert.equal(requests.length, 2);
   assert.equal(result.metrics.turns, 1);
   assert.ok(result.metrics.elapsedMs < 850, 'The old answer is not awaited.');
+});
+
+test('a moving panel can cancel one stale plan but not a verified answer from a stable region', async () => {
+  const world = new Fake('window');
+  const view = world.views.get('notepad');
+  const pixels = new Uint8Array(100);
+  pixels[0] = 200;
+  view.peek = async () => ({columns:10, rows:10, light:pixels.slice()});
+  view.observe = async () => ({width:80,height:80,data:'AA==',mimeType:'image/png',grid:await view.peek()});
+  const repaint = reply => async res => {
+    pixels.fill(pixels[99]+50, 60);
+    await delay(450);
+    if (!res.destroyed) await stream(res, [reply]);
+  };
+  const {result,requests} = await play([
+    repaint({click:[12,60]}), repaint({done:'Verified',proof:'upper left',evidenceArea:[0,0,32,24]}),
+    [{ask:'unnecessary retry'}],
+  ], world);
+  assert.equal(result.answer, 'Verified');
+  assert.equal(requests.length,2);
+  assert.equal(result.metrics.cancelledRequests,1);
+  assert.deepEqual(world.sent,[]);
+});
+
+test('a change inside the evidence area rejects an answer even below the whole-image threshold', async () => {
+  const world = new Fake('window');
+  const view = world.views.get('notepad');
+  const frame = view.observe;
+  let reads = 0;
+  view.observe = async () => {
+    const next = await frame();
+    next.grid.light[0] = ++reads === 1 ? 100 : 200;
+    return next;
+  };
+  const {result, requests} = await play([
+    [{done:'stale',proof:'upper left',evidenceArea:[0,0,24,24]}],
+    [{done:'new',proof:'upper left',evidenceArea:[0,0,24,24]}],
+  ],world);
+  assert.equal(result.answer,'new');
+  assert.equal(requests.length,2);
 });
 
 test('a view that never rests does not keep the model from answering', async () => {

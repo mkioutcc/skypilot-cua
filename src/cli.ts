@@ -33,8 +33,9 @@ Model:   SKYPILOT_MODEL, SKYPILOT_BASE_URL and SKYPILOT_API_KEY
          or --model ID [--config FILE [--provider ID] [--key-env NAME]] [--effort low]
 Optional limits: --max-turns N (2-200), --timeout SECONDS (5-3600). No task limits by default.
 
---plan shows the next steps without input. Windows starts in the background and borrows
-focus when needed. Use --background to forbid that, or --foreground to start on screen.
+--plan shows the next steps without input. Windows uses the selected window and takes
+focus for typing or pixel-only input. Use --background to forbid focus changes, or
+--foreground to start on screen.
 Stop a task with Ctrl+C, skypilot stop, or Esc twice while the desktop app runs.
 While a task runs, type a correction and press Enter to steer.`;
 

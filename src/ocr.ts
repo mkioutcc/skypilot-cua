@@ -52,8 +52,7 @@ if (!$line -or $line.Length -gt 4300) { throw 'unavailable' }
 return $line
 `;
 
-// One short-lived worker per readback transaction. No network, files, clipboard,
-// shell interpolation or evaluation.
+// Only the worker is shared. Every request rebinds the target and reads fresh bytes.
 const reader = String.raw`
 $ErrorActionPreference='Stop'
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
@@ -130,17 +129,18 @@ export function lineReader(signal: AbortSignal) {
   if (!process.env.SystemRoot || process.platform !== 'win32') return;
   const exe = join(process.env.SystemRoot, 'System32/WindowsPowerShell/v1.0/powershell.exe');
   const child = spawn(exe, ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', reader], {
-    windowsHide: true, stdio: ['pipe','pipe','ignore'], signal, timeout: 24000,
+    windowsHide: true, stdio: ['pipe','pipe','ignore'], signal,
   });
   const lines = createInterface({ input: child.stdout });
   const close = () => { lines.close(); if (child.exitCode === null && !child.killed) child.kill(); };
   child.on('error', close);
   child.stdin.on('error', close);
-  return { close, async read(data: Read): Promise<string[]> {
+  return { close, get active() { return !child.killed && child.exitCode === null; }, async read(data: Read, turn = signal): Promise<string[]> {
     signal.throwIfAborted();
+    turn.throwIfAborted();
     if (child.killed || child.exitCode !== null || ('image' in data && data.image.length > 16e6)) return [];
     try {
-      const deadline = AbortSignal.any([signal, AbortSignal.timeout(2500)]);
+      const deadline = AbortSignal.any([signal, turn, AbortSignal.timeout(2500)]);
       const response = once(lines, 'line', { signal: deadline });
       child.stdin.write(JSON.stringify(data) + '\n');
       const [raw] = await response;
@@ -149,6 +149,7 @@ export function lineReader(signal: AbortSignal) {
       // Never consume a late reply as evidence for another frame.
       close();
       signal.throwIfAborted();
+      turn.throwIfAborted();
     }
     return [];
   } };

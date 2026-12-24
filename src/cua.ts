@@ -8,8 +8,9 @@ import { imageSize } from 'image-size';
 import { z } from 'zod';
 import { AgentError, pidSchema, type Input, type Point } from './contract.js';
 import { setTimeout as delay } from 'node:timers/promises';
-import { center, clickHandle, controls, editOf, pixelArea, sameControl, toggleAt, unique, type Control } from './controls.js';
+import { center, clickHandle, contains, controls, editOf, pixelArea, sameControl, toggleAt, unique, type Control } from './controls.js';
 import { Methods } from './methods.js';
+import { lineReader } from './ocr.js';
 import { navigationMap } from './navigation.js';
 import { version } from './version.js';
 import { changedCells, identical, mostlySame, pngGrid, sameView, targetMoved, type Frame } from './view.js';
@@ -220,30 +221,29 @@ export class LiveWindow implements Surface {
     this.methods.feedback(item, verified);
   }
   private responseMs = 80;
+  private lastInput?: { at: number; submit: boolean };
+  private observationDelay = 0;
   private updates = 0;
   private receiptVersion = -1;
   private readonly refused = new Set<string>();
   private readonly unreliable = new Set<string>();
   private readonly controls?: () => Promise<Assistance>;
   private fallback?: Assistance;
-  private readonly reacts = new Set<Channel>();
   private readonly silent = new Map<Channel, number>();
   /** How long this window keeps repainting after it first seems ready. Zero for most windows. */
   private lagMs = 0;
 
   late(ms: number) {
-    if (ms <= 1500) this.lagMs = Math.min(1200, Math.max(this.lagMs, Math.round(ms * 1.25)));
+    // The watcher starts after the first capture, but the next wait starts at input.
+    if (ms <= 1500) this.lagMs = Math.min(1200, Math.max(this.lagMs, this.observationDelay + Math.round(ms * 1.25)));
   }
 
-  /** Some windows accept background input without acting on it. One that never showed an effect
-   * gets real input from then on. Text is conclusive at once, other steps may simply do nothing. */
+  /** A menu or document can change behavior without changing its window handle. */
   reacted(steps: Input[], visibly: boolean) {
     for (const step of steps) {
       const use = channel(step);
-      if (visibly) {
-        this.reacts.add(use);
-        this.silent.delete(use);
-      } else if (!this.reacts.has(use)) this.silent.set(use, (this.silent.get(use) ?? 0) + (step.kind === 'type' ? 2 : 1));
+      if (visibly) this.silent.delete(use);
+      else this.silent.set(use, (this.silent.get(use) ?? 0) + (step.kind === 'type' ? 2 : 1));
     }
   }
 
@@ -256,6 +256,7 @@ export class LiveWindow implements Surface {
 
   readonly assist?: Surface['assist'];
   private readonly input?: 'native' | 'physical';
+  private pixelFocus = false;
   private address?: AddressBar;
   private useElement(item: Control) {
     return !!clickHandle(item) && !this.unreliable.has('element:' + toggleKey(item));
@@ -266,20 +267,44 @@ export class LiveWindow implements Surface {
     const route = (actual ? actual === 'element' : this.useElement(target)) ? 'element:' : 'pixel:';
     this.unreliable.add(route + toggleKey(target));
   }
+  private get lease() {
+    return typeof this.options.auto === 'object' ? this.options.auto.lease : this.fallback?.lease;
+  }
+  get holding() {
+    return !!this.options.window && !!this.lease?.owns(this.options.window);
+  }
+  private pixels(step: Input) {
+    const at = 'at' in step ? step.at : undefined;
+    // Chromium exposes a full-page Document with set_value even over a canvas.
+    // Only a concrete control at the point is evidence for background delivery.
+    return !!this.seen && !!at && !this.seen.controls?.items.some(item => contains(item.rect, at));
+  }
+  private physical(step?: Input, control?: Control) {
+    if (this.input) return this.input === 'physical';
+    if (step?.kind !== 'type' || control || !this.seen || this.address?.entry(step, this.seen)) return false;
+    if (step.at) return this.pixels(step);
+    return this.pixelFocus || !this.seen.controls?.items.some(c => c.role === 'Edit' && !c.addressBar);
+  }
   preferFocus(step: Input, target?: Control) {
+    const { window, pid } = this.options;
+    if (window && this.lease?.prefers(window, pid)) return true;
     if (this.seen && this.address?.entry(step, this.seen)) return true;
     if (target?.toggle && step.kind === 'click' && !step.hold.length) {
       return !this.useElement(target) && this.unreliable.has('pixel:' + toggleKey(target));
     }
     if (target) return false;
+    if (step.kind === 'key' || step.kind === 'type' || this.pixels(step)) return true;
     if (step.kind === 'click' && step.localEdit) return true;
-    return !!this.input || (this.silent.get(channel(step)) ?? 0) >= 2 || this.unreliable.has(capability(step)) ||
-      ((step.kind === 'key' || step.kind === 'type') && this.seen?.window !== this.options.window);
+    return !!this.input || (this.silent.get(channel(step)) ?? 0) >= 2 || this.unreliable.has(capability(step));
   }
   get freshTab() { return !!this.seen && !!this.address?.freshTab(this.seen); }
   get changedView() { return !!this.current && !!this.seen && !sameView(this.current, this.seen); }
   readonly terminal?: Surface['terminal'];
   readonly promptVisible?: Surface['promptVisible'];
+  private reader?: ReturnType<typeof lineReader>;
+  warmTerminal(signal: AbortSignal) {
+    if (!this.reader?.active) this.reader = lineReader(signal);
+  }
 
   get target() {
     const window_id = this.seen?.window ?? this.options.window;
@@ -326,7 +351,7 @@ export class LiveWindow implements Surface {
           return frame;
         };
         const sharp = Math.max(seen.width, seen.height) >= previewLimit ? () => this.sharp(signal) : undefined;
-        return queryTerminal({ pid, window, seen, app, bound, sharp, controls: await assistance(),
+        return queryTerminal({ pid, window, seen, app, bound, sharp, reader: this.reader, controls: await assistance(),
           change: ms => this.waitForChange(ms, signal), capture, focus }, query, signal, submitted);
       };
       this.assist = async (signal, step, acquired, control) => {
@@ -337,6 +362,13 @@ export class LiveWindow implements Surface {
           // old window back into selection while a menu covers its controls.
           const frame = await this.capture(step && this.current ? {} : { window: target }, signal);
           if (frame.window !== target) throw new Changed('Another window opened.');
+          if (step?.kind === 'type' && control && editOf(control)?.matches('')) {
+            const map = this.project(frame, await this.tree(signal));
+            const field = unique(map, control.label, 'Edit');
+            if (!field || !editOf(field)?.matches('') || map?.title !== this.seen?.controls?.title || !sameControl(control, field)) {
+              throw new Changed('The empty field changed before typing. No text was sent.');
+            }
+          }
           if (step?.kind === 'click' && (control?.toggle || step.localEdit)) {
             const map = this.project(frame, await this.tree(signal));
             if (!map || !this.seen || map.title !== this.seen.controls?.title) throw new Changed('The window changed while coming to the front.');
@@ -349,9 +381,17 @@ export class LiveWindow implements Surface {
           }
           if (!step) this.seen = frame;
           return frame;
-        }, await assistance(), step, this.seen, this.input === 'physical', window, this.address, acquired);
-        // The next step of the same reply checks the window as this one left it.
-        if (step) await this.waitForChange(Math.max(80, this.lagMs), signal);
+        }, await assistance(), step, this.seen, this.physical(step, control), window, this.address, acquired);
+        if (step && 'at' in step && step.at && step.kind !== 'hover' && step.kind !== 'scroll') {
+          this.pixelFocus = !control && this.pixels(step);
+        }
+        // Every next step has a fresh preflight. Only the observation at the
+        // end of the batch should spend the window's repaint budget.
+        if (step) {
+          const submit = step.kind === 'key' ? (step.following?.at(-1) ?? step.chord).key === 'enter' :
+            step.kind === 'type' && step.text.endsWith('\n');
+          this.lastInput = { at: performance.now(), submit };
+        }
         return observed;
       };
     }
@@ -490,6 +530,7 @@ export class LiveWindow implements Surface {
       this.reconnected = true;
       this.refused.clear();
       this.unreliable.clear();
+      this.silent.clear();
       await this.client.close().catch(() => {});
       this.client = this.createClient();
       this.current = undefined;
@@ -515,6 +556,8 @@ export class LiveWindow implements Surface {
       }
     }
     const current = this.current;
+    const afterInput = this.lastInput;
+    this.lastInput = undefined;
     const answered = !!(settle && this.receiptVersion >= 0 && current && this.seen && current !== this.seen && current.grid.columns &&
       current.window === this.seen.window && !identical(this.seen.grid, current.grid));
     // Reuse only an action receipt that already shows a change and has not been superseded.
@@ -527,14 +570,22 @@ export class LiveWindow implements Surface {
         await delay(48, undefined, { signal });
         if (this.updates === version) return current;
       }
-      let frame = await this.capture(settle ? { wait_for: 'change', wait_ms: answered ? 40 : 700 } : {}, signal);
+      const start = afterInput?.at ?? performance.now();
+      // A pending notification at Enter can still be for the preceding text
+      // echo. Coalesce the first response, not every keystroke in the batch.
+      if (settle && afterInput?.submit) {
+        const left = start + 120 - performance.now();
+        if (left > 0) await delay(left, undefined, { signal });
+      }
+      const wait = afterInput ? (this.dirty || afterInput.submit ? 0 : this.responseMs) : answered ? 40 : 700;
+      let frame = await this.capture(settle && wait ? { wait_for: 'change', wait_ms: wait } : {}, signal);
       for (let i = 0; settle && this.dirty && i < 4; i++) {
         const next = await this.capture({ wait_for: 'change', wait_ms: 60 + i * 40 }, signal);
         const stable = identical(next.grid, frame.grid);
         frame = next;
         if (stable) break;
       }
-      return settle && this.lagMs ? this.calm(frame, signal) : frame;
+      return settle && this.lagMs ? this.calm(frame, signal, start) : frame;
     };
     // Don't pair a pre-update tree with a frame we are still waiting for.
     const parallel = !settle || answered;
@@ -574,24 +625,26 @@ export class LiveWindow implements Surface {
       this.address = new AddressBar(frame.window, this.options.launched);
     }
     if (this.seen && (!sameView(this.seen, frame) || this.seen.controls?.title !== frame.controls?.title)) {
+      this.pixelFocus = false;
       this.refused.clear();
       this.unreliable.clear();
+      this.silent.clear();
     }
+    this.observationDelay = afterInput ? Math.round(performance.now() - afterInput.at) : 0;
     this.seen = frame;
     return frame;
   }
 
   /** Waits as long as this window has been late before. Asking the model about a view that is
    * about to change costs far more than the wait. */
-  private async calm(frame: LiveFrame, signal: AbortSignal) {
-    const start = performance.now();
+  private async calm(frame: LiveFrame, signal: AbortSignal, start: number) {
     let until = start + this.lagMs;
     let changed = false;
-    for (let left = this.lagMs; left > 0; left = Math.min(until, start + 3 * this.lagMs) - performance.now()) {
+    for (let left = until - performance.now(); left > 0; left = Math.min(until, start + 2 * this.lagMs) - performance.now()) {
       const next = await this.capture({ wait_for: 'change', wait_ms: Math.ceil(left) }, signal);
       if (!mostlySame(frame.grid, next.grid)) {
         changed = true;
-        until = performance.now() + this.lagMs;
+        until = Math.max(until, performance.now() + 120);
       }
       frame = next;
     }
@@ -778,7 +831,10 @@ export class LiveWindow implements Surface {
         if (error instanceof Unsent && this.assist && !learned) this.refused.add(route);
         // Never retry this action. If the model chooses a new action after
         // seeing the result, avoid the unreliable channel on this window.
-        else if (error instanceof NeedsDesktop && this.assist && !learned) this.unreliable.add(route);
+        else if (error instanceof NeedsDesktop && this.assist && !learned) {
+          this.unreliable.add(route);
+          this.lease?.uncertain(seen.window, this.options.pid);
+        }
         throw error;
       }
     }
@@ -851,6 +907,7 @@ export class LiveWindow implements Surface {
   }
 
   async close() {
+    this.reader?.close();
     this.methods.close();
     this.fallback?.lease.end();
     if (this.current) await this.client.callTool({ name: 'computer', arguments: { stop: true } }, undefined, { timeout: 800 }).catch(() => {});

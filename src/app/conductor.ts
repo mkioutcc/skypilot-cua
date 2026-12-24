@@ -59,7 +59,10 @@ export class Conductor {
     setup.bar.window.hookWindowMessage(0x0021, () => { this.lastUserWindow(); });
     this.eye = new LiveEye(() => this.lastUserWindow());
     this.hand = new Hand(device, (paused, taken) => {
-      if (this.lease?.asking) return this.show(paused ? 'ready' : undefined);
+      if (this.lease?.asking) {
+        if (paused) this.show('ready');
+        return;
+      }
       if (paused) this.resume = this.control;
       this.control = taken ? 'taken' : paused ? 'waiting' : this.resume;
       this.feel(this.mood);
@@ -279,7 +282,8 @@ export class Conductor {
     const page = request.speaking ? undefined : egoRequest(request.goal,request.apps);
     const { instructions, pace, log } = this.setup.preferences();
     const trace = this.trace = log ? openTrace() : undefined;
-    trace?.('start', { from: request.from === undefined ? 'bar' : 'agent', foreground: request.foreground, followUp: talk.length > 0 });
+    trace?.('start', { from: request.from === undefined ? 'bar' : 'agent', foreground: request.foreground,
+      backgroundOnly: !!request.backgroundOnly, followUp: talk.length > 0 });
     const origin = this.lastUserWindow() && request.from === undefined ? this.userWindow : undefined;
     this.hand.pace = pace;
     this.task = request;
@@ -288,7 +292,7 @@ export class Conductor {
       own: window => this.ours(window), user: () => this.lastUserWindow() });
     const session = new Session(
       { trace, model: this.setup.model, execute: !request.plan, instructions, maxTurns: request.maxTurns, timeoutMs: request.timeoutMs,
-        computer: page || request.plan || request.backgroundOnly ? undefined : {apps:request.apps, foreground:request.foreground, yieldInput: lease.admit.bind(lease), inputSent: lease.sent.bind(lease)} }, page?.goal ?? request.goal,
+        computer: page || request.plan || request.backgroundOnly ? undefined : {apps:request.apps, foreground:request.foreground, lease} }, page?.goal ?? request.goal,
       { stage: this.stage(), talk, speaking: request.speaking });
     this.session = session;
     if (request.speaking) this.spoken = session;

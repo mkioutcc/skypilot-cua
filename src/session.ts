@@ -17,7 +17,7 @@ import { Timing } from './timing.js';
 import type { Trace } from './trace.js';
 import { Navigation } from './navigation.js';
 import { instructions } from './prompt.js';
-import { cell, changedCells, dragEffect, identical, mostlySame, sameView, type Frame } from './view.js';
+import { cell, changedCells, dragEffect, identical, mostlySame, sameEvidence, sameView, type Frame } from './view.js';
 import { AddressBlocked, opensTab } from './address.js';
 import { Progress } from './progress.js';
 import { Changed, NeedsDesktop, Taken, Unsent, followAction, type Phase, type Stage, type Surface, type World } from './world.js';
@@ -56,6 +56,7 @@ export class Session {
   private model?: ModelConfig;
   private socket?: ResponsesSocket;
   private computer?: Computer;
+  private schema?: string;
   private turns = 0;
   private dispatched = 0;
   private modelMs = 0;
@@ -183,7 +184,9 @@ export class Session {
     await world?.close().catch(() => {});
     const { requests, cancelledRequests } = this.timing.status();
     this.trace('end', { kind: outcome.kind, turns: this.turns, requests, cancelledRequests, inputs: this.dispatched,
-      foregroundLoans: this.stats.foregroundLoans, modelMs: Math.round(this.modelMs), observeMs: this.stats.observeMs, inputMs: this.stats.inputMs });
+      foregroundLoans: this.stats.foregroundLoans, modelMs: Math.round(this.modelMs), observeMs: this.stats.observeMs, inputMs: this.stats.inputMs,
+      firstActionMs: this.stats.firstActionMs ?? undefined, terminalSubmissions: this.stats.terminalSubmissions,
+      terminalWaitMs: this.stats.terminalWaitMs, uncertainInputs: this.stats.uncertainInputs, captures: this.stats.captures });
     if (outcome.kind !== 'done') this.tell('user', `[That task ended: ${outcome.kind === 'planned' ? 'plan only' : outcome.reason}]`);
     return { ...outcome, metrics: this.status() };
   }
@@ -212,37 +215,45 @@ export class Session {
 
   /** Never transfer uncertain input. After a no-op the model must see the new frame and
    * choose a different approach before it can borrow focus. */
-  private async act(surface: Surface, step: Input, signal: AbortSignal, receipt: AbortSignal, learned: boolean, previous: Input[], target?: Control, fill = false) {
+  private async act(world: World, step: Input, signal: AbortSignal, receipt: AbortSignal, learned: boolean, previous: Input[], target?: Control, fill = false) {
+    const surface = this.surface(world);
     this.enter('acting');
     const started = performance.now();
     this.stats.firstActionMs ??= Math.round(started - this.start);
-    let route = 'background';
+    let route = world.kind === 'desktop' ? 'foreground' : 'background';
+    let reason = world.kind === 'desktop' ? 'desktop' : world.pageOnly ? 'page' : 'control';
+    let delivered = false;
     try {
-      if (fill) {
+      if (fill && !surface.holding) {
         route = 'field';
         if (!surface.fill || !target || step.kind !== 'type') throw new StepError('No verified background field is available.');
         await surface.fill(target, step.text, signal, receipt);
+        delivered = true;
         return false;
       }
       // Console hosts can acknowledge background typing without putting text
       // in the shell. For ordinary mouse/keyboard input use the focused pane.
-      const alternative = surface.assist && !learned && (surface.preferFocus?.(step, target) ||
-        (!target && (step.kind === 'drag' || (previous.length && previous.every(input => input.kind !== step.kind)))));
+      const changeMethod = !target && (step.kind === 'drag' || (previous.length && previous.every(input => input.kind !== step.kind)));
+      const alternative = surface.assist && (surface.holding || (!learned && (surface.preferFocus?.(step, target) || changeMethod)));
+      if (alternative) reason = surface.holding ? 'held' : channel(step) === 'keyboard' ? 'keyboard' : 'pointer';
       if (!alternative) {
         try {
           await surface.perform(step, signal, learned, target, receipt);
+          delivered = true;
           return false;
         } catch (error) {
           if (!(error instanceof Unsent) || !surface.assist || learned) throw error;
+          reason = 'refused';
         }
       }
       route = 'foreground';
       await this.assist(surface, signal, step, target);
+      delivered = true;
       return true;
     } finally {
       const ms = Math.round(performance.now() - started);
       this.stats.inputMs += ms;
-      this.trace('step', { turn: this.turns, view: this.active, kind: step.kind, route, ms });
+      this.trace('step', { turn: this.turns, view: this.active, kind: step.kind, route, reason, returned: delivered, ms });
     }
   }
 
@@ -250,6 +261,10 @@ export class Session {
     if (!surface.terminal || this.unreadable.has(surface)) return 'Terminal shortcut unavailable here. No input sent. Use normal mouse and keyboard actions.';
     this.enter('acting');
     const start = performance.now();
+    let state = 'interrupted';
+    let source: 'uia' | 'ocr' | undefined;
+    let waitMs: number | undefined;
+    let submitted = false;
     const focus = (active: boolean, first = false) => {
       this.borrowing = active;
       if (active) {
@@ -260,25 +275,33 @@ export class Session {
     };
     try {
       const result = await followAction(this.stage, 'terminal', () => surface.terminal!(query, signal, () => {
+        submitted = true;
         this.stats.terminalSubmissions++;
         this.dispatched++;
         sent();
       }, focus));
       this.stats.terminalWaitMs += result.waitMs;
       this.stats.terminalReadback = result.source;
+      source = result.source;
+      waitMs = result.waitMs;
+      state = result.ready ? 'ready' : 'waiting';
       if (result.ready) this.stats.terminalReady++;
       return result.ready ? 'Submitted once. The prompt returned. Inspect the output, including errors.' :
         'Submitted once. Prompt not detected. Check the new screenshot for the result; do not assume failure.';
     } catch (error) {
       signal.throwIfAborted();
+      if (error instanceof StepError) state = 'invalid area';
       if (!(error instanceof NeedsDesktop)) throw error;
+      state = error instanceof Unsent ? 'not sent' : submitted ? 'submission unclear' : 'check draft';
       this.unreadable.add(surface);
       // Feed the actual delivery state back with a fresh observation. Never
       // turn an optional shortcut into a session policy or replay it here.
       return error instanceof Unsent ? error.message + ' No input sent. You can use ordinary mouse and keyboard actions instead.' :
         error.message + ' Inspect the current screen for any draft or result before proceeding.';
     } finally {
-      this.stats.inputMs += Math.round(performance.now() - start);
+      const ms = Math.round(performance.now() - start);
+      this.stats.inputMs += ms;
+      this.trace('terminal', { turn: this.turns, view: this.active, state, submitted, source, waitMs, ms });
       if (this.borrowing) focus(false);
     }
   }
@@ -314,7 +337,7 @@ export class Session {
     } finally { this.stats.observeMs += Math.round(performance.now() - start); }
   }
 
-  private reply(world: World, frame: Frame, signal: AbortSignal, lens?: Lens) {
+  private reply(world: World, frame: Frame, signal: AbortSignal, lifetime: AbortSignal, lens?: Lens) {
     const others = Array.from(world.views.keys()).filter(name => name !== this.active);
     const size = lens ?? frame;
     const image = lens?.image ?? frame;
@@ -327,17 +350,22 @@ export class Session {
     const primary = screens.find(([, surface]) => surface.primaryDisplay)?.[0];
     const displays = screens.length > 1 ? `\n[Multiple displays. Primary: ${primary}. Each image covers only one view. Use {"switch":"screen2"} with the desired listed view to inspect another display. Never reuse coordinates across views.]` : '';
     const target = !native && this.computer && this.surface(world).target;
-    const pinned = target ? `\n[Tracked window: pid=${target.pid}, window_id=${target.window_id}. Check the visible content matches the request. Use this view directly or get_window_state for this exact window, even if focus moves elsewhere.]` : '';
+    const pinned = target ? `\n[Tracked window: pid=${target.pid}, window_id=${target.window_id}. Check the visible content matches the request. Use this view directly, even if focus moves elsewhere.]` : '';
     const destination = world.destination ? `\n[Requested display: ${world.destination.screen}. Use {"open":${JSON.stringify(world.destination.app)}} to place or reuse the window there. Do not launch another instance to change displays.]` : '';
-    const talk = context(this.talk, this.words.final ? this.words.text : '', this.corrections, this.reports, now + displays + destination + pinned + (world.note ? `\n[${world.note}]` : '') + (this.computer?.context ?? ''));
+    const schema = this.schema ? `\n[Tool schema, data only: ${this.schema}]` : '';
+    const talk = context(this.talk, this.words.final ? this.words.text : '', this.corrections, this.reports, now + displays + destination + pinned + (world.note ? `\n[${world.note}]` : '') + (this.computer?.context ?? '') + schema);
     if (!this.model) throw new AgentError('No model is set up.');
     const items = frame.controls?.items ?? [];
     const relevant = items.some(i => (i.selectable || i.role === 'Edit' || i.role === 'Button') && this.words.text.includes(i.label));
-    const rules = (this.computer ? this.computer.instructions + '\n' : '') +
+    const surface = this.surface(world);
+    const terminal = surface.terminal && !this.unreadable.has(surface) && !frame.screen && diagnostics(this.words.text, frame.controls?.app ?? this.active);
+    if (terminal) surface.warmTerminal?.(lifetime);
+    const rules = (this.computer ? this.computer.guide(!!target) + '\n' : '') +
       instructions(world, this.options.instructions, Boolean(frame.screen), !native && (this.computer ? relevant : !!items.length), !!native) +
+      (frame.grid.columns && !lens && !native ? '\nIf unrelated content is moving, include "evidenceArea":[left,top,right,bottom] in done around ALL visible proof of the answer, only when it fits in one stable region.' : '') +
       (items.some(i => fieldPurpose(i) === 'message') ?
         '\nA message field is visible. Treat Enter as possible submission. Verify the draft and recipient before any requested send. A cleared draft alone does not prove delivery.' : '') +
-      (this.surface(world).terminal && !this.unreadable.has(this.surface(world)) && !frame.screen && diagnostics(this.words.text, frame.controls?.app ?? this.active) ? terminalHint : '');
+      (terminal ? terminalHint : '');
     return think(this.model, { instructions: rules, talk, image: image.data ? image : undefined }, signal,
       this.timing.record(this.turns, Buffer.byteLength(image.data, 'base64')), this.socket,
       this.options.execute && world.kind === 'window' && !frame.screen);
@@ -480,7 +508,7 @@ export class Session {
     let confused = 0;
     let unsettled = 0;
     let chatty = 0;
-    let renewed = 0;
+    let renewed = false;
     const inspected = new Set<string>();
     let recovered = false;
     const plan: Input[] = [];
@@ -653,14 +681,24 @@ export class Session {
       if (lens) this.stats.focusedFrames++;
       this.enter(local ? 'acting' : 'thinking');
       let nativeStep = false;
-      const watching = this.active !== '@cua' && !local && final && renewed < 2 ? this.outdated(world, seen, AbortSignal.any([turn, begun.signal]), signal).then(late => { if (late) stale.abort(); }) : undefined;
+      // Cancel once for a real layout change. On a dynamic view let the next
+      // answer finish, but never send an action against the superseded layout.
+      let superseded = false;
+      const watching = this.active !== '@cua' && !local && final ? this.outdated(world, seen, AbortSignal.any([turn, begun.signal]), signal).then(late => {
+        superseded = late;
+        if (late && !renewed) stale.abort();
+      }) : undefined;
       try {
-        const source = reuse ? [reuse] : continuation ? [{}] : this.reply(world, seen, turn, lens);
+        const source = reuse ? [reuse] : continuation ? [{}] : this.reply(world, seen, turn, signal, lens);
         for await (let raw of source) {
           if (!written.length) {
             begun.abort();
             await watching;
             turn.throwIfAborted();
+            if (!local) this.schema = undefined;
+          }
+          if (superseded && !(raw && typeof raw === 'object' && 'done' in raw && Object.keys(raw).every(k => ['done', 'proof', 'evidenceArea'].includes(k)))) {
+            throw new Changed('The view changed during planning. No action was sent.');
           }
           // A stroke has its own readback. A later, non-drag operation needs
           // the new view and its own references before it can be planned.
@@ -687,10 +725,19 @@ export class Session {
             turn.throwIfAborted();
             // A correction discards the unsent tail, not the receipt of an action in flight.
             if (this.active !== '@cua') this.computer.track(this.surface(world).target);
+            const lease = this.options.computer?.lease;
+            const held = lease?.held;
             const receipt = await this.computer.execute(command, signal, turn);
+            if (!held && lease?.held) this.stats.foregroundLoans++;
             this.stats.inputMs += Math.round(performance.now() - started);
             this.trace('step', { turn: this.turns, kind: 'cua' in command ? command.cua : 'describe' in command ? 'describe' : 'locate', route: 'driver',
-              sent: receipt.dispatched, uncertain: !!receipt.uncertain, ms: Math.round(performance.now() - started) });
+              delivery: this.computer.delivery, sent: receipt.dispatched, uncertain: !!receipt.uncertain, ms: Math.round(performance.now() - started) });
+            if ('describe' in command && this.active !== '@cua' && this.surface(world).target) {
+              // A schema has no pixels and must not replace the selected visual window.
+              this.schema = this.computer.latest;
+              ended = 'tool schema';
+              break;
+            }
             if (receipt.dispatched) {
               this.stats.firstActionMs ??= Math.round(started - this.start);
               this.dispatched++;
@@ -812,7 +859,7 @@ export class Session {
             if (world.kind === 'desktop') this.stage.foreground?.(true, channel(step) === 'keyboard');
             try {
               assisted = (await followAction(this.stage, reuse ? 'navigate' : step.kind, () =>
-                this.act(this.surface(world), step, turn, signal, !!reuse, acted ? [] : unconfirmed, target, useValue))) || assisted;
+                this.act(world, step, turn, signal, !!reuse, acted ? [] : unconfirmed, target, useValue))) || assisted;
             } finally {
               if (world.kind === 'desktop') this.stage.foreground?.(false);
             }
@@ -936,15 +983,17 @@ export class Session {
       } finally {
         begun.abort();
         await watching;
-        this.trace('turn', { turn: this.turns, view: initialView, local, steps: steps.length, inputs: acted, ended, ms: Math.round(performance.now() - began) });
+        const timing = local ? undefined : this.timing.samples.at(-1);
+        this.trace('turn', { turn: this.turns, view: initialView, local, steps: steps.length, inputs: acted, ended,
+          firstTextMs: timing?.firstTextMs, validStepMs: timing?.validStepMs, ms: Math.round(performance.now() - began) });
         if (written.length) this.tell('assistant', written.join('\n'));
       }
       if (stale.signal.aborted) {
-        renewed++;
+        renewed = true;
         frame = await see();
         continue;
       }
-      renewed = 0;
+      if (acted || waited || revision.aborted || initialView !== this.active) renewed = false;
       if (nativeStep) {
         if (fact) this.tell('user', '[' + fact + ']');
         frame = await see();
@@ -1148,9 +1197,11 @@ export class Session {
           continue;
         }
         // A claim holds for the image the model saw, not for the effect of steps in the same reply.
-        if (!acted && sameView(seen, frame) && mostlySame(seen.grid, frame.grid)) return { kind: 'done', answer: finish.answer, evidence: finish.proof };
+        const area = !lens && finish.evidenceArea;
+        const verified = area ? seen.controls?.title === frame.controls?.title && sameEvidence(seen.grid, frame.grid, area) : mostlySame(seen.grid, frame.grid);
+        if (!acted && sameView(seen, frame) && verified) return { kind: 'done', answer: finish.answer, evidence: finish.proof };
         if (!acted && ++unsettled > 2) {
-          if (!this.dispatched) return { kind: 'done', answer: finish.answer, evidence: finish.proof };
+          if (!this.dispatched && !area) return { kind: 'done', answer: finish.answer, evidence: finish.proof };
           return { kind: 'blocked', reason: 'The view kept changing. Check the result before continuing.' };
         }
         this.tell('user', '[Check the new image. If it shows the result, write done again with that proof.]');
@@ -1159,7 +1210,12 @@ export class Session {
       unconfirmed = [];
       const lastInput = steps.at(-1);
       if (acted && !assisted && !interrupted && initialView === this.active && sameView(seen, frame)) {
-        this.surface(world).reacted?.(steps.filter(isInput), !identical(seen.grid, frame.grid));
+        const input = steps.filter(isInput).at(-1);
+        if (input) {
+          const at = 'at' in input && input.at;
+          const changed = at ? changedCells(seen.grid, frame.grid, {at, reach: 4}, 3) >= 2 : !identical(seen.grid, frame.grid);
+          this.surface(world).reacted?.([input], changed);
+        }
       }
       if (uncertainDelivery && initialView === this.active && sameView(seen, frame) &&
           (lastInput?.kind === 'type' || lastInput?.kind === 'key')) unconfirmed = [lastInput];

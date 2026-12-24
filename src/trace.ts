@@ -15,6 +15,8 @@ export function openTrace(): Trace {
   const file = join(folder, `${day}.jsonl`);
   const task = randomUUID().slice(0, 8);
   const start = performance.now();
-  return (event, detail) => appendFileSync(file,
-    JSON.stringify({ at: new Date().toISOString(), task, ms: Math.round(performance.now() - start), event, ...detail }) + '\n', { mode: 0o600 });
+  return (event, detail) => {
+    const elapsedMs = Math.round(performance.now() - start);
+    appendFileSync(file, JSON.stringify({ at: new Date().toISOString(), task, elapsedMs, ms: elapsedMs, event, ...detail }) + '\n', { mode: 0o600 });
+  };
 }

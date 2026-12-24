@@ -49,8 +49,9 @@ async function inspector(port) {
   const mouse = (type, x, y) => command('bar', 'Input.dispatchMouseEvent', { type, x, y, button: 'left', buttons: type === 'mouseReleased' ? 0 : 1, clickCount: 1 });
   const capture = async (name, file) => {
     const [shot] = await command(name, 'Page.captureScreenshot', { format: 'png' });
-    await mkdir('e2e-report', { recursive: true });
-    await writeFile(join('e2e-report', file), Buffer.from(shot.data, 'base64'));
+    const folder = process.env.SKYPILOT_TEST_CAPTURE_DIR ?? 'e2e-report';
+    await mkdir(folder, { recursive: true });
+    await writeFile(join(folder, file), Buffer.from(shot.data, 'base64'));
   };
   return { capture, evaluate, mouse, bar: async expression => (await evaluate('bar', expression))[0] };
 }
@@ -154,7 +155,7 @@ test('an unsupported shortcut takes the exact window once, says so until the tas
     await withApp(res => {
       if (events.includes('shortcut')) during ??= foreground();
       stream(res, !events.includes('shortcut') ? [{ key: 'ctrl+shift+f8' }] : [nextStep({ mint, events }, { done: 'Verified', proof: 'MINT' })]);
-    }, async ({ env, requests, bar }) => {
+    }, async ({ env, requests, dir, bar }) => {
       await bar(watchBar);
       await withMcp([], env, async (_client, call) => {
         const result = (await call('desktop_run', { goal: 'Use the shortcut then click MINT', apps: [{ app: 'SkyPilotFixture' }] })).structuredContent;
@@ -172,8 +173,12 @@ test('an unsupported shortcut takes the exact window once, says so until the tas
         assert.deepEqual(holds.filter(hold => hold !== 'ready'), ['holding', ''], JSON.stringify(holds));
         assert.notEqual(during, before, 'The window stays in front while the model thinks.');
         assert.equal(foreground(), before);
+        const [file] = await readdir(join(dir, 'logs'));
+        const steps = (await readFile(join(dir, 'logs', file), 'utf8')).trim().split('\n').map(line => JSON.parse(line)).filter(e => e.event === 'step');
+        assert.deepEqual(steps.map(e => [e.kind,e.route]), [['key','foreground'],['click','foreground']]);
+        assert.equal(steps[1].reason,'held');
       });
-    });
+    }, { settings: { log: true } });
   }));
 });
 
@@ -240,6 +245,23 @@ test('a follow-up stays with the last window; after the user moved on it starts 
       assert.match(await ask('打開小畫家', 4), /View: screen/, 'Another app by name is not replaced by the current window.');
     });
   })));
+});
+
+test('automatic window input and whole-desktop mode can be selected in settings', options, async () => {
+  await withApp(() => assert.fail('No task was requested.'), async ({env,dir,evaluate,bar,capture}) => {
+    const settings = async expression => (await evaluate('settings',expression))[0];
+    await invoke(['app'],env);
+    await bar("document.getElementById('settings').click()");
+    await until(async () => await settings("document.querySelector('#window-input')?.checked"),'automatic input');
+    await settings(`document.querySelector('button[aria-controls="work"]').click()`);
+    assert.equal(await settings(`document.getElementById('window-input-hint').checkVisibility()`),true);
+    await delay(300);
+    await capture('settings','window-input.png');
+    for (const value of [false,true]) {
+      await settings("document.getElementById('window-input').click()");
+      await until(async () => JSON.parse(await readFile(join(dir,'settings.json'),'utf8')).background === value, 'saved mode');
+    }
+  });
 });
 
 test('the action log is off until it is switched on, and holds no request or answer', options, async () => {

@@ -32,6 +32,7 @@ const restAfter = 3000;
 export class Lease {
   private origin?: { window: number; cursor: Point };
   private readonly mine = new Set<number>();
+  private readonly unreliable = new Map<number, number>();
   private window = 0;
   private pid = 0;
   private waited = 0;
@@ -48,6 +49,12 @@ export class Lease {
   /** The window to give the keyboard to while the task holds the foreground. */
   get target() { return this.held && !this.paused ? this.window : 0; }
   owns(window: number) { return this.held && this.mine.has(window); }
+
+  /** A bad receipt affects the next decision, never authorizes a replay. */
+  uncertain(window: number, pid: number) { this.unreliable.set(window, pid); }
+  prefers(window: number, pid: number) {
+    return this.owns(window) || this.unreliable.get(window) === pid;
+  }
 
   private isBar(window: number) { return !!this.host.own?.(window); }
 
@@ -67,11 +74,7 @@ export class Lease {
     this.running = false;
     const access = { channel, window, pid, own: this.host.own };
     const first = !this.held;
-    if (first) {
-      this.asking = true;
-      try { await hand.yield(signal, access, true); }
-      finally { this.asking = false; }
-    } else {
+    if (!first) {
       const rested = this.waited >= restAfter;
       this.waited = 0;
       const back = () => new Taken('The user used the computer and has handed it back. No input was sent.');
@@ -92,13 +95,22 @@ export class Lease {
           throw back();
         }
       }
-      await hand.yield(signal, access, true);
     }
-    signal.throwIfAborted();
-    const front = desk.foreground();
-    const cursor = hand.cursor;
-    if (front !== window && !desk.raise(window)) throw new NeedsDesktop('Windows refused to activate the requested window.');
-    this.origin ??= { window: this.isBar(front) ? this.host.user?.() ?? 0 : front, cursor };
+    this.asking = first;
+    let front: number;
+    try {
+      await hand.yield(signal, access, true);
+      signal.throwIfAborted();
+      if (desk.pid(window) !== pid) throw new Taken('The target window changed before activation. No input was sent.');
+      front = desk.foreground();
+      const cursor = hand.cursor;
+      if (front !== window && !desk.raise(window)) throw new NeedsDesktop('Windows refused to activate the requested window.');
+      this.origin ??= { window: this.isBar(front) ? this.host.user?.() ?? 0 : front, cursor };
+    } finally {
+      this.asking = false;
+      // Ready goes directly to holding unless acquisition actually failed.
+      if (!this.held) this.host.show?.();
+    }
     this.window = window;
     this.pid = pid;
     this.mine.add(window);
@@ -206,6 +218,7 @@ export class Lease {
     this.paused = this.stale = this.running = false;
     this.window = this.pid = this.waited = 0;
     this.mine.clear();
+    this.unreliable.clear();
     this.host.show?.();
     return origin.window;
   }

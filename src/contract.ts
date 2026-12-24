@@ -48,7 +48,7 @@ export type Step = Input | Guidance
   | { kind: 'switch'; target: string }
   | { kind: 'wait'; ms: number }
   | { kind: 'review'; text: string }
-  | { kind: 'done'; answer: string; proof: string }
+  | { kind: 'done'; answer: string; proof: string; evidenceArea?: [number, number, number, number] }
   | { kind: 'ask'; text: string };
 
 const inputs = new Set(['click', 'double_click', 'right_click', 'hover', 'drag', 'scroll', 'type', 'key']);
@@ -169,7 +169,8 @@ const verbs = {
   clear: z.object({ clear: z.unknown() }).transform(() => ({ kind: 'clear' as const })),
   style: z.object({ style: z.object({ background: color.optional(), text: color.optional() }) }).transform(v => ({ kind: 'style' as const, ...v.style })),
   review: z.object({ review: words }).transform(v => ({ kind: 'review' as const, text: v.review })),
-  done: z.object({ done: z.string().trim().max(8000), proof: z.string().trim().max(4000).default('') }).transform(v => ({ kind: 'done' as const, answer: v.done, proof: v.proof })),
+  done: z.object({ done: z.string().trim().max(8000), proof: z.string().trim().max(4000).default(''), evidenceArea: area.optional() })
+    .transform(({ done, ...evidence }) => ({ kind: 'done' as const, answer: done, ...evidence })),
   ask: z.object({ ask: words }).transform(v => ({ kind: 'ask' as const, text: v.ask })),
 };
 type Verb = keyof typeof verbs;
@@ -195,6 +196,12 @@ export function parseStep(raw: unknown, view: Size): Step {
   const parsed = verbs[verb].safeParse(raw);
   if (!parsed.success) throw new StepError(`Invalid "${verb}": ${parsed.error.issues[0]?.message ?? 'wrong format'}.`);
   const step: Step = parsed.data;
+  if (step.kind === 'done' && step.evidenceArea) {
+    const [left, top, right, bottom] = step.evidenceArea;
+    if (!step.proof || left >= right || top >= bottom || right > view.width || bottom > view.height) {
+      throw new StepError('Provide proof and a visible evidenceArea [left,top,right,bottom] in this image.');
+    }
+  }
   for (const [x, y] of points(step)) {
     if (x >= view.width || y >= view.height) throw new StepError(`[${x},${y}] is outside the ${view.width}×${view.height} image.`);
   }

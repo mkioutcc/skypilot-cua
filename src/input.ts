@@ -27,6 +27,22 @@ export function batchName(step: unknown) {
   return typeof step.tool === 'string' ? step.tool : names.length === 1 ? names[0] : undefined;
 }
 
+/** Change delivery only for a batch already bound to one exact window by access().
+ * Per-step overrides take precedence over the run_steps default. */
+export function foregroundArgs(tool: string, args: Args): Args {
+  const result = { ...args, delivery_mode: 'foreground' };
+  if (tool !== 'run_steps' || !Array.isArray(args.steps)) return result;
+  const steps = args.steps.map(step => {
+    const name = batchName(step);
+    if (!name || !object(step)) return step;
+    const key = step.tool ? 'args' : name;
+    const nested = step[key];
+    if (object(nested) && 'delivery_mode' in nested) return { ...step, [key]: { ...nested, delivery_mode: 'foreground' } };
+    return 'delivery_mode' in step ? { ...step, delivery_mode: 'foreground' } : step;
+  });
+  return { ...result, steps };
+}
+
 /** A batch is only as isolated as its least isolated step. CUA accepts three step spellings. */
 export function access(tool: string, args: Args): Access | undefined {
   if (tool === 'start_session' || tool === 'end_session' || tool === 'get_session') return;

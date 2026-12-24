@@ -46,6 +46,15 @@ async function withConsole(use) {
 }
 
 const surfaces = {
+  async canvas(use) {
+    await withRemote('canvas', async ({ pid, window, check }) => use({ apps: [{ app: 'electron', title: 'Workspace ' + pid }], window,
+      goal: '在這個視窗點擊 Click to connect，連上後輸入 uptime 並按 Enter。', inputs: 3,
+      next: async () => {
+        const state = await check();
+        return state.selected ? typing(['uptime'], { draft: state.draft, done: state.commands.length, running: state.running }) : [{ click: [450, 225] }];
+      },
+      verify: async () => assert.deepEqual((await check()).commands, ['uptime']) }));
+  },
   async remote(use) {
     await withRemote('normal', async ({ pid, window, check }) => use({ apps: [{ app: 'electron', title: 'Isolated RDP console ' + pid }], window,
       goal: '在已連線的網頁 RDP 終端依序執行 uptime 和 whoami。', inputs: 4,
@@ -108,6 +117,11 @@ async function trial(name) {
     const folder = join(home, 'logs');
     const log = (await Promise.all((await readdir(folder)).map(f => readFile(join(folder, f), 'utf8')))).join('').trim().split('\n').map(line => JSON.parse(line));
     row.ended = log.filter(e => e.event === 'turn').map(e => e.ended);
+    row.routes = log.filter(e => e.event === 'step').map(e => e.route);
+    if (name === 'canvas') {
+      assert.equal(row.kind, 'done');
+      assert.deepEqual(row.routes, ['foreground', 'foreground', 'foreground']);
+    }
     return row;
   } catch (err) {
     const folder = join(home, 'logs');

@@ -39,6 +39,23 @@ export const identical = (a: Grid, b: Grid) => !changedCells(a, b, undefined, 3)
 /** Clock, caret and small animations stay below this share of the view. */
 export const mostlySame = (a: Grid, b: Grid) => changedCells(a, b) <= a.columns * a.rows * 0.02;
 
+/** Only useful for a visual answer, never for authorizing input. A flat patch
+ * (including an unavailable grid) cannot establish that the evidence stayed put. */
+export function sameEvidence(a: Grid, b: Grid, [left, top, right, bottom]: [number, number, number, number]) {
+  if (!a.columns || a.columns !== b.columns || a.rows !== b.rows) return false;
+  let min = 255, max = 0;
+  for (let y = Math.floor(top / cell); y < Math.ceil(bottom / cell); y++) {
+    for (let x = Math.floor(left / cell); x < Math.ceil(right / cell); x++) {
+      const i = y * a.columns + x;
+      const v = a.light[i]!;
+      if (Math.abs(v - b.light[i]!) > 3) return false;
+      min = Math.min(v, min);
+      max = Math.max(v, max);
+    }
+  }
+  return max - min > visible;
+}
+
 /** Only compare pixels that refer to the same surface and coordinate system. */
 export const sameView = (a: Frame, b: Frame) => a.window === b.window && a.width === b.width && a.height === b.height &&
   a.screen?.x === b.screen?.x && a.screen?.y === b.screen?.y && a.screen?.width === b.screen?.width && a.screen?.height === b.screen?.height;

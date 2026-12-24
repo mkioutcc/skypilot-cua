@@ -22,7 +22,7 @@ For an already open page, put the exact address in the goal and name the browser
 ## Delegate a task
 
 1. Make one `desktop_run` call with the complete goal in the user's words: what to do, what to leave alone, and what should be visible at the end. Include the findings and evidence you need back. Do not split the task into clicks or open the app yourself first. SkyPilot opens apps, moves between windows and draws.
-2. Pass `apps` when the user names apps, up to four in task order, by their usual names. Omit `apps` to inspect or annotate the current screen. On Windows the default starts in the background. When a step needs real input, SkyPilot takes the foreground once and keeps it until the task ends.
+2. Pass `apps` when the user names apps, up to four in task order, by their usual names. Omit `apps` to inspect or annotate the current screen. On Windows the default uses the selected window. Recognized controls can work in the background. Keyboard and pixel-only actions use the foreground directly and keep it for subsequent input to that window.
 3. Omit `foreground` for automatic switching. Set it to `false` when the user requires background-only work or no focus changes, and `true` when they explicitly request the visible desktop. Never restart an uncertain task to change modes.
 4. Describe the outcome in the user's words. SkyPilot can find or open the terminal and choose commands. Pass a `title` only when needed to distinguish windows. For web RDP target the browser rather than a local shell. Do not repeat uncertain input.
 

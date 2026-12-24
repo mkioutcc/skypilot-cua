@@ -9,7 +9,7 @@ const zh = {
   model: '模型', modelName: '模型名稱', baseUrl: 'API 網址', key: 'API 金鑰', keySaved: '已加密儲存。留空表示不變更。', keyInherit: '留空則使用 Windows 環境變數。金鑰只會加密存在這台電腦。',
   inherited: '環境變數提供的預設值：{name}（{host}）', none: '尚未設定模型。', save: '儲存', forget: '移除金鑰', test: '儲存並測試連線', testing: '測試中…', works: '連線正常，回應 {detail}',
   modelSpeed: '模型速度', default: '預設', fastest: '最快', fastestNote: '「最快」會要求優先處理並減少思考，費用通常較高。',
-  work: '操作', actionSpeed: '動作速度', deliberate: '從容', balanced: '平衡', fast: '快速', quiet: '手動任務優先在背景執行', quietNote: '必要時暫用滑鼠或鍵盤，再回到背景。關閉後，手動任務直接在前景執行。', instructions: '自訂指示', instructionsHint: '例如：寄信一律用 Outlook。',
+  work: '操作', actionSpeed: '動作速度', deliberate: '從容', balanced: '平衡', fast: '快速', quiet: '自動選擇視窗操作方式', quietNote: '打字或點擊遠端畫面時直接使用前景，直到任務結束。可辨識的按鈕能在背景操作。關閉後，手動任務改用整個桌面。', instructions: '自訂指示', instructionsHint: '例如：寄信一律用 Outlook。',
   learning: '記住導覽路徑與操作方式', routes: '導覽路徑（{count}）', removeRoute: '忘記',
   learnHint: '依各程式的驗證結果選擇操作方式，並重用已確認的路徑。記錄只存在本機，不含畫面、輸入內容或指令原文。',
   methods: '各程式的操作方式（{count}）', element: '直接操作元件', point: '定位點選', capture: '快照定位', live: '即時畫面定位',
@@ -17,7 +17,7 @@ const zh = {
   routeStats: '{steps} 步 · 已重用 {uses} 次', retired: '已停用，等待重新學習', forgotten: '已忘記這組步驟',
   open: '開啟與停止', shortcut: '快捷鍵', press: '請按下新的組合鍵…', startWithWindows: '登入 Windows 時在背景啟動',
   voice: '語音', microphone: '麥克風', systemMic: '系統預設', voiceNote: '語音在這台電腦上辨識，聲音不會上傳。首次使用需下載約 237 MB。',
-  diagnostics: '診斷', log: '記錄操作 log', logNote: '只在這台電腦記錄程式名稱、動作類型、耗時，以及停下或重問的原因，不含輸入文字、視窗標題和截圖。檔案在使用者資料夾的 .skypilot\\logs。',
+  diagnostics: '診斷', log: '記錄操作 log', logNote: '只在這台電腦記錄程式名稱、動作與輸入方式、終端讀回狀態、耗時和重問原因，不含輸入文字、視窗標題和截圖。檔案在使用者資料夾的 .skypilot\\logs。',
   notes: '螢幕註記', background: '背景', text: '文字', sample: '看這裡', saved: '已儲存', version: '版本 {version}',
 };
 const en: typeof zh = {
@@ -27,7 +27,7 @@ const en: typeof zh = {
   model: 'Model', modelName: 'Model name', baseUrl: 'API address', key: 'API key', keySaved: 'Stored encrypted. Leave empty to keep it.', keyInherit: 'Leave empty to use the Windows environment variables. The key is only stored encrypted on this computer.',
   inherited: 'Environment defaults: {name} ({host})', none: 'No model is set up yet.', save: 'Save', forget: 'Remove key', test: 'Save and test', testing: 'Testing…', works: 'Connected in {detail}',
   modelSpeed: 'Model speed', default: 'Default', fastest: 'Fastest', fastestNote: 'Fastest asks for priority processing and less thinking. It usually costs more.',
-  work: 'Actions', actionSpeed: 'Action speed', deliberate: 'Deliberate', balanced: 'Balanced', fast: 'Fast', quiet: 'Start manual tasks in the background', quietNote: 'SkyPilot briefly uses the mouse or keyboard when needed, then returns to the background. Turn this off to start in the foreground.', instructions: 'Custom instructions', instructionsHint: 'For example: Always use Outlook for email.',
+  work: 'Actions', actionSpeed: 'Action speed', deliberate: 'Deliberate', balanced: 'Balanced', fast: 'Fast', quiet: 'Choose how to operate each window automatically', quietNote: 'Typing and remote clicks use the foreground until the task ends. Recognized buttons can work in the background. Turn off to use the whole desktop for manual tasks.', instructions: 'Custom instructions', instructionsHint: 'For example: Always use Outlook for email.',
   learning: 'Remember routes and action methods', routes: 'Saved routes ({count})', removeRoute: 'Forget',
   learnHint: 'Choose methods by their results in each app and reuse verified routes. Records stay on this computer without screenshots, typed values or request text.',
   methods: 'Methods by app ({count})', element: 'Direct control', point: 'Point click', capture: 'Snapshot', live: 'Live view',
@@ -35,7 +35,7 @@ const en: typeof zh = {
   routeStats: 'Steps: {steps} · Reuses: {uses}', retired: 'Paused until learned again', forgotten: 'Route removed',
   open: 'Open and stop', shortcut: 'Keyboard shortcut', press: 'Press the new shortcut…', startWithWindows: 'Start in the background when you sign in',
   voice: 'Voice', microphone: 'Microphone', systemMic: 'System default', voiceNote: 'Speech is recognized on this computer and never uploaded. The first use downloads about 237 MB.',
-  diagnostics: 'Diagnostics', log: 'Keep an action log', logNote: 'Records app names, action types, timing and why SkyPilot stopped or asked again, on this computer only. Typed text, window titles and screenshots are never included. Files are in .skypilot\\logs in your user folder.',
+  diagnostics: 'Diagnostics', log: 'Keep an action log', logNote: 'Records app names, actions, input methods, terminal checks, timing and retry reasons on this computer only. Typed text, window titles and screenshots are never included. Files are in .skypilot\\logs in your user folder.',
   notes: 'Notes on the screen', background: 'Background', text: 'Text', sample: 'Look here', saved: 'Saved', version: 'Version {version}',
 };
 const fill = (text: string, values: Record<string, string>) => text.replace(/\{(\w+)\}/g, (_, key: string) => values[key] ?? '');
@@ -275,14 +275,14 @@ function render() {
   void microphones(select);
   const start = el('input', { type: 'checkbox', checked: state.startWithWindows });
   start.addEventListener('change', () => void save({ startWithWindows: start.checked }));
-  const background = el('input', { type: 'checkbox', checked: state.background });
+  const background = el('input', { id: 'window-input', type: 'checkbox', checked: state.background, 'aria-describedby': 'window-input-hint' });
   background.addEventListener('change', () => void save({ background: background.checked }));
   const log = el('input', { id: 'keep-log', type: 'checkbox', checked: state.log, 'aria-describedby': 'keep-log-hint' });
   log.addEventListener('change', () => void save({ log: log.checked }));
   find('form', HTMLElement).replaceChildren(
     modelSection(),
     section('work', group(choices(t.actionSpeed, 'pace', [['deliberate', t.deliberate], ['balanced', t.balanced], ['fast', t.fast]], state.pace, pace => void save({ pace })),
-      el('div', { class: 'field' }, el('label', { class: 'switch' }, t.quiet, background), el('small', {}, t.quietNote))),
+      el('div', { class: 'field' }, el('label', { class: 'switch' }, t.quiet, background), el('small', { id: 'window-input-hint' }, t.quietNote))),
       group(field(t.instructions, instructions))),
     section('memory', memoryField()),
     section('general', group(el('h2', {}, t.open), shortcutField(), el('label', { class: 'switch' }, t.startWithWindows, start)),
