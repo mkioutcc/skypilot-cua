@@ -17,6 +17,7 @@ const zh = {
   routeStats: '{steps} 步 · 已重用 {uses} 次', retired: '已停用，等待重新學習', forgotten: '已忘記這組步驟',
   open: '開啟與停止', shortcut: '快捷鍵', press: '請按下新的組合鍵…', startWithWindows: '登入 Windows 時在背景啟動',
   voice: '語音', microphone: '麥克風', systemMic: '系統預設', voiceNote: '語音在這台電腦上辨識，聲音不會上傳。首次使用需下載約 237 MB。',
+  diagnostics: '診斷', log: '記錄操作 log', logNote: '只在這台電腦記錄程式名稱、動作類型、耗時，以及停下或重問的原因，不含輸入文字、視窗標題和截圖。檔案在使用者資料夾的 .skypilot\\logs。',
   notes: '螢幕註記', background: '背景', text: '文字', sample: '看這裡', saved: '已儲存', version: '版本 {version}',
 };
 const en: typeof zh = {
@@ -34,6 +35,7 @@ const en: typeof zh = {
   routeStats: 'Steps: {steps} · Reuses: {uses}', retired: 'Paused until learned again', forgotten: 'Route removed',
   open: 'Open and stop', shortcut: 'Keyboard shortcut', press: 'Press the new shortcut…', startWithWindows: 'Start in the background when you sign in',
   voice: 'Voice', microphone: 'Microphone', systemMic: 'System default', voiceNote: 'Speech is recognized on this computer and never uploaded. The first use downloads about 237 MB.',
+  diagnostics: 'Diagnostics', log: 'Keep an action log', logNote: 'Records app names, action types, timing and why SkyPilot stopped or asked again, on this computer only. Typed text, window titles and screenshots are never included. Files are in .skypilot\\logs in your user folder.',
   notes: 'Notes on the screen', background: 'Background', text: 'Text', sample: 'Look here', saved: 'Saved', version: 'Version {version}',
 };
 const fill = (text: string, values: Record<string, string>) => text.replace(/\{(\w+)\}/g, (_, key: string) => values[key] ?? '');
@@ -275,6 +277,8 @@ function render() {
   start.addEventListener('change', () => void save({ startWithWindows: start.checked }));
   const background = el('input', { type: 'checkbox', checked: state.background });
   background.addEventListener('change', () => void save({ background: background.checked }));
+  const log = el('input', { id: 'keep-log', type: 'checkbox', checked: state.log, 'aria-describedby': 'keep-log-hint' });
+  log.addEventListener('change', () => void save({ log: log.checked }));
   find('form', HTMLElement).replaceChildren(
     modelSection(),
     section('work', group(choices(t.actionSpeed, 'pace', [['deliberate', t.deliberate], ['balanced', t.balanced], ['fast', t.fast]], state.pace, pace => void save({ pace })),
@@ -282,7 +286,8 @@ function render() {
       group(field(t.instructions, instructions))),
     section('memory', memoryField()),
     section('general', group(el('h2', {}, t.open), shortcutField(), el('label', { class: 'switch' }, t.startWithWindows, start)),
-      group(el('h2', {}, t.voice), field(t.microphone, select, t.voiceNote)), noteSection()),
+      group(el('h2', {}, t.voice), field(t.microphone, select, t.voiceNote)), noteSection(),
+      group(el('h2', {}, t.diagnostics), el('label', { class: 'switch' }, t.log, log), el('small', { id: 'keep-log-hint' }, t.logNote))),
   );
   selectPage(current);
 }

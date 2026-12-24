@@ -47,7 +47,7 @@ export interface Surface {
   readonly changedView?: boolean;
   promptVisible?(signal: AbortSignal): Promise<boolean>;
   /** Optional one-line echo verification; ordinary input is always independent. */
-  terminal?(query: Query, signal: AbortSignal, submitted: () => void, focus: (active: boolean) => void): Promise<TerminalResult>;
+  terminal?(query: Query, signal: AbortSignal, submitted: () => void, focus: (active: boolean, first?: boolean) => void): Promise<TerminalResult>;
   /** Wake a read-only condition check on a repaint, with a bounded polling fallback. */
   waitForChange?(ms: number, signal: AbortSignal): Promise<boolean>;
   /** A single guarded background write. Never fallback to typing after a partial receipt. */
@@ -55,7 +55,11 @@ export interface Surface {
   /** Throws Changed if the target no longer looks like it did in that frame. */
   perform(step: Input, signal: AbortSignal, learned?: boolean, target?: Control, receipt?: AbortSignal): Promise<void>;
   /** Optional, scoped to the already selected window. No step means re-observe only. */
-  assist?: (signal: AbortSignal, step?: Input, acquired?: () => void, target?: Control) => Promise<Frame | undefined>;
+  assist?: (signal: AbortSignal, step?: Input, acquired?: (first?: boolean) => void, target?: Control) => Promise<Frame | undefined>;
+  /** Whether the background input of a whole turn showed in the window. */
+  reacted?(steps: Input[], visibly: boolean): void;
+  /** The view was still changing this long after it had seemed ready. */
+  late?(ms: number): void;
 }
 
 export interface World {
@@ -63,6 +67,8 @@ export interface World {
   /** The caller granted one page, with no address bar or OS-level navigation. */
   readonly pageOnly?: boolean;
   readonly destination?: { app: string; screen: string; nativeLaunch(args: Record<string, unknown>): boolean };
+  /** How this start relates to the previous request. */
+  readonly note?: string;
   readonly views: ReadonlyMap<string, Surface>;
   follow?(alias: string): string;
   select?(alias: string, signal: AbortSignal): Promise<void>;
@@ -81,6 +87,8 @@ export interface Stage {
   view?(target?: WindowTarget, screen?: string): void;
   foreground?(active: boolean, keyboard?: boolean): void;
   taken?(): void;
+  /** A deliberate wait. The user may use the computer when it is a long one. */
+  rest?(ms: number): void;
   show(step: Guidance, frame: Frame): void;
   /** Resolves when the user had time to object. */
   review(text: string, signal: AbortSignal): Promise<void>;

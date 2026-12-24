@@ -30,7 +30,8 @@ export async function serve(settings: Settings, shutdown: AbortSignal, patience:
     const result = await Promise.race([current.result, late]);
     clearTimeout(timer);
     if (result) return reply(result, !succeeded(result));
-    return reply({ kind: 'running', next: 'The task continues. Call desktop_status with wait true until it returns the result. Do not start it again.' });
+    const { hold } = z.object({ hold: z.string().optional() }).catch({}).parse(await Promise.resolve(current.running?.status()).catch(() => undefined));
+    return reply({ kind: 'running', hold, next: 'The task continues. Call desktop_status with wait true until it returns the result. Do not start it again.' });
   };
 
   server.registerTool('desktop_run', {

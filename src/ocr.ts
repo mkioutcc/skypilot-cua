@@ -99,12 +99,14 @@ $img.Save($out, [Drawing.Imaging.ImageFormat]::Png)
   }
 ${decode}
 if ($request.full) { return $result.Lines | ForEach-Object { $_.Text } }
-$last = @($result.Lines | ForEach-Object { $_.Text } | Select-Object -Last 1)
+$count = if ($request.area) { 1 } else { 400 }
+$last = @($result.Lines | ForEach-Object { $_.Text } | Select-Object -Last $count)
 [void][Windows.Globalization.Language, Windows.Globalization, ContentType=WindowsRuntime]
 $english = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage([Windows.Globalization.Language]::new('en-US'))
 if ($english) {
   $alt = WaitResult ($english.RecognizeAsync($bitmap)) ([Windows.Media.Ocr.OcrResult])
-  $last += @($alt.Lines | ForEach-Object { $_.Text } | Select-Object -Last 1)
+  $last += if ($count -gt 1) { [string][char]12 }
+  $last += @($alt.Lines | ForEach-Object { $_.Text } | Select-Object -Last $count)
 }
 
 return $last

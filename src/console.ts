@@ -1,4 +1,5 @@
 import { setTimeout as delay } from 'node:timers/promises';
+import { StepError } from './contract.js';
 import { withFocus, type Assistance } from './assist.js';
 import { lineReader } from './ocr.js';
 import { nativeConsole, type Query, type TerminalResult } from './terminal.js';
@@ -6,9 +7,11 @@ import { changedCells, type Frame } from './view.js';
 import { Changed, NeedsDesktop, Unsent } from './world.js';
 
 type Watch = {
-  pid: number; window: number; app: string; seen: Frame; controls?: Assistance;
+  pid: number; window: number; app: string; seen: Frame; controls: Assistance;
   capture: () => Promise<Frame>;
-  focus: (active: boolean) => void; bound: () => Promise<string>;
+  /** The window in its own resolution, when the frame for the model is a reduced one. */
+  sharp?: () => Promise<Pick<Frame, 'data' | 'width' | 'height'> | undefined>;
+  focus: (active: boolean, first?: boolean) => void; bound: () => Promise<string>;
   change: (ms: number) => Promise<boolean>;
 };
 
@@ -31,6 +34,19 @@ function idlePrompt(value: string) {
 function shellIdentity(prompt: string) {
   return /^(PS )?[a-z]:[\\/].*>$/i.test(prompt) ? (prompt.startsWith('PS ') ? 'PS' : 'cmd') :
     /^([^\s:@]+@[^\s:]+):.*[$#]$/.exec(prompt)?.[1];
+}
+
+/** The prompt a line begins with, whatever follows it. */
+const leadingPrompt = (line: string) => /^(?:PS )?[a-z]:\\[^>]*>|^\[?[^\s:@[\]]+@[^$#]{1,120}[$#]/i.exec(line)?.[0];
+// Recognition tends to put a space into "C:\\".
+const joinDrive = (line: string) => line.replace(/^(PS )?([a-z]) ?: ?\\ ?/i, '$1$2:\\');
+
+/** A whole window also shows titles, clocks and earlier commands. Only the lowest line that starts
+ * with the prompt is the input line. Each recognition pass stands on its own, never mixed lines. */
+function inputLines(lines: string[], prompt?: string) {
+  const start = prompt?.replace(/ /g, '');
+  return lines.map(joinDrive).join('\n').split('\f').flatMap(pass => pass.split('\n').findLast(line =>
+    start ? line.replace(/ /g, '').startsWith(start) : leadingPrompt(line)) ?? []);
 }
 
 /** Read only the last visible line of one native terminal. No command is
@@ -60,7 +76,7 @@ export async function queryTerminal(watch: Watch, query: Query, signal: AbortSig
   if (query.area) {
     const [left, top, right, bottom] = query.area;
     if (right - left < 160 || bottom - top < 64 || right > watch.seen.width || bottom > watch.seen.height) {
-      throw new Unsent('The terminal pane is outside the current view. No keys were sent.');
+      throw new StepError('The terminal pane is outside the current view.');
     }
   }
   const reader = lineReader(signal);
@@ -68,7 +84,14 @@ export async function queryTerminal(watch: Watch, query: Query, signal: AbortSig
   const source: TerminalResult['source'] = nativeConsole(watch.app) ? 'uia' : 'ocr';
   let prompt = query.prompt;
   const read = async (frame: Frame, command: string, focused = false) => {
-    const lines = await reader.read(source === 'uia' ? { window, focused } : { image: frame.data, area: query.area });
+    let lines;
+    if (source === 'uia') lines = await reader.read({ window, focused });
+    else {
+      const picture = await watch.sharp?.() ?? frame;
+      const area = query.area?.map((v, i) => Math.round(v * (i % 2 ? picture.height / frame.height : picture.width / frame.width)));
+      lines = await reader.read({ image: picture.data, area });
+      if (!area) lines = inputLines(lines, prompt);
+    }
     if (!prompt && !command) prompt = lines.find(idlePrompt);
     const expected = prompt;
     if (!expected || !idlePrompt(expected)) return false;
@@ -95,8 +118,8 @@ export async function queryTerminal(watch: Watch, query: Query, signal: AbortSig
       }
     }
     if (!idle) throw new Unsent('Could not verify an empty terminal prompt.');
-    const echo = await withFocus(pid, window, signal, watch.controls, async (hand, check) => {
-      watch.focus(true);
+    const echo = await withFocus(pid, window, signal, watch.controls, async (hand, check, switched) => {
+      watch.focus(true, switched);
       const before = await capture();
       if (difference(first, before) > before.grid.light.length * 0.05 || !await read(before, '', true)) {
         throw new Unsent('The terminal changed or its input pane did not receive focus. No command was typed.');
@@ -130,7 +153,6 @@ export async function queryTerminal(watch: Watch, query: Query, signal: AbortSig
       throw new NeedsDesktop('Command echo did not match. Enter was not pressed. Inspect the draft in the terminal.');
     });
     watch.focus(false);
-    // The user gets their foreground back before waiting for the remote server.
     const start = performance.now();
     let last = echo;
     let checked: Frame | undefined;

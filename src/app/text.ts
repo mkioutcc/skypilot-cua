@@ -10,6 +10,11 @@ const zh = {
   move: '拖曳移動輸入列，或用左右方向鍵調整位置',
   idle: '想做什麼？', listening: '聆聽中', thinking: '正在看畫面', acting: '背景操作中', paused: '已暫停', reviewing: '即將執行',
   typing: '前景輸入中', pointing: '前景操作中', waiting: '等你操作完再繼續', taken: '已讓出控制', usingKeyboard: '正在使用鍵盤，你可以移動滑鼠',
+  hold: {
+    ready: '即將使用滑鼠鍵盤，請先停手', holding: 'SkyPilot 操作中，請暫停使用滑鼠鍵盤', taken: '你正在使用電腦，SkyPilot 已暫停',
+    resting: '等待中，可以先使用電腦', waited: '可以繼續了，會切回剛才操作的視窗',
+  },
+  startNow: '現在開始', proceed: '繼續',
   stopHint: '連按兩下 Esc 停止', goNow: '立即執行', cancel: '取消', from: '來自 {name}',
   stopped: '已停止。', finished: '完成。', downloading: '首次使用，正在下載語音辨識 {share}%', starting: '正在啟動麥克風',
   denied: 'Windows 不允許使用麥克風。請到「設定 › 隱私權與安全性 › 麥克風」開啟。', missing: '找不到麥克風。仍可打字。',
@@ -31,6 +36,11 @@ const en: Text = {
   move: 'Drag or use the left and right arrow keys to move the bar',
   idle: 'Ask SkyPilot…', listening: 'Listening', thinking: 'Observing', acting: 'Working in background', paused: 'Paused', reviewing: 'About to',
   typing: 'Using keyboard', pointing: 'Using pointer', waiting: 'Waiting for you to finish', taken: 'Control returned to you', usingKeyboard: 'Using the keyboard. You can move the mouse.',
+  hold: {
+    ready: 'Please let go of the mouse and keyboard.', holding: 'SkyPilot is working. Please leave the mouse and keyboard.', taken: 'You are using the computer. SkyPilot is paused.',
+    resting: 'Waiting. You can use the computer.', waited: 'Ready to go on in the previous window.',
+  },
+  startNow: 'Start now', proceed: 'Continue',
   stopHint: 'Press Esc twice to stop', goNow: 'Do it now', cancel: 'Cancel', from: 'from {name}',
   stopped: 'Stopped.', finished: 'Done.', downloading: 'First use: downloading speech recognition {share}%', starting: 'Starting microphone',
   denied: 'Windows blocks the microphone. Turn it on in Settings › Privacy & security › Microphone.', missing: 'No microphone found. You can still type.',

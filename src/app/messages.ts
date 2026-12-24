@@ -1,4 +1,5 @@
 import type { Point } from '../contract.js';
+import type { Hold } from '../lease.js';
 import type { Preferences } from '../preferences.js';
 
 export type Look = { background: string; text: string };
@@ -10,6 +11,8 @@ export type ToBar =
   | { type: 'hello'; locale: string; shortcut: string; look: Look; microphone: string; welcome: boolean; autoHide: boolean; background: boolean }
   | { type: 'mood'; mood: Mood; busy: boolean; task?: string; from?: string; foreground?: boolean; location?: { screen: string; app?: string } }
   | { type: 'say'; kind: 'reply' | 'answer' | 'question' | 'problem' | 'notice'; text: string }
+  /** Who has the mouse and keyboard, while a task needs the real ones. */
+  | { type: 'hold'; hold?: Hold }
   | { type: 'review'; text: string; ms: number }
   | { type: 'reviewed' }
   | { type: 'words'; text: string; final: boolean }
@@ -25,6 +28,7 @@ export type FromBar =
   | { type: 'ready' }
   | { type: 'submit'; text: string }
   | { type: 'stop' } | { type: 'fold'; compact: boolean } | { type: 'leave' } | { type: 'settings' } | { type: 'clear' }
+  | { type: 'proceed' }
   | { type: 'review'; go: boolean }
   | { type: 'mic'; on: boolean }
   | { type: 'mic-failed'; reason: 'denied' | 'missing' }

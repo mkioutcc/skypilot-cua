@@ -24,6 +24,8 @@ const schema = z.object({
   hidden: z.boolean().catch(false),
   /** Default for manual requests. Delegated requests carry their own mode. */
   background: z.boolean().catch(true),
+  /** Writes diagnostics of each task to the logs folder. */
+  log: z.boolean().catch(false),
   /** Overrides the environment. The key is encrypted for this Windows account. */
   model: z.object({ name: z.string().max(180).catch(''), baseUrl: z.string().max(500).catch(''), key: z.string().max(8000).catch('') })
     .catch({ name: '', baseUrl: '', key: '' }),

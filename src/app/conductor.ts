@@ -5,11 +5,14 @@ import { AgentError, StepError, type App, type Mark } from '../contract.js';
 import { reserveInput, type Delegated } from '../control.js';
 import { Driver, type WindowInfo } from '../cua.js';
 import { DesktopWorld, requestedScreen, screenFor, type Body, type Shell } from '../desktop.js';
+import { desk } from '../assist.js';
 import { doubleEscape, Hand } from '../hand.js';
+import { Lease, type Hold } from '../lease.js';
 import type { Message } from '../model.js';
 import type { Preferences } from '../preferences.js';
 import { Session, type Limits, type Result } from '../session.js';
-import { Apps, currentTarget, displayLaunch, refersToCurrent, soleTarget, WindowWorld } from '../targets.js';
+import { openTrace, type Trace } from '../trace.js';
+import { Apps, displayLaunch, refersToCurrent, soleTarget, startTarget, WindowWorld } from '../targets.js';
 import { egoRequest, EgoWorld } from '../ego.js';
 import { belongsTo, desktopReachable, device, foreground, identify, ownedBy, raise, refusesInput, windowAt, windowRect, wake } from '../win32.js';
 import type { Stage, WindowTarget, World } from '../world.js';
@@ -41,6 +44,11 @@ export class Conductor {
   private approve?: () => void;
   private task?: Request;
   private target?: WindowTarget;
+  private lease?: Lease;
+  private hold?: Hold;
+  private trace?: Trace;
+  /** Where the user's last request worked, and the window they were in when it ended. */
+  private last?: { target: WindowTarget; user: number };
   private location?: { screen: string; app?: string };
   nextForeground?: boolean;
   private halo?: NodeJS.Timeout;
@@ -51,6 +59,7 @@ export class Conductor {
     setup.bar.window.hookWindowMessage(0x0021, () => { this.lastUserWindow(); });
     this.eye = new LiveEye(() => this.lastUserWindow());
     this.hand = new Hand(device, (paused, taken) => {
+      if (this.lease?.asking) return this.show(paused ? 'ready' : undefined);
       if (paused) this.resume = this.control;
       this.control = taken ? 'taken' : paused ? 'waiting' : this.resume;
       this.feel(this.mood);
@@ -69,7 +78,7 @@ export class Conductor {
   }
 
   status() {
-    return this.session ? { ...this.session.status(), mode: this.usingForeground ? 'foreground' : 'background', control: this.control } : { phase: 'idle' };
+    return this.session ? { ...this.session.status(), mode: this.usingForeground || this.lease?.held ? 'foreground' : 'background', control: this.control, hold: this.hold } : { phase: 'idle' };
   }
 
   private ours(window: number) {
@@ -80,14 +89,14 @@ export class Conductor {
   /** Remembers which app the user came from before the bar took the keyboard. */
   lastUserWindow() {
     const now = foreground();
-    if (now && !this.ours(now)) this.userWindow = identify(now);
+    if (now && !this.ours(now) && !this.lease?.owns(now)) this.userWindow = identify(now);
     const w = this.userWindow;
     return w && belongsTo(w.window_id, w.pid) ? w.window_id : 0;
   }
 
   returnFocus() {
     if (!this.ours(foreground())) return;
-    const window = this.lastUserWindow();
+    const window = this.lease?.target || this.lastUserWindow();
     if (!window || !raise(window)) this.setup.bar.window.blur();
   }
 
@@ -130,9 +139,23 @@ export class Conductor {
 
   private feel(mood: Mood) {
     this.mood = mood;
-    this.setup.bar.send({ type: 'mood', mood: this.control ?? mood, busy: this.busy, task: this.task?.goal, from: this.task?.from,
-      foreground: this.usingForeground, location: this.location });
+    const told = this.hold === 'taken' || this.hold === 'waited' ? 'paused' : this.hold === 'ready' ? 'waiting' : this.control;
+    this.setup.bar.send({ type: 'mood', mood: told ?? mood, busy: this.busy, task: this.task?.goal, from: this.task?.from,
+      foreground: this.usingForeground || !!this.lease?.held, location: this.location });
   }
+
+  /** Says who has the mouse and keyboard, for as long as the task needs the real ones. */
+  private show(hold?: Hold) {
+    if (hold === this.hold) return;
+    this.hold = hold;
+    this.trace?.('hold', { state: hold ?? 'released' });
+    if (hold && !this.setup.bar.visible) this.setup.bar.show(false, true);
+    this.setup.bar.send({ type: 'hold', hold });
+    this.feel(this.mood);
+  }
+
+  /** The user lets a paused task go on. */
+  proceed() { this.lease?.resume(); }
 
   /** Marks explain one answer. They stay for follow-up questions and go once the next request does something. */
   private clearOldMarks() {
@@ -158,9 +181,12 @@ export class Conductor {
         this.feel(this.mood);
       },
       taken: () => {
+        // Inside a hold the bar has already said so, and the user has handed control back.
+        if (this.lease?.held) return;
         this.control = 'taken';
         this.feel(this.mood);
       },
+      rest: ms => this.lease?.rest(ms),
       phase: phase => {
         if (phase === 'closing') return;
         if (phase !== 'looking' && phase !== 'thinking') this.control = undefined;
@@ -193,21 +219,27 @@ export class Conductor {
   }
 
   private async arrive({ goal, apps: named, foreground: visible, backgroundOnly, plan, speaking }: Request, signal: AbortSignal, origin?: WindowTarget): Promise<World> {
-    const auto = !plan && !backgroundOnly && { hand: this.hand, shield: this.body.shell.shield };
+    const auto = !plan && !backgroundOnly && this.lease && { hand: this.hand, lease: this.lease, shield: this.body.shell.shield };
     const displays = this.eye.screens();
     const requestedDisplay = requestedScreen(goal, displays);
     let initial: WindowInfo | undefined;
     let destination;
+    // Someone who stayed where they were is still talking about the last window. Otherwise they mean the one they went to.
+    const last = origin && this.last && belongsTo(this.last.target.window_id, this.last.target.pid) ? this.last : undefined;
+    const usual = auto && !visible && !named?.length && !requestedDisplay ? last && last.user === origin?.window_id ? last.target : origin : undefined;
     const current = auto && !named?.length && !requestedDisplay && refersToCurrent(goal) && origin;
+    let before: WindowInfo | undefined;
     // A named background app can be found directly even on a single display.
     const findNamed = auto && !visible && !named?.length && !speaking;
-    if (current || findNamed || (!plan && displays.length > 1 && (requestedDisplay || (auto && (visible || !named?.length))))) {
+    if (current || usual || findNamed || (!plan && displays.length > 1 && (requestedDisplay || (auto && (visible || !named?.length))))) {
       try {
         const rows = await this.driver.windows(signal);
         if (requestedDisplay) destination = displayLaunch(goal, rows, displays, this.body.shell);
         const candidates = requestedDisplay ? rows.filter(w => screenFor(displays, windowRect(w.window_id)) === requestedDisplay) : rows;
-        initial = (current ? currentTarget(goal, candidates, current) : undefined) ??
-          soleTarget(goal, candidates, named?.length ? named : undefined, !visible && !requestedDisplay);
+        initial = (current ? startTarget(goal, candidates, current) : undefined) ??
+          soleTarget(goal, candidates, named?.length ? named : undefined, !visible && !requestedDisplay) ??
+          (usual ? startTarget(goal, candidates, usual) : undefined);
+        before = last && rows.find(w => w.window_id === last.target.window_id && w.pid === last.target.pid);
       } catch { signal.throwIfAborted(); }
     }
     const apps = new Apps(this.driver, destination);
@@ -220,7 +252,12 @@ export class Conductor {
     if (first) displays.sort((a, b) => Number(b === first) - Number(a === first));
     // Annotations need screen coordinates, not pixels relative to a background window.
     if (/圈出|標註|標示|指出|在哪裡|在哪裏|怎么|怎麼|where is|show me|point (?:at|to)|highlight/i.test(goal)) initial = undefined;
-    const options = { launch: !plan, wake: plan ? undefined : wake, auto, initial };
+    const known = initial?.window_id === before?.window_id;
+    const place = known ? 'the window the previous request worked in' : initial?.window_id === origin?.window_id ? 'the window the user is in now' : '';
+    const note = [initial && place && `This is ${place}. It is only a starting point: open or switch to another app if this request needs one.`,
+      before && !known && `The previous request worked in ${JSON.stringify({ app: before.app_name.replace(/\.exe$/i, ''), title: before.title, pid: before.pid, window_id: before.window_id })}. Go back to it with open, "existing":true and its title only if this request continues that work.`]
+      .filter(Boolean).join(' ') || undefined;
+    const options = { launch: !plan, wake: plan ? undefined : wake, auto: auto || false, initial, note };
     const world = auto ? await WindowWorld.start(apps, goal, requested, options, signal)
       : await WindowWorld.forApps(apps, goal, requested, options, signal);
     // An overview can answer questions and locate apps, but has no access to Hand.
@@ -240,19 +277,26 @@ export class Conductor {
 
   private async run(request: Request, talk: Message[], gone: AbortSignal): Promise<Result> {
     const page = request.speaking ? undefined : egoRequest(request.goal,request.apps);
-    const { instructions, pace } = this.setup.preferences();
+    const { instructions, pace, log } = this.setup.preferences();
+    const trace = this.trace = log ? openTrace() : undefined;
+    trace?.('start', { from: request.from === undefined ? 'bar' : 'agent', foreground: request.foreground, followUp: talk.length > 0 });
     const origin = this.lastUserWindow() && request.from === undefined ? this.userWindow : undefined;
     this.hand.pace = pace;
     this.task = request;
     this.oldMarks = true;
+    const lease = this.lease = new Lease(this.hand, desk, { attended: true, show: hold => this.show(hold),
+      own: window => this.ours(window), user: () => this.lastUserWindow() });
     const session = new Session(
-      { model: this.setup.model, execute: !request.plan, instructions, maxTurns: request.maxTurns, timeoutMs: request.timeoutMs,
-        computer: page || request.plan || request.backgroundOnly ? undefined : {apps:request.apps, foreground:request.foreground, yieldInput: this.hand.yield.bind(this.hand)} }, page?.goal ?? request.goal,
+      { trace, model: this.setup.model, execute: !request.plan, instructions, maxTurns: request.maxTurns, timeoutMs: request.timeoutMs,
+        computer: page || request.plan || request.backgroundOnly ? undefined : {apps:request.apps, foreground:request.foreground, yieldInput: lease.admit.bind(lease), inputSent: lease.sent.bind(lease)} }, page?.goal ?? request.goal,
       { stage: this.stage(), talk, speaking: request.speaking });
     this.session = session;
     if (request.speaking) this.spoken = session;
     const watch = this.watchEscape();
-    const track = setInterval(() => { if (this.target) this.locate(); }, 350);
+    const track = setInterval(() => {
+      if (this.target) this.locate();
+      lease.watch();
+    }, 350);
     let unlock: (() => void) | undefined;
     try {
       try { unlock = await reserveInput(); }
@@ -262,16 +306,21 @@ export class Conductor {
       }
       return await session.run(gone, signal => page ? Promise.resolve(new EgoWorld(page.target)) : this.arrive(request, signal, origin));
     } finally {
-      unlock?.();
       clearInterval(watch);
       clearInterval(track);
-      this.target = this.location = undefined;
       this.hand.release();
       await this.eye.release();
       this.session = undefined;
       this.spoken = undefined;
       this.task = undefined;
       this.control = this.resume = undefined;
+      const home = lease.end();
+      this.lease = undefined;
+      unlock?.();
+      // The bar keeps the keyboard if the user is in it. Leaving it leads back to where they started.
+      if (home && this.ours(foreground())) this.userWindow = identify(home);
+      if (request.from === undefined && this.target) this.last = { target: this.target, user: this.lastUserWindow() };
+      this.target = this.location = undefined;
       this.feel('idle');
     }
   }
@@ -289,6 +338,7 @@ export class Conductor {
     if (this.session) {
       try {
         this.session.steer(goal);
+        this.lease?.heard();
       } catch {
         // The task ended in this very moment. The words then start a new one.
         await delay(100);
@@ -311,6 +361,7 @@ export class Conductor {
     return result;
   }
 
+  /** Not necessarily the user's words, so a pause they caused stays in place. */
   steer(words: string) {
     if (!this.session) throw new AgentError('No task is running.');
     this.session.steer(words);
@@ -322,6 +373,7 @@ export class Conductor {
   }
 
   answerReview(go: boolean) {
+    this.lease?.heard();
     if (go) this.approve?.();
     else this.stop();
   }
@@ -341,7 +393,10 @@ export class Conductor {
     if (this.spoken) return this.spoken.hear(words, final);
     if (noise.test(words)) return;
     if (this.session) {
-      if (final) this.steer(words);
+      if (final) {
+        this.steer(words);
+        this.lease?.heard();
+      }
     } else if (final) void this.request(words);
     else if (words.length >= 4) this.pendingWords = setTimeout(() => { if (!this.session) void this.request(words, true); }, 420);
   }

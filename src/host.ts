@@ -8,9 +8,11 @@ import type { ModelConfig } from './config.js';
 import { ask, hold, reachable, reserveInput, type Delegated } from './control.js';
 import { AgentError, type Targets } from './contract.js';
 import { Driver } from './cua.js';
+import { loadPreferences } from './preferences.js';
 import { egoRequest, EgoWorld } from './ego.js';
 import { Session, type Limits } from './session.js';
 import { Apps, WindowWorld } from './targets.js';
+import { openTrace } from './trace.js';
 
 export type Settings = Limits & {
   model: () => Promise<ModelConfig>;
@@ -66,8 +68,10 @@ async function here(settings: Settings, task: Task, signal: AbortSignal, started
   const automatic = !page && settings.execute && !settings.targets && !settings.backgroundOnly && !task.backgroundOnly;
   const controls = automatic && process.platform === 'win32' ? (await import('./assist.js')).standalone() : undefined;
   const computer = automatic ? { apps: task.apps, foreground: settings.foreground || task.foreground,
-    yieldInput: controls?.hand.yield.bind(controls.hand) } : undefined;
-  const session = new Session({ computer, model: settings.model, execute: settings.execute, instructions: '', maxTurns: settings.maxTurns, timeoutMs: settings.timeoutMs }, page?.goal ?? task.goal);
+    yieldInput: controls?.lease.admit.bind(controls.lease), inputSent: controls?.lease.sent.bind(controls.lease) } : undefined;
+  const trace = loadPreferences().log ? openTrace() : undefined;
+  trace?.('start', { from: 'command line', foreground: settings.foreground || task.foreground, followUp: false });
+  const session = new Session({ computer, trace, model: settings.model, execute: settings.execute, instructions: '', maxTurns: settings.maxTurns, timeoutMs: settings.timeoutMs }, page?.goal ?? task.goal);
   started(session);
   const release = await hold(async request => {
     if (request.op === 'stop') session.stop();
@@ -91,6 +95,7 @@ async function here(settings: Settings, task: Task, signal: AbortSignal, started
       return await WindowWorld.forApps(apps, task.goal, named, options, inner);
     });
   } finally {
+    controls?.lease.end();
     unlock?.();
     release();
     await driver.close();

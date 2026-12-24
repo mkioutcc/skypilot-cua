@@ -12,10 +12,10 @@ import { center, clickHandle, controls, editOf, pixelArea, sameControl, toggleAt
 import { Methods } from './methods.js';
 import { navigationMap } from './navigation.js';
 import { version } from './version.js';
-import { changedCells, identical, pngGrid, sameView, targetMoved, type Frame } from './view.js';
+import { changedCells, identical, mostlySame, pngGrid, sameView, targetMoved, type Frame } from './view.js';
 import { AddressBar } from './address.js';
 import type { Assistance } from './assist.js';
-import { channel } from './input.js';
+import { channel, type Channel } from './input.js';
 import { Changed, NeedsDesktop, Unsent, type Surface } from './world.js';
 
 export const installHelp = 'Install Cua Driver from https://cua.ai/docs or set SKYPILOT_DRIVER.';
@@ -225,6 +225,27 @@ export class LiveWindow implements Surface {
   private readonly refused = new Set<string>();
   private readonly unreliable = new Set<string>();
   private readonly controls?: () => Promise<Assistance>;
+  private fallback?: Assistance;
+  private readonly reacts = new Set<Channel>();
+  private readonly silent = new Map<Channel, number>();
+  /** How long this window keeps repainting after it first seems ready. Zero for most windows. */
+  private lagMs = 0;
+
+  late(ms: number) {
+    if (ms <= 1500) this.lagMs = Math.min(1200, Math.max(this.lagMs, Math.round(ms * 1.25)));
+  }
+
+  /** Some windows accept background input without acting on it. One that never showed an effect
+   * gets real input from then on. Text is conclusive at once, other steps may simply do nothing. */
+  reacted(steps: Input[], visibly: boolean) {
+    for (const step of steps) {
+      const use = channel(step);
+      if (visibly) {
+        this.reacts.add(use);
+        this.silent.delete(use);
+      } else if (!this.reacts.has(use)) this.silent.set(use, (this.silent.get(use) ?? 0) + (step.kind === 'type' ? 2 : 1));
+    }
+  }
 
   counters() { return { ...this.totals, ...this.methods.counts }; }
   private current?: LiveFrame;
@@ -252,7 +273,7 @@ export class LiveWindow implements Surface {
     }
     if (target) return false;
     if (step.kind === 'click' && step.localEdit) return true;
-    return !!this.input || this.unreliable.has(capability(step)) ||
+    return !!this.input || (this.silent.get(channel(step)) ?? 0) >= 2 || this.unreliable.has(capability(step)) ||
       ((step.kind === 'key' || step.kind === 'type') && this.seen?.window !== this.options.window);
   }
   get freshTab() { return !!this.seen && !!this.address?.freshTab(this.seen); }
@@ -278,8 +299,7 @@ export class LiveWindow implements Surface {
     }
     if (auto && window && process.platform === 'win32') {
       this.input = options.input;
-      let fallback: Assistance | undefined;
-      const assistance = async () => auto === true ? fallback ??= (await import('./assist.js')).standalone() : auto;
+      const assistance = async () => auto === true ? this.fallback ??= (await import('./assist.js')).standalone() : auto;
       this.controls = assistance;
       this.terminal = async (query, signal, submitted, focus) => {
         const { queryTerminal } = await import('./console.js');
@@ -305,13 +325,14 @@ export class LiveWindow implements Surface {
           if (frame.window !== window) throw new NeedsDesktop('Another window opened over the terminal.');
           return frame;
         };
-        return queryTerminal({ pid, window, seen, app, bound, controls: await assistance(),
+        const sharp = Math.max(seen.width, seen.height) >= previewLimit ? () => this.sharp(signal) : undefined;
+        return queryTerminal({ pid, window, seen, app, bound, sharp, controls: await assistance(),
           change: ms => this.waitForChange(ms, signal), capture, focus }, query, signal, submitted);
       };
       this.assist = async (signal, step, acquired, control) => {
         const { borrow } = await import('./assist.js');
         const target = step && this.seen ? this.seen.window : window;
-        return borrow(pid, target, signal, async () => {
+        const observed = await borrow(pid, target, signal, async () => {
           // Let the driver report an intervening dialog instead of forcing the
           // old window back into selection while a menu covers its controls.
           const frame = await this.capture(step && this.current ? {} : { window: target }, signal);
@@ -329,6 +350,9 @@ export class LiveWindow implements Surface {
           if (!step) this.seen = frame;
           return frame;
         }, await assistance(), step, this.seen, this.input === 'physical', window, this.address, acquired);
+        // The next step of the same reply checks the window as this one left it.
+        if (step) await this.waitForChange(Math.max(80, this.lagMs), signal);
+        return observed;
       };
     }
   }
@@ -510,7 +534,7 @@ export class LiveWindow implements Surface {
         frame = next;
         if (stable) break;
       }
-      return frame;
+      return settle && this.lagMs ? this.calm(frame, signal) : frame;
     };
     // Don't pair a pre-update tree with a frame we are still waiting for.
     const parallel = !settle || answered;
@@ -557,18 +581,42 @@ export class LiveWindow implements Surface {
     return frame;
   }
 
+  /** Waits as long as this window has been late before. Asking the model about a view that is
+   * about to change costs far more than the wait. */
+  private async calm(frame: LiveFrame, signal: AbortSignal) {
+    const start = performance.now();
+    let until = start + this.lagMs;
+    let changed = false;
+    for (let left = this.lagMs; left > 0; left = Math.min(until, start + 3 * this.lagMs) - performance.now()) {
+      const next = await this.capture({ wait_for: 'change', wait_ms: Math.ceil(left) }, signal);
+      if (!mostlySame(frame.grid, next.grid)) {
+        changed = true;
+        until = performance.now() + this.lagMs;
+      }
+      frame = next;
+    }
+    if (!changed) this.lagMs = this.lagMs < 80 ? 0 : Math.round(this.lagMs * 0.8);
+    return frame;
+  }
+
   async native(frame: Frame, signal: AbortSignal) {
+    if (this.seen !== frame || this.seen.window !== this.options.window || !frame.controls) return;
+    return (await this.sharp(signal, frame.controls.title))?.data;
+  }
+
+  /** The window's own pixels, not reduced for the model. */
+  private async sharp(signal: AbortSignal, title?: string) {
     const { driver, window, pid } = this.options;
-    if (!driver || !window || this.seen !== frame || this.seen.window !== window || !frame.controls) return;
+    if (!driver || !window) return;
     try {
       const result = await driver.call('get_window_state', {
         pid, window_id: window, include_accessibility_tree: false, max_image_dimension: 0,
       }, signal, 600);
       const meta = z.record(z.string(), z.unknown()).safeParse(result.structuredContent).data;
       if (!result.isError && meta?.pid === pid && meta.window_id === window && meta.screenshot_frame_valid === true &&
-          meta.window_title === frame.controls.title && meta.coordinate_frame === 'window') {
+          (title === undefined || meta.window_title === title) && meta.coordinate_frame === 'window') {
         const image = z.array(z.unknown()).parse(result.content).map(b => imageBlock.safeParse(b).data).find(Boolean);
-        if (image?.mimeType === 'image/png') return image.data;
+        if (image?.mimeType === 'image/png') return { data: image.data, ...imageSize(Buffer.from(image.data, 'base64')) };
       }
     } catch { signal.throwIfAborted(); }
   }
@@ -804,6 +852,7 @@ export class LiveWindow implements Surface {
 
   async close() {
     this.methods.close();
+    this.fallback?.lease.end();
     if (this.current) await this.client.callTool({ name: 'computer', arguments: { stop: true } }, undefined, { timeout: 800 }).catch(() => {});
     await this.client.close();
   }

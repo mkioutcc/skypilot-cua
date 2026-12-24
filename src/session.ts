@@ -14,6 +14,7 @@ import { focusImage, type Lens } from './lens.js';
 import type { ResponsesSocket } from './socket.js';
 import { diagnostics, parseQuery, terminalHint, type Query } from './terminal.js';
 import { Timing } from './timing.js';
+import type { Trace } from './trace.js';
 import { Navigation } from './navigation.js';
 import { instructions } from './prompt.js';
 import { cell, changedCells, dragEffect, identical, mostlySame, sameView, type Frame } from './view.js';
@@ -23,7 +24,7 @@ import { Changed, NeedsDesktop, Taken, Unsent, followAction, type Phase, type St
 import { channel } from './input.js';
 
 export type Limits = { maxTurns?: number; timeoutMs?: number };
-export type Options = Limits & { computer?: ComputerHints; model: () => Promise<ModelConfig>; execute: boolean; instructions: string };
+export type Options = Limits & { computer?: ComputerHints; model: () => Promise<ModelConfig>; execute: boolean; instructions: string; trace?: Trace };
 
 type Outcome =
   | { kind: 'done'; answer: string; evidence: string }
@@ -60,6 +61,9 @@ export class Session {
   private modelMs = 0;
   private navigation?: Navigation;
   private borrowing = false;
+  /** Terminals whose text could not be read here. Trying again would only cost time. */
+  private readonly unreadable = new WeakSet<Surface>();
+  private readonly trace: Trace;
   private readonly stats = {
     focusedFrames: 0, lensMs: 0, foregroundLoans: 0, recoveredViews: 0, grounded: 0, captures: 0, reusedFrames: 0, decodeMs: 0,
     firstActionMs: null as number | null, observeMs: 0, inputMs: 0, uiaMs: 0,
@@ -76,6 +80,7 @@ export class Session {
     { stage = silent, talk = [], speaking = false }: { stage?: Stage; talk?: Message[]; speaking?: boolean } = {},
   ) {
     this.stage = stage;
+    this.trace = options.trace ?? (() => {});
     this.talk = talk;
     this.words = { text: goal, final: !speaking };
   }
@@ -176,6 +181,9 @@ export class Session {
       }
     }
     await world?.close().catch(() => {});
+    const { requests, cancelledRequests } = this.timing.status();
+    this.trace('end', { kind: outcome.kind, turns: this.turns, requests, cancelledRequests, inputs: this.dispatched,
+      foregroundLoans: this.stats.foregroundLoans, modelMs: Math.round(this.modelMs), observeMs: this.stats.observeMs, inputMs: this.stats.inputMs });
     if (outcome.kind !== 'done') this.tell('user', `[That task ended: ${outcome.kind === 'planned' ? 'plan only' : outcome.reason}]`);
     return { ...outcome, metrics: this.status() };
   }
@@ -190,9 +198,9 @@ export class Session {
   private async assist(surface: Surface, signal: AbortSignal, step?: Input, target?: Control) {
     signal.throwIfAborted();
     this.navigation?.cancel();
-    const acquired = () => {
+    const acquired = (first = true) => {
       this.borrowing = true;
-      this.stats.foregroundLoans++;
+      if (first) this.stats.foregroundLoans++;
       this.stage.foreground?.(true, !!step && channel(step) === 'keyboard');
     };
     try { return await surface.assist!(signal, step, acquired, target); }
@@ -208,8 +216,10 @@ export class Session {
     this.enter('acting');
     const started = performance.now();
     this.stats.firstActionMs ??= Math.round(started - this.start);
+    let route = 'background';
     try {
       if (fill) {
+        route = 'field';
         if (!surface.fill || !target || step.kind !== 'type') throw new StepError('No verified background field is available.');
         await surface.fill(target, step.text, signal, receipt);
         return false;
@@ -226,20 +236,25 @@ export class Session {
           if (!(error instanceof Unsent) || !surface.assist || learned) throw error;
         }
       }
+      route = 'foreground';
       await this.assist(surface, signal, step, target);
       return true;
-    } finally { this.stats.inputMs += Math.round(performance.now() - started); }
+    } finally {
+      const ms = Math.round(performance.now() - started);
+      this.stats.inputMs += ms;
+      this.trace('step', { turn: this.turns, view: this.active, kind: step.kind, route, ms });
+    }
   }
 
   private async query(surface: Surface, query: Query, signal: AbortSignal, sent: () => void) {
-    if (!surface.terminal) return 'Terminal shortcut unavailable here. No input sent. Use normal mouse and keyboard actions.';
+    if (!surface.terminal || this.unreadable.has(surface)) return 'Terminal shortcut unavailable here. No input sent. Use normal mouse and keyboard actions.';
     this.enter('acting');
     const start = performance.now();
-    const focus = (active: boolean) => {
+    const focus = (active: boolean, first = false) => {
       this.borrowing = active;
       if (active) {
         this.stats.firstActionMs ??= Math.round(performance.now() - this.start);
-        this.stats.foregroundLoans++;
+        if (first) this.stats.foregroundLoans++;
       }
       this.stage.foreground?.(active, active);
     };
@@ -257,6 +272,7 @@ export class Session {
     } catch (error) {
       signal.throwIfAborted();
       if (!(error instanceof NeedsDesktop)) throw error;
+      this.unreadable.add(surface);
       // Feed the actual delivery state back with a fresh observation. Never
       // turn an optional shortcut into a session policy or replay it here.
       return error instanceof Unsent ? error.message + ' No input sent. You can use ordinary mouse and keyboard actions instead.' :
@@ -275,6 +291,7 @@ export class Session {
     try {
       const frame = await surface.observe(signal, settle, preferSnapshot);
       this.stage.view?.(surface.target, frame.screen ? this.active : undefined);
+      this.trace('look', { turn: this.turns, view: this.active, settle, ms: Math.round(performance.now() - start) });
       return frame;
     } catch (error) {
       if (!(error instanceof NeedsDesktop) || !surface.assist) throw error;
@@ -312,7 +329,7 @@ export class Session {
     const target = !native && this.computer && this.surface(world).target;
     const pinned = target ? `\n[Tracked window: pid=${target.pid}, window_id=${target.window_id}. Check the visible content matches the request. Use this view directly or get_window_state for this exact window, even if focus moves elsewhere.]` : '';
     const destination = world.destination ? `\n[Requested display: ${world.destination.screen}. Use {"open":${JSON.stringify(world.destination.app)}} to place or reuse the window there. Do not launch another instance to change displays.]` : '';
-    const talk = context(this.talk, this.words.final ? this.words.text : '', this.corrections, this.reports, now + displays + destination + pinned + (this.computer?.context ?? ''));
+    const talk = context(this.talk, this.words.final ? this.words.text : '', this.corrections, this.reports, now + displays + destination + pinned + (world.note ? `\n[${world.note}]` : '') + (this.computer?.context ?? ''));
     if (!this.model) throw new AgentError('No model is set up.');
     const items = frame.controls?.items ?? [];
     const relevant = items.some(i => (i.selectable || i.role === 'Edit' || i.role === 'Button') && this.words.text.includes(i.label));
@@ -320,7 +337,7 @@ export class Session {
       instructions(world, this.options.instructions, Boolean(frame.screen), !native && (this.computer ? relevant : !!items.length), !!native) +
       (items.some(i => fieldPurpose(i) === 'message') ?
         '\nA message field is visible. Treat Enter as possible submission. Verify the draft and recipient before any requested send. A cleared draft alone does not prove delivery.' : '') +
-      (this.surface(world).terminal && !frame.screen && diagnostics(this.words.text, frame.controls?.app ?? this.active) ? terminalHint : '');
+      (this.surface(world).terminal && !this.unreadable.has(this.surface(world)) && !frame.screen && diagnostics(this.words.text, frame.controls?.app ?? this.active) ? terminalHint : '');
     return think(this.model, { instructions: rules, talk, image: image.data ? image : undefined }, signal,
       this.timing.record(this.turns, Buffer.byteLength(image.data, 'base64')), this.socket,
       this.options.execute && world.kind === 'window' && !frame.screen);
@@ -352,7 +369,9 @@ export class Session {
   /** Pages keep loading while the model thinks. Resolves to true once the image it got is out of date and the view is calm again. */
   private async outdated(world: World, seen: Frame, signal: AbortSignal, lifetime: AbortSignal) {
     const surface = this.surface(world);
+    const since = performance.now();
     let last = seen.grid;
+    let changedAt = since;
     let sampled = -Infinity;
     try {
       while (true) {
@@ -371,7 +390,12 @@ export class Session {
         // The first live read may finish after a fast reply. Even then, discard
         // a plan for a different window or a substantially different layout.
         if (starting && (surface.changedView || !mostlySame(seen.grid, now))) return true;
-        if (!mostlySame(seen.grid, now) && mostlySame(last, now)) return !signal.aborted;
+        if (!mostlySame(seen.grid, now) && mostlySame(last, now)) {
+          if (signal.aborted) return false;
+          surface.late?.(changedAt - since);
+          return true;
+        }
+        if (!mostlySame(last, now)) changedAt = sampled;
         last = now;
       }
     } catch {
@@ -620,7 +644,9 @@ export class Session {
       let submitted = false;
       let finish: Extract<Step, { kind: 'done' | 'ask' }> | undefined;
       let fact = '';
+      let ended = 'reply complete';
       const encoding = performance.now();
+      const began = encoding;
       const lens = !local && final && this.turns === 1 && !this.corrections.length ? await focusImage(seen, text, this.surface(world), signal) : undefined;
       if (revision.aborted) { this.turns--; frame = await see(); continue; }
       this.stats.lensMs += Math.round(performance.now() - encoding);
@@ -638,18 +664,18 @@ export class Session {
           }
           // A stroke has its own readback. A later, non-drag operation needs
           // the new view and its own references before it can be planned.
-          if (checkpoint && !(raw && typeof raw === 'object' && 'drag' in raw)) break;
+          if (checkpoint && !(raw && typeof raw === 'object' && 'drag' in raw)) { ended = 'drag readback'; break; }
           let command = computerAction(raw);
           // Native launches otherwise bypass window reuse and monitor selection.
           if (command && 'cua' in command && command.cua === 'launch_app' && world.destination?.nativeLaunch(command.args)) {
-            if (!final || acted || nativeStep) break;
+            if (!final || acted || nativeStep) { ended = 'look first'; break; }
             raw = { open: world.destination.app };
             command = undefined;
           }
-          if (nativeStep && !command) break;
+          if (nativeStep && !command) { ended = 'native call'; break; }
           if (command) {
             if (!this.computer) throw new StepError('Native tools are not available in this restricted session. Use the scoped visual view.');
-            if (!final || acted) break;
+            if (!final || acted) { ended = 'look first'; break; }
             this.navigation?.cancel(false);
             remaining = [];
             task = undefined;
@@ -663,6 +689,8 @@ export class Session {
             if (this.active !== '@cua') this.computer.track(this.surface(world).target);
             const receipt = await this.computer.execute(command, signal, turn);
             this.stats.inputMs += Math.round(performance.now() - started);
+            this.trace('step', { turn: this.turns, kind: 'cua' in command ? command.cua : 'describe' in command ? 'describe' : 'locate', route: 'driver',
+              sent: receipt.dispatched, uncertain: !!receipt.uncertain, ms: Math.round(performance.now() - started) });
             if (receipt.dispatched) {
               this.stats.firstActionMs ??= Math.round(started - this.start);
               this.dispatched++;
@@ -674,7 +702,7 @@ export class Session {
               this.enter('looking');
               await this.computer.checkInput(turn);
             }
-            if (!receipt.more || turn.aborted) break;
+            if (!receipt.more || turn.aborted) { ended = 'native call'; break; }
             this.enter('thinking');
             continue;
           }
@@ -682,7 +710,7 @@ export class Session {
           if (query) {
             progress.clear();
             if (!final) continue;
-            if (acted) break; // Inspect the preceding action before trying a shortcut.
+            if (acted) { ended = 'look first'; break; } // Inspect the preceding action before trying a shortcut.
             if (!this.options.execute) {
               plan.push({ kind: 'type', text: query.terminal }, { kind: 'key', chord: { key: 'enter', hold: [] } });
               break;
@@ -690,6 +718,7 @@ export class Session {
             this.timing.mark('validStepMs');
             this.timing.mark('firstInputMs');
             written.push(brief({ terminal: query.terminal }));
+            ended = 'terminal shortcut';
             fact = await this.query(this.surface(world), query, turn, () => {
               submitted = true;
               acted++;
@@ -727,6 +756,7 @@ export class Session {
           const plain = step.kind === 'click' && !step.hold.length;
           const target = resolved.item ?? (plain ? toggleAt(seen.controls, step.at) : undefined);
           if (target?.toggle && acted) {
+            ended = 'look first';
             fact = 'Inspect the new frame before operating the toggle. It and later steps were not sent.';
             break;
           }
@@ -737,6 +767,7 @@ export class Session {
             throw new StepError('No matching unconfirmed pixel edit. Inspect the current view first.');
           }
           if (step.kind === 'drag' && acted && !checkpoint) {
+            ended = 'look first';
             fact = 'Inspect the new tool, selection or popup first. The drag and later actions were not sent.';
             break;
           }
@@ -767,6 +798,7 @@ export class Session {
               throw new StepError('The last identical input is unconfirmed. I will look again instead of repeating it. Check the draft, prompt or output before continuing.');
             }
             if (this.surface(world).freshTab && opensTab(step, seen)) {
+              ended = 'tab exists';
               fact = 'The launch already supplied the requested empty new tab. No extra tab or later steps were sent. Use this tab for the URL.';
               break;
             }
@@ -779,8 +811,8 @@ export class Session {
             const useValue = !!writing || (!!draft && text.includes(draft.text) && !!this.surface(world).fill);
             if (world.kind === 'desktop') this.stage.foreground?.(true, channel(step) === 'keyboard');
             try {
-              assisted = await followAction(this.stage, reuse ? 'navigate' : step.kind, () =>
-                this.act(this.surface(world), step, turn, signal, !!reuse, acted ? [] : unconfirmed, target, useValue));
+              assisted = (await followAction(this.stage, reuse ? 'navigate' : step.kind, () =>
+                this.act(this.surface(world), step, turn, signal, !!reuse, acted ? [] : unconfirmed, target, useValue))) || assisted;
             } finally {
               if (world.kind === 'desktop') this.stage.foreground?.(false);
             }
@@ -806,12 +838,14 @@ export class Session {
                 fact = 'Drag sent once. ' + (effect === 'unchanged' ? 'No visible change along its path or at both ends.' :
                   'The view changed or local pixels could not be compared.') +
                   ' Later actions were not sent. Check the actual target area, focus, tool state and overlays. Try another approach. Do not replay the drag automatically.';
+                ended = 'drag readback';
                 break;
               }
               pendingDrag = undefined;
               changedDrags++;
               this.stats.dragsWithLocalChange++;
               if (!mostlySame(before.grid, checkpoint.grid) || revision.aborted) {
+                ended = 'layout changed';
                 fact = 'The layout changed during the drag. Inspect the new view before continuing.';
                 break;
               }
@@ -823,8 +857,9 @@ export class Session {
             if (step.kind === 'click' && resolved.item?.selectable && !resolved.item.selected) expected = resolved.item;
             if (plain && target?.toggle) toggle = target;
             readback = read;
-            if (this.surface(world).changedView || (assisted && step.kind !== 'drag') || reuse || condition || readback || expected || toggle ||
-                (step.kind === 'type' && target && fieldPurpose(target) === 'message')) break;
+            if (this.surface(world).changedView) { ended = 'window changed'; break; }
+            if (reuse || condition || readback || expected || toggle ||
+                (step.kind === 'type' && target && fieldPurpose(target) === 'message')) { ended = 'verify control'; break; }
           } else if (step.kind === 'open') {
             if (!this.options.execute) return { kind: 'blocked', reason: `Planning only. The first step is to open ${step.app}.` };
             this.enter('acting');
@@ -839,15 +874,18 @@ export class Session {
               acted++;
               fact = `Now viewing ${step.app}.`;
             }
+            ended = 'opened app';
             break;
           } else if (step.kind === 'switch') {
             if (!world.views.has(step.target)) throw new StepError(`Unknown view ${step.target}.`);
             await followAction(this.stage, step.kind, async () => world.select?.(step.target, turn));
             this.active = step.target;
             fact = `Now showing ${step.target}.`;
+            ended = 'switched view';
             break;
           } else if (step.kind === 'wait') {
             waited = true;
+            this.stage.rest?.(step.ms);
             await followAction(this.stage, step.kind, () => delay(step.ms, undefined, { signal: turn }));
           } else if (step.kind === 'review') {
             if (!this.options.execute) continue;
@@ -855,6 +893,7 @@ export class Session {
             await this.stage.review(step.text, turn);
           } else {
             finish = step;
+            ended = step.kind;
             break;
           }
           if (!reuse) this.enter('thinking');
@@ -866,13 +905,16 @@ export class Session {
         fromMemory = false;
         this.navigation?.cancel(!revision.aborted);
         signal.throwIfAborted();
+        ended = stale.signal.aborted ? 'view changed while thinking' : revision.aborted && !(error instanceof AgentError) ? 'new words' :
+          error instanceof Taken ? 'user input' : error instanceof Changed ? 'target changed' :
+          error instanceof Unsent ? 'input not accepted' : error instanceof NeedsDesktop ? 'delivery unclear' : error instanceof StepError ? 'invalid step' : 'error';
         if (stale.signal.aborted) this.turns--;
         else if (revision.aborted && !(error instanceof AgentError)) fact = acted ? 'New words from the user. Your remaining steps were not sent.' : '';
         else if (error instanceof AddressBlocked) return { kind: 'blocked', reason: error.message };
         else if (error instanceof Changed) {
           if (error instanceof Taken) this.stage.taken?.();
           interrupted = true;
-          fact = error.message + ' Remaining actions were not sent. Inspect the new image for partial input before choosing another action.';
+          fact = error.message + (acted ? ` The ${acted === 1 ? 'step' : acted + ' steps'} before it ${acted === 1 ? 'was' : 'were'} sent.` : '') + ' Remaining actions were not sent. Inspect the new image for partial input before choosing another action.';
         } else if (error instanceof NeedsDesktop && (condition || draft || reuse || this.surface(world).assist)) {
           // The next decision belongs to the model, never to an automatic replay.
           writing = undefined;
@@ -894,6 +936,7 @@ export class Session {
       } finally {
         begun.abort();
         await watching;
+        this.trace('turn', { turn: this.turns, view: initialView, local, steps: steps.length, inputs: acted, ended, ms: Math.round(performance.now() - began) });
         if (written.length) this.tell('assistant', written.join('\n'));
       }
       if (stale.signal.aborted) {
@@ -1115,6 +1158,9 @@ export class Session {
       }
       unconfirmed = [];
       const lastInput = steps.at(-1);
+      if (acted && !assisted && !interrupted && initialView === this.active && sameView(seen, frame)) {
+        this.surface(world).reacted?.(steps.filter(isInput), !identical(seen.grid, frame.grid));
+      }
       if (uncertainDelivery && initialView === this.active && sameView(seen, frame) &&
           (lastInput?.kind === 'type' || lastInput?.kind === 'key')) unconfirmed = [lastInput];
       if (pendingDrag && checkpoint) {

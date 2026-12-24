@@ -13,6 +13,8 @@ export type ComputerHints = {
   apps?: App[];
   foreground?: boolean;
   yieldInput?: (signal: AbortSignal, use: Access) => Promise<boolean>;
+  /** The driver has delivered what yieldInput let through. */
+  inputSent?: () => void;
 };
 const action = z.union([
   z.strictObject({ describe: z.string().min(1) }),
@@ -303,6 +305,7 @@ Use a focused get_window_state (pid, window_id, query, tree_format:"elements") o
       this.result = 'Observation unavailable. Inspect the current target or use another read method.';
       return noInput;
     } finally {
+      this.hints.inputSent?.();
       finish?.(returned);
       if (use) this.stage?.foreground?.(false);
     }

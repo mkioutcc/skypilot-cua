@@ -15,6 +15,8 @@ const lines = find('lines', HTMLOListElement);
 const log = find('activity', HTMLDetailsElement);
 const steps = find('steps', HTMLElement);
 const review = find('review', HTMLElement);
+const hold = find('hold', HTMLElement);
+const holdGo = find('hold-go', HTMLButtonElement);
 const clear = find('clear', HTMLButtonElement);
 const unfold = find('unfold', HTMLButtonElement);
 let text = texts(navigator.language);
@@ -239,6 +241,16 @@ async function showMic(mic: Microphone) {
   }
 }
 
+/** Stays the same while the task holds the foreground, whatever each step does. */
+function showHold(state: Extract<ToBar, { type: 'hold' }>['hold']) {
+  open('hold', Boolean(state));
+  if (!state) return;
+  hold.dataset.hold = state;
+  find('hold-text', HTMLElement).textContent = text.hold[state];
+  holdGo.textContent = state === 'ready' ? text.startNow : text.proceed;
+  holdGo.hidden = state === 'holding' || state === 'resting';
+}
+
 function showReview(words: string, ms: number) {
   find('review-text', HTMLElement).textContent = words;
   open('review', true);
@@ -280,6 +292,7 @@ sky.on((message: ToBar) => {
       }
       return;
     case 'mic': void showMic(message.mic); return;
+    case 'hold': return showHold(message.hold);
     case 'review': return showReview(message.text, message.ms);
     case 'reviewed': return open('review', false);
     case 'marks': clear.hidden = message.count === 0; return;
@@ -351,6 +364,7 @@ find('hide', HTMLElement).addEventListener('click', () => sky.send({ type: 'fold
 unfold.addEventListener('click', () => sky.send({ type: 'fold', compact: false }));
 lines.addEventListener('click', () => { if (compact && !getSelection()?.toString()) sky.send({ type: 'fold', compact: false }); });
 clear.addEventListener('click', () => sky.send({ type: 'clear' }));
+holdGo.addEventListener('click', () => sky.send({ type: 'proceed' }));
 find('review-cancel', HTMLElement).addEventListener('click', () => sky.send({ type: 'review', go: false }));
 find('review-go', HTMLElement).addEventListener('click', () => sky.send({ type: 'review', go: true }));
 review.addEventListener('keydown', event => { if (event.key === 'Escape') sky.send({ type: 'review', go: false }); });
@@ -367,7 +381,7 @@ let grip: { start: PointerEvent; moving: boolean } | undefined;
 card.addEventListener('pointerdown', event => {
   const target = event.target;
   if (grip || !event.isPrimary || event.button !== 0 || !(target instanceof Element)) return;
-  if (target.closest('#feed, #review, #activity, button:not(#orb)')) return;
+  if (target.closest('#feed, #hold, #review, #activity, button:not(#orb)')) return;
   if (target === input && input.value) return;
   event.preventDefault();
   card.setPointerCapture(event.pointerId);

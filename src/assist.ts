@@ -1,30 +1,32 @@
-import { setTimeout as delay } from 'node:timers/promises';
 import { AddressBlocked, type AddressBar } from './address.js';
 import { lineReader } from './ocr.js';
 import type { Input, Point } from './contract.js';
 import { dispatch, type Shell } from './desktop.js';
 import { Hand } from './hand.js';
 import { channel } from './input.js';
-import { belongsTo, captureRect, desktopReachable, device, foreground, nonActivating, ownedBy, raise, refusesInput, windowAt, windowExists } from './win32.js';
+import { Lease, type Desk } from './lease.js';
+import { belongsTo, captureRect, desktopReachable, device, foreground, identify, nonActivating, ownedBy, raise, refusesInput, windowAt } from './win32.js';
 import { sameView, targetMoved, type Frame } from './view.js';
 import { Changed, NeedsDesktop, Taken } from './world.js';
 
-export type Assistance = { hand: Hand; shield: Shell['shield'] };
+export type Assistance = { hand: Hand; lease: Lease; shield: Shell['shield'] };
+export const desk: Desk = { foreground, raise: window => !refusesInput(window) && raise(window), pid: window => identify(window)?.pid };
 
 // The CLI, like the desktop host, must recognize its own last input between
 // consecutive gestures. Never share this history with another task.
 export function standalone(): Assistance {
-  return { hand: new Hand(device), shield: work => work() };
+  const hand = new Hand(device);
+  return { hand, lease: new Lease(hand, desk), shield: work => work() };
 }
 
-/** Borrow focus for one step only. Never reinterpret window pixels as desktop pixels. */
+/** One step in the task's foreground hold. Never reinterpret window pixels as desktop pixels. */
 export async function borrow(pid: number, window: number, signal: AbortSignal, read: () => Promise<Frame>,
-  controls?: Assistance, step?: Input, seen?: Frame, physical = false, owner = window, address?: AddressBar, acquired?: () => void) {
+  controls: Assistance, step?: Input, seen?: Frame, physical = false, owner = window, address?: AddressBar, acquired?: (first: boolean) => void) {
   // Non-activating menus keep keyboard focus on their owner. Their screenshot
   // and hit-test coordinates still belong to the menu, never to its owner.
   const focus = owner !== window && nonActivating(window) ? owner : window;
-  return withFocus(pid, focus, signal, controls, async (hand, check) => {
-    acquired?.();
+  return withFocus(pid, focus, signal, controls, async (hand, check, first) => {
+    acquired?.(first);
     const frame = await read();
     if (!step) return frame;
     if (owner !== window && !ownedBy(window, owner, pid)) throw new Changed('The popup closed or changed owners.');
@@ -63,35 +65,21 @@ export async function borrow(pid: number, window: number, signal: AbortSignal, r
     }
     await dispatch(hand, step, place, signal, physical, guard);
     address?.sent(step, seen);
-  }, !!step && channel(step) === 'pointer', step?.kind !== 'hover');
+  }, !!step && channel(step) === 'pointer');
 }
 
-/** A keyboard transaction must keep one focus lease through its read-only checks. */
-export async function withFocus<T>(pid: number, window: number, signal: AbortSignal, controls: Assistance | undefined,
-  work: (hand: Hand, check: () => void) => Promise<T>, pointer = false, restorePointer = true): Promise<T> {
-  const hand = controls?.hand ?? new Hand(device);
+/** Runs with the window in front and stops as soon as the user or another window interferes. */
+export async function withFocus<T>(pid: number, window: number, signal: AbortSignal, { hand, lease, shield }: Assistance,
+  work: (hand: Hand, check: () => void, first: boolean) => Promise<T>, pointer = false): Promise<T> {
   const valid = () => desktopReachable() && belongsTo(window, pid) && !refusesInput(window);
   if (!valid()) throw new NeedsDesktop('Windows cannot give input to this window.');
-  await hand.yield(signal, { channel: pointer ? 'pointer' : 'keyboard', window, pid }, true);
-  signal.throwIfAborted();
-  const previous = foreground();
-  if (!valid()) throw new Taken('The target changed before switching to it.');
-  if (previous !== window && !raise(window)) throw new NeedsDesktop('Windows refused to activate the requested window.');
-  const cursor = device.cursor();
-  hand.own();
-  try {
-    if (previous !== window) await delay(90, undefined, { signal });
-    const check = () => {
-      signal.throwIfAborted();
-      if (!valid() || foreground() !== window || (pointer ? hand.touched : hand.interrupted)) throw new Taken('The user took over before input.');
-    };
+  const first = await lease.take(window, pid, pointer ? 'pointer' : 'keyboard', signal);
+  const check = () => {
+    signal.throwIfAborted();
+    if (!valid() || foreground() !== window || (pointer ? hand.touched : hand.interrupted)) throw new Taken('The user took over before input.');
+  };
+  return lease.use(signal, async () => {
     check();
-    const run = () => hand.scoped(window, () => work(hand, check));
-    return await (controls ? controls.shield(run) : run());
-  } finally {
-    if (foreground() === window && !(pointer ? hand.touched : hand.interrupted) && desktopReachable()) {
-      if (pointer && restorePointer) hand.returnPointer(cursor);
-      if (previous && previous !== window && windowExists(previous) && !refusesInput(previous)) raise(previous);
-    }
-  }
+    return shield(() => hand.scoped(window, () => work(hand, check, first)));
+  });
 }

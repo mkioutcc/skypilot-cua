@@ -34,7 +34,7 @@ process.on('uncaughtException', log);
 process.on('unhandledRejection', log);
 
 const fromBar = z.discriminatedUnion('type', [
-  z.object({ type: z.enum(['ready', 'stop', 'leave', 'settings', 'clear']) }),
+  z.object({ type: z.enum(['ready', 'stop', 'leave', 'settings', 'clear', 'proceed']) }),
   z.object({ type: z.literal('fold'), compact: z.boolean() }),
   z.object({ type: z.literal('submit'), text: z.string().trim().min(1).max(8000) }),
   z.object({ type: z.literal('review'), go: z.boolean() }),
@@ -205,6 +205,7 @@ async function begin(background: boolean) {
         case 'leave': conductor.returnFocus(); break;
         case 'settings': openSettings(); break;
         case 'clear': overlay.erase(); break;
+        case 'proceed': conductor.proceed(); break;
         case 'review': conductor.answerReview(message.go); break;
         case 'mic': if (message.on) void voice.start().catch(log); else voice.stop(); break;
         case 'mic-failed': voice.fail(message.reason); break;

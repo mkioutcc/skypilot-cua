@@ -54,6 +54,7 @@ export class Hand {
   private trail: Point[] = [];
   private sentAt = 0;
   private interference = false;
+  private waived = false;
   private escapeAt = 0;
   pace: Pace = 'balanced';
   /** A temporary foreground loan must not type or press in a different app. */
@@ -71,6 +72,7 @@ export class Hand {
   }
 
   focus() { return this.device.focus(); }
+  get cursor() { return this.device.cursor(); }
 
   private checkFocus() {
     if (this.target && this.device.focus() !== this.target) throw new Taken('The target lost focus. Check any input already sent.');
@@ -105,10 +107,22 @@ export class Hand {
     return this.interference ||= this.touched && this.device.pressed();
   }
 
+  /** The user agreed to start before they had been quiet for long enough. */
+  waive() { this.waived = true; }
+
+  /** Resolves once no key or button went down for a while. */
+  async quiet(signal: AbortSignal) {
+    let last = performance.now() - Math.min(this.device.idle(), inputQuiet);
+    while (performance.now() - last < inputQuiet) {
+      await delay(50, undefined, { signal });
+      if (this.device.pressed()) last = performance.now();
+    }
+  }
+
   async yield(signal: AbortSignal, access: Access = { channel: 'pointer' }, borrowing = false) {
     signal.throwIfAborted();
-    this.interference = false;
-    const { channel, window, pid } = access;
+    this.interference = this.waived = false;
+    const { channel, window, pid, own } = access;
     let front = this.focus();
     const background = channel === 'background';
     if (background && window && window !== front) return false;
@@ -123,9 +137,13 @@ export class Hand {
     let taken = false;
     try {
       for (;;) {
+        if (this.waived) {
+          taken = false;
+          break;
+        }
         const now = performance.now();
         const current = this.focus();
-        if (current !== front) {
+        if (current !== front && !own?.(current)) {
           // Before a loan, a change between unrelated windows only changes
           // where focus must be returned. Never follow a desktop pixel target.
           if (!borrowing || window === front || current === window) throw new Taken('The user switched windows before input.');
@@ -137,12 +155,13 @@ export class Hand {
           until = Math.max(until, now + motionQuiet);
           last = at;
         }
-        if (pressed && (background || window === front)) taken = true;
+        if (pressed && (background || (window === front && current === front))) taken = true;
         if (until && !waiting) {
           waiting = true;
           this.paused(true, taken);
         }
-        if (now - start >= waitLimit) throw new Taken('The user is still busy. No input was sent.');
+        // Asking the model again changes nothing while the user is still at work.
+        if (!borrowing && now - start >= waitLimit) throw new Taken('The user is still busy. No input was sent.');
         if (now >= until && now - start >= 150) break;
         await delay(waiting ? 50 : 25, undefined, { signal });
         pressed = this.device.pressed();

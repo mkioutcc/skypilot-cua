@@ -97,10 +97,12 @@ export function namedApps(goal: string, windows: WindowInfo[]): App[] {
 export const refersToCurrent = (goal: string) =>
   /目前|當前|当前|現在(?:的|開著)|现在(?:的|开着)|(?:這|这)(?:個|个|一個|一|份|張|张)?(?:視窗|窗口|程式|应用|畫面|画面|頁面|页面|頁|页|分頁|文件|連線|连接|裡|里)|\b(?:current|active|this) (?:app|window|page|tab|document|session|connection|desktop|terminal|remote|rdp)\b/iu.test(withoutQuotes(goal));
 
-/** A starting view, not evidence of which host or document is inside it. */
-export function currentTarget(goal: string, windows: WindowInfo[], origin: WindowTarget) {
+/** Where the user is, or where the last request worked. A starting view, not evidence of which host
+ * or document is inside it, and never a substitute for another app that the request names. */
+export function startTarget(goal: string, windows: WindowInfo[], origin: WindowTarget) {
   const row = windows.find(w => w.pid === origin.pid && w.window_id === origin.window_id && w.is_on_screen && !w.minimized);
-  if (!row || !refersToCurrent(goal)) return;
+  // The desktop itself is an Explorer window with this title in every language.
+  if (!row || (row.title === 'Program Manager' && windowName(row) === 'explorer')) return;
   const text = routingText(withoutQuotes(goal));
   const remote = remoteTask(text);
   const names = mentionedApps(text, windows).filter(m => !remote || !nativeConsole(m.app));
@@ -113,9 +115,12 @@ export function currentTarget(goal: string, windows: WindowInfo[], origin: Windo
   return row;
 }
 
+/** Their window titles are translated, the program names are not. */
+const remoteClient = (app: string) => /^(mstsc|msrdc)$/i.test(app);
+
 function remoteWindow(w: WindowInfo, web: boolean) {
   const app = windowName(w);
-  if (/^(mstsc|msrdc)$/.test(app)) return true;
+  if (remoteClient(app)) return true;
   if (/^(chrome|msedge|firefox|brave|opera|vivaldi|ego)$/.test(family(app).names[0])) return webRemote(w.title);
   return !web && isShell(app) && (!nativeConsole(app) || /\bssh\b|\w+@[\w.-]+|\bprod(?:uction)?\b|正式站/iu.test(w.title));
 }
@@ -485,6 +490,8 @@ export class Apps {
 
 type WindowOptions = {
   initial?: WindowInfo;
+  /** Tells the model why it starts here and where the last request worked. */
+  note?: string;
   auto?: boolean | import('./assist.js').Assistance;
   foreground?: boolean;
   launch: boolean;
@@ -496,6 +503,7 @@ type WindowOptions = {
 export class WindowWorld implements World {
   readonly kind = 'window';
   get destination() { return this.apps?.destination; }
+  get note() { return this.options.note; }
   readonly views = new Map<string, Surface>();
   private readonly sources = new Map<string, { pid: number; window?: number; view: LiveWindow }>();
 
@@ -571,7 +579,7 @@ export class WindowWorld implements World {
     const base = /^[a-zA-Z]/.test(safe) ? safe : 'app';
     let alias = base;
     for (let i = 2; this.views.has(alias); i++) alias = `${base}_${i}`;
-    const input = nativeConsole(name) ? 'native' : isShell(name) || webRemote(source.title ?? '') ? 'physical' : undefined;
+    const input = nativeConsole(name) ? 'native' : isShell(name) || remoteClient(name) || webRemote(source.title ?? '') ? 'physical' : undefined;
     const view = new LiveWindow({ ...source, app: name, foreground: this.options.foreground, driver: this.apps?.driver,
       auto: this.options.auto, input });
     await view.connect(signal);

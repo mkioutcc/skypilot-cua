@@ -1,7 +1,8 @@
 import type { Input } from './contract.js';
 
 export type Channel = 'background' | 'keyboard' | 'pointer';
-export type Access = { channel: Channel; window?: number; pid?: number };
+/** own: SkyPilot's bar, which may take the keyboard without a change of window. */
+export type Access = { channel: Channel; window?: number; pid?: number; own?: (window: number) => boolean };
 
 export function channel(step: Input): Channel {
   return step.kind === 'key' || (step.kind === 'type' && !step.at) ? 'keyboard' : 'pointer';
