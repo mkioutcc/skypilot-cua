@@ -1,22 +1,69 @@
 import { once } from 'node:events';
 import WebSocket from 'ws';
-import { endpointCapabilities, useWebSocket, type RelayConfig } from './model.js';
+import { endpointCapabilities, incompleteReason, setSteerCapability, steerCapability, useWebSocket, type RelayConfig } from './model.js';
+
+export type SteerResult = 'accepted' | 'unsupported' | 'failed' | 'unavailable';
+
+type PendingSteer = { input: string; resolver: PromiseWithResolvers<SteerResult> };
+type TurnPhase =
+  | { kind: 'starting'; pending?: PendingSteer }
+  | { kind: 'active'; responseId: string }
+  | { kind: 'steering'; responseId: string; buffered: string[]; resolver: PromiseWithResolvers<SteerResult> }
+  | { kind: 'switching'; prevId: string };
+type Turn = { model: string; phase: TurnPhase; enqueue: (line: string) => void; steered?: boolean };
+
+const unsupportedSteer = /steering_not_supported|steer.*not.*support|unsupported.*steer|unknown.*(?:event|type)|invalid.*type/i;
+const rejectedSteer = /response\.steer|response_not_active|already completed/i;
 
 /** One conversation per connection. Keep store=false and the same bounded
  * context as HTTP: don't retain old screenshots through previous_response_id. */
 export class ResponsesSocket {
   private socket?: WebSocket;
-  private readonly streams = new WeakSet<Response>();
-
-  owns(response: Response) { return this.streams.has(response); }
-  private inFlight = false;
+  private readonly streams = new WeakMap<Response, Turn>();
+  private activeTurn?: Turn;
   private connecting?: Promise<WebSocket | undefined>;
 
   constructor(private config: RelayConfig) {}
 
+  owns(response: Response) { return this.streams.has(response); }
+  wasSteered(response: Response) { return this.streams.get(response)?.steered; }
+  get awaitingHandshake(): boolean { return this.socket?.readyState === WebSocket.CONNECTING; }
+  get currentModel() { return this.activeTurn?.model ?? this.config.model; }
+
+  async steer(input: string): Promise<SteerResult> {
+    const turn = this.activeTurn;
+    if (steerCapability(this.config.url, this.currentModel) === 'unsupported') return 'unsupported';
+    if (!turn || this.socket?.readyState !== WebSocket.OPEN) return 'unavailable';
+    const { phase } = turn;
+    if (phase.kind === 'steering' || phase.kind === 'switching' || (phase.kind === 'starting' && phase.pending)) return 'unavailable';
+    const pending = { input, resolver: Promise.withResolvers<SteerResult>() };
+    if (phase.kind === 'starting') phase.pending = pending;
+    else this.sendSteer(this.socket, turn, phase.responseId, pending);
+    return pending.resolver.promise;
+  }
+
+  private sendSteer(socket: WebSocket, turn: Turn, responseId: string, { input, resolver }: PendingSteer) {
+    turn.phase = { kind: 'steering', responseId, resolver, buffered: [] };
+    socket.send(JSON.stringify({ type: 'response.steer', previous_response_id: responseId, input }), error => {
+      if (error && this.activeTurn === turn && turn.phase.kind === 'steering' && turn.phase.resolver === resolver) {
+        turn.phase.buffered.forEach(turn.enqueue);
+        turn.phase = { kind: 'active', responseId };
+        resolver.resolve('failed');
+      }
+    });
+  }
+
+  private endTurn(turn: Turn) {
+    if (this.activeTurn !== turn) return;
+    this.activeTurn = undefined;
+    const { phase } = turn;
+    if (phase.kind === 'starting') phase.pending?.resolver.resolve('failed');
+    if (phase.kind === 'steering') phase.resolver.resolve('failed');
+  }
+
   preconnect(signal: AbortSignal) {
     if (signal.aborted || !useWebSocket(this.config)) return;
-    if (this.socket?.readyState === WebSocket.OPEN && !this.inFlight) return this.socket;
+    if (this.socket?.readyState === WebSocket.OPEN && !this.activeTurn) return this.socket;
     // A failed eager probe is still the first request's attempt, even in forced mode.
     this.connecting ??= this.connect(signal);
     return this.connecting;
@@ -47,10 +94,10 @@ export class ResponsesSocket {
 
   /** Fall back to HTTP only before sending. An interrupted reply must obey the
    * normal stream retry rules instead of silently resubmitting after a click. */
-  async request(body: object, signal: AbortSignal) {
+  async request(body: { model?: string }, signal: AbortSignal) {
     // A session's eager handshake outlives individual turns. Let a correction
     // stop waiting without consuming the probe or cancelling the next turn's socket.
-    if (this.connecting && this.socket?.readyState === WebSocket.CONNECTING) {
+    if (this.connecting && this.socket && this.awaitingHandshake) {
       try { await once(this.socket, 'open', { signal }); }
       catch { signal.throwIfAborted(); } // connect() owns upgrade errors and HTTP fallback.
     }
@@ -58,18 +105,23 @@ export class ResponsesSocket {
     this.connecting = undefined;
     signal.throwIfAborted();
     if (!connection || connection.readyState !== WebSocket.OPEN) return;
-    this.inFlight = true;
+    let turn!: Turn;
     const encode = new TextEncoder();
-    const terminate = () => connection.terminate();
+    const terminate = () => {
+      this.endTurn(turn);
+      connection.terminate();
+    };
     const events = new ReadableStream<Uint8Array>({
       start: controller => {
+        turn = { model: body.model ?? this.config.model, phase: { kind: 'starting' }, enqueue: line => controller.enqueue(encode.encode(line)) };
+        this.activeTurn = turn;
         let size = 0;
         const complete = (error?: Error) => {
           signal.removeEventListener('abort', terminate);
           connection.off('message', message);
           connection.off('close', closed);
-          if (this.socket === connection) this.inFlight = false;
-          if (error) { controller.error(error); terminate(); }
+          this.endTurn(turn);
+          if (error) { controller.error(error); connection.terminate(); }
           else controller.close();
         };
         const closed = () => complete(new Error('Response stream closed.'));
@@ -79,8 +131,46 @@ export class ResponsesSocket {
             size += raw.length;
             if (size > 8 << 20) return closed();
             const item = JSON.parse(raw);
-            controller.enqueue(encode.encode('data: ' + JSON.stringify(item) + '\n\n'));
-            if (['response.completed','response.incomplete','response.failed','error'].includes(item.type)) complete();
+            const { phase } = turn;
+            if (item.type === 'response.created') {
+              const id = item.response?.id;
+              if (typeof id !== 'string' || !id) return;
+              if (phase.kind === 'starting' && phase.pending) this.sendSteer(connection, turn, id, phase.pending);
+              else if (phase.kind === 'starting' || (phase.kind === 'switching' && id !== phase.prevId)) {
+                turn.phase = { kind: 'active', responseId: id };
+              }
+              return;
+            }
+            const steered = item.type === 'response.incomplete' && incompleteReason(item) === 'steered';
+            const terminal = !steered && ['response.completed', 'response.incomplete', 'response.failed', 'error'].includes(item.type);
+            const line = 'data: ' + JSON.stringify(item) + '\n\n';
+            if (phase.kind === 'steering') {
+              const { responseId, resolver, buffered } = phase;
+              if (item.type === 'response.steer.accepted') {
+                setSteerCapability(this.config.url, turn.model, 'supported');
+                turn.steered = true;
+                turn.phase = { kind: 'switching', prevId: responseId };
+                resolver.resolve('accepted');
+                return;
+              }
+              if (!terminal && item.type !== 'response.steer.failed') {
+                buffered.push(line);
+                return;
+              }
+              buffered.forEach(turn.enqueue);
+              if (item.type === 'response.steer.failed' || item.type === 'error') {
+                const details = [item.error?.code, item.code, item.error?.message, item.message].filter(value => typeof value === 'string');
+                const unsupported = details.some(value => unsupportedSteer.test(value));
+                if (unsupported || item.type === 'response.steer.failed' || details.some(value => rejectedSteer.test(value))) {
+                  if (unsupported) setSteerCapability(this.config.url, turn.model, 'unsupported');
+                  turn.phase = { kind: 'active', responseId };
+                  resolver.resolve(unsupported ? 'unsupported' : 'failed');
+                  return;
+                }
+              }
+            }
+            turn.enqueue(line);
+            if (terminal) complete();
           } catch { closed(); }
         };
         signal.addEventListener('abort', terminate, { once: true });
@@ -91,7 +181,7 @@ export class ResponsesSocket {
       cancel: terminate,
     });
     const response = new Response(events, { headers: { 'Content-Type': 'text/event-stream' } });
-    this.streams.add(response);
+    this.streams.set(response, turn);
     return response;
   }
 
@@ -99,6 +189,6 @@ export class ResponsesSocket {
     this.socket?.terminate();
     this.socket = undefined;
     this.connecting = undefined;
-    this.inFlight = false;
+    if (this.activeTurn) this.endTurn(this.activeTurn);
   }
 }

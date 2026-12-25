@@ -2,7 +2,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
 import { AgentError, brief, isGuidance, isInput, parseStep, StepError, type Input, type Point, type Step } from './contract.js';
 import { Computer, computerAction, type ComputerHints } from './computer.js';
-import { modelSocket, RelayError, think, type Message, type RelayConfig } from './model.js';
+import { modelSocket, RelayError, steerCapability, SteeredInterruptedError, think, type Message, type RelayConfig } from './model.js';
 import { parseFlow, parseReadback, readNumber, resolveCondition, selected, type Condition, type Readback } from './flow.js';
 import { center, contains, describe, diffControls, fieldPurpose, matchesValue, ground, pixelArea, sameControl, sanitizeLabel, toggleAt, toggleState, unique, type Control } from './controls.js';
 import { localIntent, pageHint, queryHint, toggleHint, type Intent } from './intent.js';
@@ -13,7 +13,7 @@ import { focusImage, zoomImage, type Lens } from './lens.js';
 import { annotateFrame } from './som.js';
 import type { ResponsesSocket } from './socket.js';
 import { diagnostics, parseQuery, type Query } from './terminal.js';
-import { Timing } from './timing.js';
+import { Timing, type RequestEvent } from './timing.js';
 import type { Trace } from './trace.js';
 import { Navigation } from './navigation.js';
 import { staticInstructions, turnDirectives } from './prompt.js';
@@ -78,6 +78,10 @@ export class Session {
   private words: { text: string; final: boolean };
   private moreWords = Promise.withResolvers<void>();
   private readonly corrections: string[] = [];
+  private readonly pendingSteers: string[] = [];
+  private steerPhase: 'idle' | 'pre-request' | 'thinking' | 'acting' = 'idle';
+  private liveSteer?: Promise<void>;
+  private liveSteerReset = false;
   private readonly ledger: ConversationLedger;
   private rules = '';
   private readonly stage: Stage;
@@ -129,13 +133,37 @@ export class Session {
     this.stopping.abort();
   }
 
-  /** New wishes replace whatever the model is still writing. */
+  /** Only an unsent request can be revised. Never interrupt a batch to deliver new words. */
   steer(correction: string) {
     if (this.stopping.signal.aborted || this.phase === 'closing') throw new AgentError('This task has already ended.');
     this.navigation?.cancel(false);
     this.corrections.push(correction);
     this.ledger.recordCorrection(correction);
-    this.revise();
+    this.pendingSteers.push(correction);
+    if (this.steerPhase === 'pre-request') this.revise();
+    else if (this.steerPhase === 'thinking' && this.socket && this.model &&
+        steerCapability(this.model.url, this.socket.currentModel) !== 'unsupported') {
+      const previous = this.liveSteer;
+      this.liveSteer = this.tryLiveSteer(previous);
+    }
+  }
+
+  private async tryLiveSteer(previous?: Promise<void>) {
+    await previous;
+    if (this.steerPhase !== 'thinking' || !this.pendingSteers.length || !this.socket) return;
+    const batch = this.pendingSteers.slice();
+    const text = batch.join('\n');
+    const outcome = await this.socket.steer(text);
+    if (outcome === 'accepted') {
+      this.liveSteerReset = true;
+      this.pendingSteers.splice(0, batch.length);
+      this.tell('user', text);
+    }
+  }
+
+  private async hasPendingSteers(): Promise<boolean> {
+    if (this.liveSteer) await this.liveSteer;
+    return this.pendingSteers.length > 0;
   }
 
   /** Speech recognition refines the request while the first step is already under way. */
@@ -193,8 +221,8 @@ export class Session {
       else outcome = { kind: 'failed', reason: error instanceof AgentError ? error.message : `Unexpected problem: ${error instanceof Error ? error.message : 'unknown'}` };
     }
     this.socket?.close();
-    await this.computer?.close().catch(() => {});
     this.enter('closing');
+    await this.computer?.close().catch(() => {});
     if (this.navigation?.finish(outcome.kind === 'done' && !!outcome.evidence && !this.corrections.length,
         !!this.stats.localCompletions && !!this.stats.verifiedFields)) this.stats.learnedRoutes++;
     for (const surface of world?.views.values() ?? []) {
@@ -296,7 +324,11 @@ export class Session {
         cause = 'input refused';
         delivery = 'not sent';
       } else if (signal.aborted) cause = 'cancelled';
-      else if (error instanceof NeedsDesktop) cause = 'receipt missing';
+      else if (error instanceof NeedsDesktop) {
+        cause = /refused to activate/i.test(error.message) ? 'activation refused' :
+          /cannot give input/i.test(error.message) ? 'window unavailable' :
+          /did not accept all input/i.test(error.message) ? 'input rejected' : 'receipt missing';
+      }
       throw error;
     } finally {
       const ms = Math.round(performance.now() - started);
@@ -446,11 +478,16 @@ export class Session {
       (this.computer?.context ?? '') + schema + '\n' + directives;
     const talk = this.ledger.buildMessages(this.words.final ? this.words.text : '', this.corrections, [], view);
     const request = { instructions: this.rules, cacheKey: this.ledger.id, talk, image: image.data ? image : undefined };
-    const report = this.timing.record(this.turns, Buffer.byteLength(image.data, 'base64'));
-    const fast = verifyOnly && this.model.fastModel?.trim();
+    const record = this.timing.record(this.turns, Buffer.byteLength(image.data, 'base64'));
+    const report = (event: RequestEvent) => {
+      if (event === 'request' || event === 'connected' || event === 'headers') this.steerPhase = 'thinking';
+      record(event);
+    };
+    const fast = verifyOnly && !this.pendingSteers.length && this.model.fastModel?.trim();
     if (fast && fast !== this.model.model) {
       // Buffer the entire verdict. No fast-model action, even one following a
       // seemingly valid done, may enter the executor or the conversation.
+      const beforeCheck = this.corrections.length;
       const check = { ...request, singleAttempt: true, instructions: this.rules +
         '\nRead-only completion check. Return only one done with visible proof, or ask if uncertain. Never act.' };
       const deadline = AbortSignal.any([signal, AbortSignal.timeout(10000)]);
@@ -468,13 +505,17 @@ export class Session {
         }
       } catch (error) {
         signal.throwIfAborted();
+        if (error instanceof SteeredInterruptedError) throw error;
         verdict = undefined;
         if (error instanceof RelayError && (error.status === 400 || error.status === 404)) {
           this.model = { ...this.model, fastModel: undefined };
         }
       }
       signal.throwIfAborted();
+      if (await this.hasPendingSteers()) return;
       if (verdict) { yield verdict; return; }
+      // A steered verifier saw newer words than the original request. Rebuild it for the main model.
+      if (this.corrections.length !== beforeCheck) return;
     }
     yield* think(this.model, request, signal, report, this.socket, this.options.execute && world.kind === 'window' && !frame.screen);
   }
@@ -547,6 +588,7 @@ export class Session {
     const surface = this.surface(world);
     const revision = this.revision.signal;
     const turn = AbortSignal.any([signal, revision]);
+    const corrected = () => revision.aborted || this.pendingSteers.length > 0 || this.corrections.length > 0;
     const { input, target, check } = intent;
     this.turns++;
     try {
@@ -562,22 +604,25 @@ export class Session {
         if (target) this.stats.grounded++;
       }
       const read = async () => check(await this.state(world,signal) ?? await this.look(world,signal));
+      if (corrected()) return;
       let met = await read();
+      if (corrected()) return;
       if (input && met === false) {
         this.stats.conditionWaits++;
         for (const ms of [50,110,220,420]) {
           await delay(ms,undefined,{signal:turn});
+          if (corrected()) return;
           met = await read();
+          if (corrected()) return;
           if (met !== false) break;
         }
       }
-      if (revision.aborted) return;
       if (met !== true) {
         if (input && target && met === false) surface.feedback?.(target, false);
         return { kind: 'blocked', reason: input ? '已送出一次，但未確認目標狀態，沒有重送。' : '畫面已改變，無法核對原本的狀態。' };
       }
       const stable = !input || await read();
-      if (revision.aborted) return;
+      if (revision.aborted || this.corrections.length || await this.hasPendingSteers()) return;
       if (!stable) return { kind: 'blocked', reason: '結果未能穩定讀回，沒有重送。' };
       if (input && target) surface.feedback?.(target, true);
       this.stats.verifiedActions++;
@@ -587,7 +632,7 @@ export class Session {
       return { kind: 'done', answer: intent.answer, evidence: intent.proof };
     } catch (e) {
       signal.throwIfAborted();
-      if (revision.aborted) return;
+      if (corrected()) return;
       if (e instanceof Changed || e instanceof StepError || e instanceof NeedsDesktop) return { kind: 'blocked', reason: e.message };
       throw e;
     }
@@ -601,7 +646,6 @@ export class Session {
     this.active = world.views.keys().next().value ?? '@cua';
     let told = '';
     let toldAll = false;
-    let delivered = 0;
     const said: string[] = [];
     let still = 0;
     const progress = new Progress();
@@ -621,6 +665,7 @@ export class Session {
     let pendingDestination: ((frame: Frame) => boolean) | undefined;
     const filled: Extract<Condition, { field: string }>[] = [];
     let confused = 0;
+    let steeredRetries = 0;
     let unsettled = 0;
     let chatty = 0;
     let renewed = false;
@@ -645,7 +690,7 @@ export class Session {
         const start = performance.now();
         const visible = await focused.promptVisible(signal);
         this.stats.observeMs += Math.round(performance.now()-start);
-        if (visible && !this.corrections.length) {
+        if (visible && !await this.hasPendingSteers()) {
           this.turns++;
           this.stats.terminalReadback = 'uia';
           this.stats.verifiedActions++;
@@ -688,7 +733,7 @@ export class Session {
           draftOnly = !!draftRequest(goal);
           if (task?.fields && task.matches(frame)) {
             const confirmed = await see();
-            if (!this.corrections.length && task.stable(frame,confirmed)) {
+            if (task.stable(frame,confirmed) && !await this.hasPendingSteers()) {
               const answer = /[\u3400-\u9fff]/u.test(goal[0]!) ? '欄位內容已符合要求，未重複輸入或送出。' :
                 'The requested text was already in place. No input or submission was needed.';
               this.stats.localCompletions++;
@@ -720,24 +765,29 @@ export class Session {
       if (direct) requested = task;
       this.stats.uiaMs += Math.round(performance.now() - start);
     }
+    const resetCompletion = (priorSpeech: number) => {
+      this.liveSteerReset = false;
+      progress.clear();
+      pendingDrag = undefined;
+      still = unsupportedClaims = chatty = unsettled = 0;
+      said.splice(0, priorSpeech);
+      remaining = [];
+      task = requested = undefined;
+    };
     while (true) {
       signal.throwIfAborted();
-      if (this.corrections.length !== delivered) {
+      if (this.liveSteerReset || this.pendingSteers.length) resetCompletion(said.length);
+      if (this.pendingSteers.length) {
         uiDiff = '';
         pendingVerify = false;
         inspected.clear();
         recovered = false;
         this.navigation?.cancel(false);
-        progress.clear();
-        pendingDrag = undefined;
-        still = unsupportedClaims = 0;
+        plan.length = 0;
         unconfirmed = [];
         editCandidate = undefined;
         pendingZoom = undefined;
         previousLensView = undefined;
-        remaining = [];
-        task = undefined;
-        requested = undefined;
         draftOnly = false;
         fromMemory = false;
         selectedPage = undefined;
@@ -758,8 +808,7 @@ export class Session {
         continue;
       } else this.tell('user', `[The user is still speaking, the sentence may change and some words may be misheard. Only open the app or page they clearly named, otherwise write {"wait":0}.]\n${text}`);
       told = text;
-      for (const correction of this.corrections.slice(delivered)) this.tell('user', correction);
-      delivered = this.corrections.length;
+      for (const correction of this.pendingSteers.splice(0)) this.tell('user', correction);
 
       if (this.turns >= maxTurns) return { kind: 'blocked', reason: 'Turn budget exhausted. The task may be incomplete.' };
       this.turns++;
@@ -777,11 +826,13 @@ export class Session {
       let changedDrags = 0;
       let interrupted = false;
       let uncertainDelivery = false;
+      const preTurnSaid = said.length;
       const written: string[] = [];
       const steps: Step[] = [];
       const continuation = remaining.shift();
       let reuse = !continuation && this.turns < maxTurns ? this.navigation?.next() : undefined;
       const local = !!(reuse || continuation);
+      this.steerPhase = local ? 'acting' : 'pre-request';
       // Pass the route result to the agent on its next turn, without vetoing
       // the answer or asking for another model call just to verify navigation.
       if (!local && pendingDestination) {
@@ -846,6 +897,7 @@ export class Session {
         pendingVerify = false;
         uiDiff = '';
         for await (let raw of source) {
+          this.steerPhase = 'acting';
           if (!written.length) {
             begun.abort();
             await watching;
@@ -881,7 +933,6 @@ export class Session {
             written.push(brief('cua' in command ? {cua:command.cua} : 'locate' in command ? {locate:'[page]'} : command));
             const started = performance.now();
             turn.throwIfAborted();
-            // A correction discards the unsent tail, not the receipt of an action in flight.
             if (this.active !== '@cua') this.computer.track(this.surface(world).target);
             const lease = this.options.computer?.lease;
             const held = lease?.held;
@@ -1135,7 +1186,7 @@ export class Session {
           }
           if (!reuse) this.enter('thinking');
         }
-        confused = 0;
+        confused = steeredRetries = 0;
       } catch (error) {
         remaining = [];
         task = undefined;
@@ -1145,9 +1196,17 @@ export class Session {
         ended = stale.signal.aborted ? 'view changed while thinking' : revision.aborted && !(error instanceof AgentError) ? 'new words' :
           error instanceof InputLanguageError ? 'keyboard layout' : error instanceof Changed ? error.reason :
           error instanceof Unsent ? 'input not accepted' : error instanceof NeedsDesktop ? 'delivery unclear' : error instanceof StepError ? 'invalid step' : 'error';
+        if (error instanceof SteeredInterruptedError) {
+          if (++steeredRetries > 2) throw new AgentError(error.message);
+          this.turns--;
+          ended = 'steered reply interrupted';
+          continue;
+        }
         if (stale.signal.aborted) this.turns--;
-        else if (revision.aborted && !(error instanceof AgentError)) fact = acted ? 'New words from the user. Your remaining steps were not sent.' : '';
-        else if (error instanceof AddressBlocked || error instanceof InputLanguageError) return { kind: 'blocked', reason: error.message };
+        else if (revision.aborted && !(error instanceof AgentError)) {
+          if (this.steerPhase === 'pre-request') this.turns--;
+          fact = acted ? 'New words from the user. Your remaining steps were not sent.' : '';
+        } else if (error instanceof AddressBlocked || error instanceof InputLanguageError) return { kind: 'blocked', reason: error.message };
         else if (error instanceof Changed) {
           if (error instanceof Taken) this.stage.taken?.();
           interrupted = true;
@@ -1173,8 +1232,13 @@ export class Session {
           pendingDrag = {alias:this.active, before:checkpoint ?? seen, step:last};
         }
       } finally {
+        this.steerPhase = 'idle';
         begun.abort();
         await watching;
+        // An accepted correction must precede the successor's output in the ledger.
+        if (this.liveSteer) await this.liveSteer;
+        this.liveSteer = undefined;
+        if (this.liveSteerReset) resetCompletion(preTurnSaid);
         const timing = local ? undefined : this.timing.samples.at(-1);
         this.trace('turn', { turn: this.turns, view: initialView, local, steps: steps.length, inputs: acted, ended,
           firstTextMs: timing?.firstTextMs, validStepMs: timing?.validStepMs, ms: Math.round(performance.now() - began) });
@@ -1193,8 +1257,8 @@ export class Session {
         still = 0;
         continue;
       }
-      if (plan.length) return { kind: 'planned', actions: plan };
-      if (finish && final && !acted && !interrupted && !revision.aborted && !recovered &&
+      if (plan.length && !await this.hasPendingSteers()) return { kind: 'planned', actions: plan };
+      if (finish && !this.pendingSteers.length && final && !acted && !interrupted && !revision.aborted && !recovered &&
           this.turns < maxTurns && missingView(finish.kind === 'ask' ? finish.text : finish.answer)) {
         const target = this.surface(world).target;
         const next = Array.from(world.views).find(([name, surface]) => surface.primaryDisplay !== undefined && !inspected.has(name))?.[0];
@@ -1223,7 +1287,7 @@ export class Session {
         }
       }
       // A question written together with steps is often answered by what those steps show.
-      if (finish?.kind === 'ask' && final && !acted && !revision.aborted) {
+      if (finish?.kind === 'ask' && final && !acted && !revision.aborted && !await this.hasPendingSteers()) {
         this.navigation?.cancel();
         return { kind: 'blocked', reason: finish.text };
       }
@@ -1307,6 +1371,7 @@ export class Session {
         const message = draft;
         const confirmed = (f: Frame) => fieldChanged(message.item,message,seen,f);
         frame = await this.until(world,frame,confirmed,revision,signal,[50,120,240]);
+        if (await this.hasPendingSteers()) continue;
         if (!revision.aborted && !confirmed(frame)) {
           return {kind:'blocked',reason:'無法核對訊息草稿的完整內容。請檢查輸入欄位，未再按 Enter。'};
         }
@@ -1333,6 +1398,7 @@ export class Session {
         const start = performance.now();
         const number = await readNumber(readback, seen, frame, async () => frame = await see(), signal);
         this.stats.readbackMs += Math.round(performance.now() - start);
+        if (await this.hasPendingSteers()) continue;
         if (number && !revision.aborted) {
           this.stats.verifiedNumbers++;
           const proof = readback.prefix + ': ' + number;
@@ -1376,7 +1442,7 @@ export class Session {
       if (task && !remaining.length && !revision.aborted && (task.route ? this.stats.directSteps === task.route.length :
           task.fields?.length === filled.length) && task.matches(frame)) {
         const confirmed = await see();
-        if (!revision.aborted && task.stable(frame, confirmed)) {
+        if (!revision.aborted && task.stable(frame, confirmed) && !await this.hasPendingSteers()) {
           this.stats.localCompletions++;
           this.tell('assistant', brief({ done: task.answer, proof: task.proof }));
           return { kind: 'done', answer: task.answer, evidence: task.proof };
@@ -1385,7 +1451,7 @@ export class Session {
         task = undefined;
       }
       if (fact) this.tell('user', `[${fact}]`);
-      if (revision.aborted || !final) { remaining = []; continue; }
+      if (revision.aborted || !final || await this.hasPendingSteers()) { remaining = []; continue; }
       const repeated = progress.observe(this.active, frame, steps, pendingDrag?.alias === this.active && !changedDrags);
       if (repeated) {
         this.stats.strategyChanges++;
@@ -1393,6 +1459,7 @@ export class Session {
         remaining = [];
         task = undefined;
         frame = await see();
+        if (await this.hasPendingSteers()) continue;
         this.tell('user', '[Repeated actions returned to the same visible state. I re-observed it. Check what is already selected or open. Change strategy using another visible target, direct input or a shortcut. Do not replay an uncertain action.]');
         if (repeated >= 4 && steps.some(s => s.kind !== 'switch')) return { kind: 'blocked', reason: 'The same actions and views keep recurring without confirmed progress.' };
       }

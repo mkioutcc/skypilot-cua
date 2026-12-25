@@ -4,11 +4,12 @@ import { once } from 'node:events';
 import { WebSocketServer } from 'ws';
 import { setTimeout as delay } from 'node:timers/promises';
 import { Session } from '../dist/session.js';
+import { steerCapability } from '../dist/model.js';
 import { encodePng } from '../dist/som.js';
 import { pngGrid } from '../dist/view.js';
 import { ConversationLedger } from '../dist/ledger.js';
 import { InputLanguageError } from '../dist/language.js';
-import { Driver, LiveWindow } from '../dist/cua.js';
+import { Driver, isPassivePopupTree, LiveWindow } from '../dist/cua.js';
 import { controls, toggleAt } from '../dist/controls.js';
 import { Changed, NeedsDesktop, Unsent } from '../dist/world.js';
 import { complete, stream, told, withRouter } from './router.mjs';
@@ -636,19 +637,256 @@ test('a correction refreshes the view during the shared WebSocket handshake and 
   assert.equal(requests[0].input.at(-1).content.at(-1).image_url, 'data:image/png;base64,AQ==');
 });
 
-test('a correction while the model writes replaces the rest of the plan', async () => {
-  const world = new Fake();
+async function socketRelay(t) {
+  const original = process.env.SKYPILOT_TRANSPORT;
+  delete process.env.SKYPILOT_TRANSPORT;
+  const server = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+  t.after(() => {
+    server.close();
+    if (original !== undefined) process.env.SKYPILOT_TRANSPORT = original;
+  });
+  await once(server, 'listening');
+  const url = 'http://127.0.0.1:' + server.address().port + '/responses';
+  async function run(model, respond, { connections: expected = 1, kind = 'done' } = {}) {
+    const world = new Fake(), requests = [], steers = [];
+    const session = new Session({ model: async () => ({ url, model, apiKey: 'fixture', transport: 'websocket' }),
+      execute: true, instructions: '', maxTurns: 4, timeoutMs: 4000 }, 'check the view');
+    let connections = 0;
+    const connected = socket => {
+      connections++;
+      const send = event => socket.send(JSON.stringify(event));
+      socket.on('message', data => {
+        const message = JSON.parse(data);
+        if (message.type === 'response.create') requests.push(message);
+        else steers.push(message);
+        respond(message, requests.length, session, send, socket);
+      });
+    };
+    server.on('connection', connected);
+    const result = await session.run(new AbortController().signal, async () => world);
+    server.off('connection', connected);
+    assert.equal(result.kind, kind, result.reason);
+    assert.equal(connections, expected);
+    assert.equal(result.metrics.cancelledRequests, 0);
+    return { world, requests, steers, result };
+  }
+  return { url, run };
+}
+
+test('native steering replaces partial JSON on the same socket and records the correction before the successor steps', async t => {
+  const { url, run } = await socketRelay(t);
+  const correction = 'use the right pane';
+  const { world, requests, steers } = await run('native', async (message, n, session, send) => {
+    if (message.type === 'response.steer') {
+      send({ type: 'response.steer.accepted' });
+      send({ type: 'response.incomplete', response: { id: 'old', incomplete_details: { reason: 'steered' } } });
+      send({ type: 'response.created', response: { id: 'new' } });
+      send({ type: 'response.output_text.delta', delta: '{"click":[420,20]}' });
+      send({ type: 'response.completed', response: complete([]) });
+    } else if (n === 1) {
+      send({ type: 'response.created', response: { id: 'old' } });
+      send({ type: 'response.output_text.delta', delta: '{"type":"abandoned' });
+      while (session.status().firstTokenMs === null && session.status().phase !== 'closing') await delay(5);
+      if (session.status().phase !== 'closing') session.steer(correction);
+    } else send({ type: 'response.completed', response: complete([verified]) });
+  });
+  assert.equal(steerCapability(url, 'native'), 'supported');
+  assert.deepEqual(steers, [{ type: 'response.steer', previous_response_id: 'old', input: correction }]);
+  assert.deepEqual(world.sent.map(s => s.at), [[420,20]]);
+  assert.equal(requests.length, 2);
+  const history = requests[1].input.map(m => m.content[0].text);
+  assert.equal(history.filter(text => text.includes(correction)).length, 1);
+  assert.equal(history[history.findIndex(text => text.includes('"click"')) - 1], correction);
+  assert.doesNotMatch(told(requests[1]), /right pane|abandoned/);
+});
+
+test('complete old steps wait for the steer decision and only run on rejection', async t => {
+  const { run } = await socketRelay(t);
+  for (const outcome of ['accepted', 'failed', 'completed']) {
+    const { world, requests, result } = await run(outcome, (message, n, session, send) => {
+      if (message.type === 'response.create') {
+        if (n > 1) return send({ type: 'response.completed', response: complete([verified]) });
+        session.steer('inspect the new pane');
+        return send({ type: 'response.created', response: { id: 'old' } });
+      }
+      send({ type: 'response.output_text.delta', delta: '{"click":[1,1]}' });
+      send({ type: 'response.output_text.delta', delta: '{"done":"old","proof":"old pane"}' });
+      if (outcome === 'accepted') {
+        send({ type: 'response.steer.accepted' });
+        send({ type: 'response.incomplete', response: { incomplete_details: { reason: 'steered' } } });
+        send({ type: 'response.created', response: { id: 'new' } });
+        send({ type: 'response.completed', response: complete([verified]) });
+      } else {
+        if (outcome === 'failed') send({ type: 'response.steer.failed' });
+        send({ type: 'response.completed', response: complete([]) });
+      }
+    });
+    assert.equal(result.answer, verified.done);
+    assert.deepEqual(world.sent.map(step => step.at), outcome === 'accepted' ? [] : [[1, 1]]);
+    assert.equal(requests.length, outcome === 'accepted' ? 1 : 2);
+    if (requests[1]) {
+      assert.match(told(requests[1]), /inspect the new pane/);
+      assert.match(JSON.stringify(requests[1].input), /click.*old pane/);
+    }
+  }
+});
+
+test('an accepted steer survives a disconnect or failed successor before the first step', async t => {
+  const { run } = await socketRelay(t);
+  for (const failure of ['disconnect', 'failed']) {
+    const { requests, result } = await run(failure, (message, n, session, send, socket) => {
+      if (n > 1) return send({ type: 'response.completed', response: complete([verified]) });
+      if (message.type === 'response.create') {
+        session.steer('use the replacement view');
+        return send({ type: 'response.created', response: { id: 'old' } });
+      }
+      send({ type: 'response.steer.accepted' });
+      if (failure === 'disconnect') return socket.close();
+      send({ type: 'response.incomplete', response: { incomplete_details: { reason: 'steered' } } });
+      send({ type: 'response.created', response: { id: 'new' } });
+      send({ type: 'response.failed', response: { error: { message: 'interrupted' } } });
+    }, { connections: failure === 'disconnect' ? 2 : 1 });
+    assert.equal(requests.length, 2);
+    assert.equal(result.metrics.turns, 1);
+    assert.match(JSON.stringify(requests[1].input), /use the replacement view/);
+  }
+});
+
+test('repeated failures after steer acceptance cannot evade the retry limit', async t => {
+  const { run } = await socketRelay(t);
+  const { requests, result } = await run('broken', (message, n, session, send) => {
+    if (message.type === 'response.create') {
+      session.steer('revision ' + n);
+      send({ type: 'response.created', response: { id: String(n) } });
+    } else {
+      send({ type: 'response.steer.accepted' });
+      send({ type: 'response.failed', response: { error: { message: 'relay failure' } } });
+    }
+  }, { kind: 'failed' });
+  assert.equal(requests.length, 3);
+  assert.match(result.reason, /relay failure/);
+});
+
+test('only speech from the steered task counts toward a conversational answer', async t => {
+  const { run } = await socketRelay(t);
+  const { requests, result } = await run('say', (message, n, session, send) => {
+    if (message.type === 'response.steer') {
+      send({ type: 'response.steer.accepted' });
+      send({ type: 'response.incomplete', response: { incomplete_details: { reason: 'steered' } } });
+      send({ type: 'response.created', response: { id: 'new' } });
+    } else if (n === 2) {
+      session.steer('describe the other pane');
+      return send({ type: 'response.created', response: { id: 'old' } });
+    }
+    send({ type: 'response.completed', response: complete([{ say: ['old', 'new', 'more'][n - 1] }]) });
+  });
+  assert.equal(requests.length, 3);
+  assert.equal(result.answer, 'new\nmore');
+});
+
+test('an already completed response rejects one steer without disabling the next', async t => {
+  const { url, run } = await socketRelay(t);
+  const { steers, requests } = await run('late', (message, n, session, send) => {
+    if (message.type === 'response.create' && n <= 2) {
+      session.steer('revision ' + n);
+      return send({ type: 'response.created', response: { id: String(n) } });
+    }
+    if (message.type === 'response.steer') send({ type: 'error', message: 'response.steer: response already completed' });
+    send({ type: 'response.completed', response: complete([verified]) });
+  });
+  assert.equal(steerCapability(url, 'late'), 'unknown');
+  assert.equal(steers.length, 2);
+  assert.equal(requests.length, 3);
+});
+
+test('a rejected steer preserves the running response and suppresses probes only for that endpoint and model', async t => {
+  const { url, run } = await socketRelay(t);
+  for (const model of ['first', 'other']) {
+    assert.equal(steerCapability(url, model), 'unknown');
+    const { world, requests, steers } = await run(model, (message, n, session, send) => {
+      if (message.type === 'response.steer') {
+        send(model === 'first' ? { type: 'response.steer.failed', error: { code: 'steering_not_supported' } } :
+          { type: 'error', message: 'Unknown event type: response.steer' });
+        send({ type: 'response.completed', response: complete([{ click: [5, 5] }]) });
+      } else {
+        // Queue before response.created. The first probe must wait for the response id.
+        if (n <= 2) session.steer('revision ' + n);
+        send({ type: 'response.created', response: { id: 'turn-' + n } });
+        if (n > 1) send({ type: 'response.completed', response: complete([verified]) });
+      }
+    });
+    assert.equal(steerCapability(url, model), 'unsupported');
+    assert.deepEqual(steers, [{ type: 'response.steer', previous_response_id: 'turn-1', input: 'revision 1' }]);
+    assert.deepEqual(sent(world), ['click']);
+    assert.equal(requests.length, 3);
+    assert.match(told(requests[1]), /revision 1/);
+    assert.match(told(requests[2]), /revision 2/);
+  }
+});
+
+test('a response finishing before its id or steer acknowledgement releases the correction for the next request', async t => {
+  const { url, run } = await socketRelay(t);
+  const { requests, steers } = await run('silent', (message, n, session, send) => {
+    if (message.type === 'response.create' && n <= 2) {
+      session.steer('revision ' + n);
+      if (n === 2) return send({ type: 'response.created', response: { id: 'second' } });
+    }
+    send({ type: 'response.completed', response: complete([verified]) });
+  });
+  assert.equal(steerCapability(url, 'silent'), 'unknown');
+  assert.deepEqual(steers, [{ type: 'response.steer', previous_response_id: 'second', input: 'revision 2' }]);
+  assert.equal(requests.length, 3);
+  assert.match(told(requests[1]), /revision 1/);
+  assert.match(told(requests[2]), /revision 2/);
+});
+
+test('HTTP done and ask cannot end a task with undelivered corrections, even before headers arrive', async () => {
+  for (const first of [{ done: 'old answer', proof: 'old view' }, { ask: 'Which pane?' }]) {
+    const { result, requests } = await play([
+      (res, session) => {
+        session.steer('check the other pane');
+        session.steer('include its title');
+        return stream(res, [first]);
+      },
+      [verified],
+    ], new Fake());
+    assert.equal(result.answer, verified.done);
+    assert.equal(result.metrics.cancelledRequests, 0);
+    assert.equal(requests.length, 2);
+    assert.match(told(requests[1]), /check the other pane\ninclude its title/);
+  }
+});
+
+test('a correction during read-only verification goes to the main model instead of accepting the old verdict', async () => {
   const { result, requests } = await play([
-    res => stream(res, [{ click: [5, 5] }, { type: 'wrong' }], async () => await delay(800)),
-    [{ type: 'right' }],
+    [{ click: [5, 5] }, verified],
+    (res, session) => {
+      session.steer('check the title too');
+      return stream(res, [verified]);
+    },
+    [{ done: 'Title checked', proof: 'visible title' }],
+  ], new Fake(), { fastModel: 'lite' });
+  assert.equal(result.answer, 'Title checked');
+  assert.deepEqual(requests.map(r => r.model), ['fixture', 'lite', 'fixture']);
+  assert.match(told(requests[2]), /check the title too/);
+});
+
+test('a correction after the click lets the batch finish before the model chooses its next action', async () => {
+  const world = new Fake();
+  const clicked = Promise.withResolvers();
+  const { result, requests } = await play([
+    res => stream(res, [{ click: [5, 5] }, { type: 'first' }], () => clicked.promise),
+    [{ type: 'second' }],
     [{ done: 'ok', proof: 'p' }],
   ], world, { during: async session => {
     while (!world.sent.length) await delay(10);
-    session.steer('write right instead');
+    session.steer('also write second');
+    clicked.resolve();
   } });
   assert.equal(result.kind, 'done');
-  assert.deepEqual(world.sent.map(s => s.text ?? s.kind), ['click', 'right']);
-  assert.match(told(requests[1]), /write right instead/);
+  assert.equal(result.metrics.cancelledRequests, 0);
+  assert.deepEqual(world.sent.map(s => s.text ?? s.kind), ['click', 'first', 'second']);
+  assert.match(told(requests[1]), /also write second/);
 });
 
 test('long investigations keep the goal, later corrections and early findings after the history rolls over', async () => {
@@ -656,7 +894,7 @@ test('long investigations keep the goal, later corrections and early findings af
   const correction = '改查測試機，不要重啟。';
   const finding = '測試機 09:12 回傳 503。';
   const { result, requests } = await play([
-    (_res, session) => { session.steer(correction); },
+    (res, session) => { session.steer(correction); return stream(res, [{ wait: 0 }]); },
     [{ say: finding }, { key: 'pagedown' }],
     ...Array.from({ length: 125 }, () => [{ key: 'pagedown' }]),
     [{ done: '上游服務未啟動。', proof: finding }],
@@ -929,4 +1167,15 @@ test('a missing background image blocks even when a previous step has already ru
     assert.equal(result.metrics.dispatched, lostAt - 1);
     assert.equal(world.closed, true);
   }
+});
+
+test('passive popup detection ignores tooltips and unactivated non-menu bubbles while keeping menus', () => {
+  const tree = (elements, extra = {}) => ({ pid: 58, window_id: 37, elements_complete: true, truncated: false, elements, ...extra });
+  assert.equal(isPassivePopupTree(true, tree([{ role: 'Text' }]), 58, 37), true);
+  assert.equal(isPassivePopupTree(true, tree([{ role: 'Button' }]), 58, 37), false);
+  assert.equal(isPassivePopupTree(false, tree([{ role: 'TabItem' }, { role: 'Button' }]), 58, 37), true);
+  for (const role of ['Menu', 'MenuItem', 'ListItem', 'ComboBox']) {
+    assert.equal(isPassivePopupTree(false, tree([{ role }]), 58, 37), false);
+  }
+  assert.equal(isPassivePopupTree(false, tree([{ role: 'Button' }], { truncated: true }), 58, 37), false);
 });

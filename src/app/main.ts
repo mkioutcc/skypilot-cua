@@ -11,9 +11,11 @@ import { manageMemory } from '../memory.js';
 import { think } from '../model.js';
 import { home, loadPreferences, savePreferences, type Preferences } from '../preferences.js';
 import { version } from '../version.js';
+import { keysDown, setIgnoredKeys } from '../win32.js';
 import { Conductor } from './conductor.js';
 import { page } from './eye.js';
 import type { FromBar, FromOverlay, Reply, SettingsState, ToMain } from './messages.js';
+import { parseAccelerator, type KeySpec } from './shortcut.js';
 import { fill, texts } from './text.js';
 import { Voice } from './voice.js';
 import { Bar, Overlay } from './windows.js';
@@ -35,6 +37,7 @@ process.on('unhandledRejection', log);
 
 const fromBar = z.discriminatedUnion('type', [
   z.object({ type: z.enum(['ready', 'stop', 'leave', 'settings', 'clear', 'proceed', 'fold', 'unfold', 'new-chat']) }),
+  z.object({ type: z.literal('ptt-flushed'), id: z.int().positive() }),
   z.object({ type: z.literal('submit'), text: z.string().trim().min(1).max(8000) }),
   z.object({ type: z.literal('review'), go: z.boolean() }),
   z.object({ type: z.literal('mic'), on: z.boolean() }),
@@ -81,13 +84,9 @@ async function begin(background: boolean) {
       bar.send({ type: 'look', look: preferences.note });
     },
   });
-  let listening = false;
-  const voice = new Voice(/^zh-(tw|hk|mo|hant)/i.test(locale), {
-    state: mic => {
-      listening = mic.state !== 'off' && mic.state !== 'failed';
-      bar.send({ type: 'mic', mic });
-    },
-    words: (words, final) => conductor.hear(words, final),
+  const voice: Voice = new Voice(/^zh-(tw|hk|mo|hant)/i.test(locale), {
+    state: mic => bar.send({ type: 'mic', mic, open: voice.open }),
+    words: (words, final, mode) => conductor.hear(words, final, mode),
   });
 
   const show = (force = false) => {
@@ -107,17 +106,50 @@ async function begin(background: boolean) {
   const toggle = () => bar.visible && !bar.compact && bar.window.isFocused() ? fold() : show(true);
   const remove = () => {
     update({ hidden: true });
-    voice.stop();
+    silence();
     conductor.nextForeground = undefined;
     bar.hide();
   };
-  const bindShortcut = () => {
-    globalShortcut.unregisterAll();
+  let pttTimer: NodeJS.Timeout | undefined;
+  const endPtt = () => {
+    clearInterval(pttTimer);
+    pttTimer = undefined;
+    voice.endPtt();
+  };
+  const silence = () => {
+    clearInterval(pttTimer);
+    pttTimer = undefined;
+    voice.close();
+    bar.send({ type: 'mic', mic: { state: 'off' }, open: false });
+  };
+  const onPttDown = (vks: readonly KeySpec[]) => {
+    if (pttTimer) return;
+    if (!bar.isSuspended) {
+      if (!bar.visible) bar.show(false, 'compact');
+      else bar.promote();
+    }
+    voice.startPtt();
+    pttTimer = setInterval(() => { if (!keysDown(vks)) endPtt(); }, 25);
+  };
+  const register = (key: string, action: () => void) => {
     try {
-      return globalShortcut.register(preferences.shortcut, toggle);
+      return globalShortcut.register(key, action);
     } catch {
       return false;
     }
+  };
+  const bindShortcuts = ({ shortcut, pushToTalk }: Preferences) => {
+    endPtt();
+    globalShortcut.unregisterAll();
+    setIgnoredKeys([]);
+    const failed: string[] = [];
+    if (!register(shortcut, toggle)) failed.push(shortcut);
+    if (pushToTalk) {
+      const parsed = parseAccelerator(pushToTalk);
+      if (!parsed || pushToTalk === shortcut || !register(pushToTalk, () => onPttDown(parsed.vks))) failed.push(pushToTalk);
+      else if (parsed.nonModifierVk) setIgnoredKeys([parsed.nonModifierVk]);
+    }
+    return failed;
   };
 
   async function handle(request: Parameters<Parameters<typeof hold>[0]>[0], gone: AbortSignal): Promise<unknown> {
@@ -162,13 +194,15 @@ async function begin(background: boolean) {
       case 'load': return { ok: true, state: await state() };
       case 'save': {
         const before = preferences;
-        update(message.values);
-        if (before.shortcut !== preferences.shortcut && !bindShortcut()) {
-          const taken = preferences.shortcut;
-          update({ shortcut: before.shortcut });
-          bindShortcut();
-          return { ok: false, detail: fill(text.shortcutTaken, { shortcut: taken }) };
+        const next = { ...before, ...message.values };
+        if (next.shortcut !== before.shortcut || next.pushToTalk !== before.pushToTalk) {
+          const [taken] = bindShortcuts(next);
+          if (taken !== undefined) {
+            bindShortcuts(before);
+            return { ok: false, detail: fill(text.shortcutTaken, { shortcut: taken }) };
+          }
         }
+        update(message.values);
         if (before.startWithWindows !== preferences.startWithWindows) {
           app.setLoginItemSettings({ openAtLogin: preferences.startWithWindows, path: process.execPath, args: [`"${main}"`, '--background'] });
         }
@@ -196,7 +230,7 @@ async function begin(background: boolean) {
     }
   };
 
-  const hello = () => bar.send({ type: 'hello', locale, shortcut: preferences.shortcut, look: preferences.note, microphone: preferences.microphone, welcome: !preferences.welcomed, autoHide: preferences.autoHide, background: preferences.background });
+  const hello = () => bar.send({ type: 'hello', locale, shortcut: preferences.shortcut, pushToTalk: preferences.pushToTalk, look: preferences.note, microphone: preferences.microphone, welcome: !preferences.welcomed, autoHide: preferences.autoHide, background: preferences.background });
 
   ipcMain.on('sky', (event, raw: unknown) => {
     if (event.sender === bar.window.webContents) {
@@ -218,10 +252,11 @@ async function begin(background: boolean) {
         case 'clear': conductor.acknowledgeBarClick(); overlay.erase(); break;
         case 'proceed': conductor.proceed(); break;
         case 'review': conductor.answerReview(message.go); break;
-        case 'mic': if (message.on) void voice.start().catch(log); else voice.stop(); break;
+        case 'mic': if (message.on) voice.start(); else voice.stop(); break;
+        case 'ptt-flushed': voice.flushedAudio(message.id); break;
         case 'mic-failed': voice.fail(message.reason); break;
         case 'standby':
-          if (bar.generation === message.generation && !conductor.busy && !listening && preferences.autoHide) {
+          if (bar.generation === message.generation && !conductor.busy && !voice.listening && preferences.autoHide) {
             conductor.nextForeground = undefined;
             bar.hide();
             overlay.erase();
@@ -269,8 +304,9 @@ async function begin(background: boolean) {
     { label: text.stop, click: () => conductor.stop() }, { label: text.clear, click: () => overlay.erase() }, { label: text.remove, click: remove }, { type: 'separator' },
     { label: text.quit, click: () => app.quit() },
   ]));
-  powerMonitor.on('suspend', () => conductor.stop());
-  powerMonitor.on('lock-screen', () => { conductor.stop(); voice.stop(); });
+  const pause = () => { conductor.stop(); silence(); };
+  powerMonitor.on('suspend', pause);
+  powerMonitor.on('lock-screen', pause);
 
   app.on('before-quit', event => {
     if (quitting) return;
@@ -280,6 +316,8 @@ async function begin(background: boolean) {
     ipcMain.removeAllListeners('sky');
     ipcMain.removeAllListeners('audio');
     globalShortcut.unregisterAll();
+    setIgnoredKeys([]);
+    clearInterval(pttTimer);
     voice.close();
     release();
     void conductor.close().finally(() => {
@@ -290,7 +328,7 @@ async function begin(background: boolean) {
   app.on('window-all-closed', () => {});
 
   hello();
-  if (!bindShortcut()) bar.send({ type: 'say', kind: 'problem', text: fill(text.shortcutTaken, { shortcut: preferences.shortcut }) });
+  for (const shortcut of bindShortcuts(preferences)) bar.send({ type: 'say', kind: 'problem', text: fill(text.shortcutTaken, { shortcut }) });
   // Lets people start the app like any other, without a terminal.
   const link = join(app.getPath('appData'), 'Microsoft/Windows/Start Menu/Programs/SkyPilot.lnk');
   if (!process.env.SKYPILOT_HOME) shell.writeShortcutLink(link, 'create', { target: process.execPath, args: `"${main}"`, icon: asset('icon.ico'), iconIndex: 0, appUserModelId: 'cc.mkiout.skypilot', description: 'SkyPilot' });

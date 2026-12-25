@@ -4,7 +4,8 @@ import { createServer } from 'node:http';
 import assert from 'node:assert/strict';
 import { brief, parseStep } from '../dist/contract.js';
 import { ObjectScanner, resetEndpointCapabilities, think } from '../dist/model.js';
-import { stream, withRouter } from './router.mjs';
+import { staticInstructions } from '../dist/prompt.js';
+import { complete, stream, withRouter } from './router.mjs';
 
 const view = { width: 800, height: 600 };
 const step = raw => parseStep(raw, view);
@@ -34,6 +35,31 @@ test('the model sees pixels and text only, and its steps arrive in order', async
       { type: 'input_text', text: 'look' }, { type: 'input_image', image_url: 'data:image/png;base64,AA==' },
     ] }]);
   });
+});
+
+test('a steered stream discards unfinished JSON and reads a successor with only final text', async () => {
+  await withRouter(res => {
+    res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+    for (const event of [
+      { type: 'response.output_text.delta', delta: '{"click":[10,' },
+      { type: 'response.incomplete', incomplete_details: { reason: 'steered' } },
+      { type: 'response.created', response: { id: 'second' } },
+      { type: 'response.completed', response: complete([{ done: 'revised' }]) },
+    ]) res.write('data: ' + JSON.stringify(event) + '\n\n');
+    res.end();
+  }, async (env, requests) => {
+    assert.deepEqual(await ask(env, { transport: 'http' }), [{ done: 'revised' }]);
+    assert.equal(requests.length, 1);
+  });
+});
+
+test('open-ended choices require comparing candidates, retaining details and explaining the decision on every surface', () => {
+  for (const world of [{ kind: 'desktop' }, { kind: 'window' }, { kind: 'window', pageOnly: true }]) {
+    const instructions = staticInstructions(world, '');
+    assert.match(instructions, /open-ended.*compare.*before deciding/i);
+    assert.match(instructions, /details.*say.*before leaving/i);
+    assert.match(instructions, /explain.*choice.*done/i);
+  }
 });
 
 test('the Responses relay gets the conversation cache key only when set', async () => {

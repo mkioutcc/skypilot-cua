@@ -8,6 +8,7 @@ const zh = {
   toFront: '下一項任務改用整個桌面操作', toBack: '下一項任務自動選擇視窗操作方式',
   keepMouse: '目前在背景操作，需要使用滑鼠鍵盤時會切到前景', usingMouse: '前景操作中，會使用你的滑鼠和鍵盤',
   move: '拖曳移動輸入列，或用左右方向鍵調整位置',
+  pttListening: '按住說話中', pttFlushing: '正在整理語音', pttHint: '按住 {shortcut} 說話，放開送出',
   idle: '想做什麼？', listening: '聆聽中', preparing: '正在準備', looking: '正在讀取畫面', zooming: '正在放大檢視',
   settling: '等待畫面更新', thinking: '等待模型回覆', acting: '正在執行操作', paused: '已暫停', reviewing: '即將執行',
   typing: '前景輸入中', pointing: '前景操作中', waiting: '等你操作完再繼續', taken: '已讓出控制', usingKeyboard: '正在使用鍵盤，你可以移動滑鼠',
@@ -21,7 +22,7 @@ const zh = {
   denied: 'Windows 不允許使用麥克風。請到「設定 › 隱私權與安全性 › 麥克風」開啟。', missing: '找不到麥克風。仍可打字。',
   download: '語音辨識下載失敗。請檢查網路後再按一次麥克風。', engine: '語音辨識無法啟動。仍可打字。',
   welcome: '我看得到螢幕，也能替你操作。試試看：「深色模式要在哪裡開？」\n隨時按 {shortcut} 叫我。',
-  noModel: '還沒有設定模型。請在設定中填入模型與金鑰。', keyNeeded: '這個 API 網址需要自己的 API 金鑰。', shortcutTaken: '快捷鍵 {shortcut} 已被其他程式使用，請在設定中換一組。',
+  noModel: '還沒有設定模型。請在設定中填入模型與金鑰。', keyNeeded: '這個 API 網址需要自己的 API 金鑰。', shortcutTaken: '無法使用快捷鍵 {shortcut}。請在設定中換一組。',
   busy: '還有一項工作正在進行。',
 };
 export type Text = typeof zh;
@@ -35,6 +36,7 @@ const en: Text = {
   toFront: 'Use the whole desktop for the next task', toBack: 'Choose window input automatically for the next task',
   keepMouse: 'Working in the background. SkyPilot will switch to the foreground for real input.', usingMouse: 'Foreground task. SkyPilot uses the mouse and keyboard.',
   move: 'Drag or use the left and right arrow keys to move the bar',
+  pttListening: 'Holding to talk', pttFlushing: 'Finishing speech', pttHint: 'Hold {shortcut} to talk, release to send',
   idle: 'Ask SkyPilot…', listening: 'Listening', preparing: 'Getting ready', looking: 'Reading screen', zooming: 'Zooming in',
   settling: 'Waiting for app', thinking: 'Waiting for model', acting: 'Taking action', paused: 'Paused', reviewing: 'About to',
   typing: 'Using keyboard', pointing: 'Using pointer', waiting: 'Waiting for you to finish', taken: 'Control returned to you', usingKeyboard: 'Using the keyboard. You can move the mouse.',
@@ -48,7 +50,7 @@ const en: Text = {
   denied: 'Windows blocks the microphone. Turn it on in Settings › Privacy & security › Microphone.', missing: 'No microphone found. You can still type.',
   download: 'Speech recognition could not be downloaded. Check the connection and select the microphone again.', engine: 'Speech recognition could not start. You can still type.',
   welcome: 'I can see your screen and work with it. Try: “Where do I turn on dark mode?”\nPress {shortcut} any time.',
-  noModel: 'No model is set up yet. Add one in Settings.', keyNeeded: 'This API address needs its own API key.', shortcutTaken: '{shortcut} is used by another app. Choose a different shortcut in Settings.',
+  noModel: 'No model is set up yet. Add one in Settings.', keyNeeded: 'This API address needs its own API key.', shortcutTaken: '{shortcut} is unavailable. Choose a different shortcut in Settings.',
   busy: 'Another task is still running.',
 };
 export const texts = (locale: string): Text => /^zh/i.test(locale) ? zh : en;

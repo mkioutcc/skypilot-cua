@@ -11,12 +11,15 @@ export type Message = { role: 'user' | 'assistant'; text: string };
 export type Request = { instructions: string; talk: Message[]; image?: { data: string; mimeType: string }; cacheKey?: string; singleAttempt?: boolean };
 export type RelayConfig = ModelConfig & { transport?: Preferences['transport']; fastModel?: string };
 
+/** A retry needs a fresh ledger snapshot, not the request from before the correction. */
+export class SteeredInterruptedError extends Error {}
+
 export class RelayError extends AgentError {
   constructor(readonly status: number, reason: string) { super(reason); }
 }
 
 type CapabilityState = 'unknown' | 'supported' | 'unsupported';
-type EndpointCapabilities = { promptCacheKey: CapabilityState; websocket: CapabilityState };
+type EndpointCapabilities = { promptCacheKey: CapabilityState; websocket: CapabilityState; steer: Map<string, CapabilityState> };
 const endpoints = new Map<string, EndpointCapabilities>();
 
 export function resetEndpointCapabilities() { endpoints.clear(); }
@@ -26,10 +29,18 @@ export function endpointCapabilities(url: string): EndpointCapabilities {
   const key = origin + pathname;
   let caps = endpoints.get(key);
   if (!caps) {
-    caps = { promptCacheKey: 'unknown', websocket: 'unknown' };
+    caps = { promptCacheKey: 'unknown', websocket: 'unknown', steer: new Map() };
     endpoints.set(key, caps);
   }
   return caps;
+}
+
+export function steerCapability(url: string, model: string): CapabilityState {
+  return endpointCapabilities(url).steer.get(model) ?? 'unknown';
+}
+
+export function setSteerCapability(url: string, model: string, state: CapabilityState): void {
+  endpointCapabilities(url).steer.set(model, state);
 }
 
 export function useWebSocket(config: RelayConfig) {
@@ -99,7 +110,16 @@ const unwrap = (value: unknown) => {
   return !inner ? [value] : 'steps' in inner ? inner.steps : inner.actions;
 };
 
-const event = z.object({ type: z.string(), delta: z.unknown().optional(), response: z.unknown().optional(), error: z.unknown().optional() });
+const event = z.object({ type: z.string(), delta: z.unknown().optional(), response: z.unknown().optional(),
+  incomplete_details: z.unknown().optional(), error: z.unknown().optional() });
+const incomplete = z.object({ incomplete_details: z.object({ reason: z.string().nullish() }).nullish() });
+const incompleteEvent = incomplete.extend({ response: incomplete.nullish() });
+
+export function incompleteReason(value: unknown) {
+  const item = incompleteEvent.parse(value);
+  return item.response?.incomplete_details?.reason ?? item.incomplete_details?.reason;
+}
+
 const problem = z.object({ message: z.string() });
 const output = z.object({
   output: z.array(z.object({ type: z.string(), content: z.array(z.object({ type: z.string(), text: z.string().optional() })).optional() })),
@@ -119,7 +139,8 @@ function explain(body: string) {
   }
 }
 
-async function open(config: ModelConfig, request: Request, signal: AbortSignal, socket?: ResponsesSocket): Promise<Response> {
+async function open(config: ModelConfig, request: Request, signal: AbortSignal, socket?: ResponsesSocket,
+  onRequest?: () => void): Promise<Response> {
   const { talk, image } = request;
   const caps = endpointCapabilities(config.url);
   const cacheKey = caps.promptCacheKey === 'unsupported' ? undefined : request.cacheKey;
@@ -138,6 +159,9 @@ async function open(config: ModelConfig, request: Request, signal: AbortSignal, 
   let response: Response;
   try {
     const persistent = await socket?.request(payload, signal);
+    // A cancelled upgrade wait hasn't sent a request. Count the actual create or HTTP fallback.
+    signal.throwIfAborted();
+    onRequest?.();
     if (persistent) return persistent;
     response = await fetch(config.url, {
       method: 'POST', redirect: 'error', signal,
@@ -170,10 +194,12 @@ async function open(config: ModelConfig, request: Request, signal: AbortSignal, 
   throw new RelayError(response.status, reason);
 }
 
-async function* texts(response: Response) {
+type TextEvent = { kind: 'delta'; text: string } | { kind: 'steered' };
+
+async function* texts(response: Response): AsyncGenerator<TextEvent> {
   if (!response.body) return;
   if (!response.headers.get('content-type')?.includes('text/event-stream')) {
-    yield finalText(await response.json());
+    yield { kind: 'delta', text: finalText(await response.json()) };
     return;
   }
   const events = response.body.pipeThrough(new TextDecoderStream()).pipeThrough(new EventSourceParserStream({ maxBufferSize: 4 << 20 }));
@@ -183,12 +209,14 @@ async function* texts(response: Response) {
     const item = event.parse(JSON.parse(data));
     if (item.type === 'response.output_text.delta' && typeof item.delta === 'string') {
       streamed = true;
-      yield item.delta;
+      yield { kind: 'delta', text: item.delta };
     } else if (item.type === 'response.completed') {
-      if (!streamed) yield finalText(item.response);
+      if (!streamed) yield { kind: 'delta', text: finalText(item.response) };
       return;
     } else if (item.type === 'response.incomplete') {
-      return;
+      if (incompleteReason(item) !== 'steered') return;
+      streamed = false;
+      yield { kind: 'steered' };
     } else if (item.type === 'error' || item.type === 'response.failed') {
       const nested = z.object({ error: problem }).safeParse(item.response).data?.error ?? problem.safeParse(item.error).data;
       throw new Transient(`The model stopped with an error. ${nested?.message.slice(0, 200) ?? ''}`.trim());
@@ -213,16 +241,28 @@ export async function* think(config: RelayConfig, request: Request, signal: Abor
 async function* streamSteps(config: RelayConfig, request: Request, signal: AbortSignal,
   report: ((event: RequestEvent) => void) | undefined, socket: ResponsesSocket | undefined, batchCursor: boolean): AsyncGenerator<unknown> {
   for (let attempt = 1; ; attempt++) {
-    const scanner = new ObjectScanner();
+    let scanner = new ObjectScanner();
     const deadline = AbortSignal.timeout(90000);
     let count = 0;
+    let requested = false;
+    let response: Response | undefined;
+    let steered = false;
     try {
       signal.throwIfAborted();
-      report?.('request');
-      const response = await open(config, request, AbortSignal.any([signal, deadline]), socket);
+      response = await open(config, request, AbortSignal.any([signal, deadline]), socket, () => {
+        requested = true;
+        report?.('request');
+      });
       report?.(socket?.owns(response) ? 'connected' : 'headers');
       let started = false;
-      for await (const text of texts(response)) {
+      for await (const part of texts(response)) {
+        if (part.kind === 'steered') {
+          steered = true;
+          scanner = new ObjectScanner();
+          started = false;
+          continue;
+        }
+        const { text } = part;
         if (!started && text) { started = true; report?.('text'); }
         const steps = scanner.push(text).flatMap(unwrap);
         for (const step of batchCursor ? groupKeys(steps) : steps) {
@@ -234,10 +274,16 @@ async function* streamSteps(config: RelayConfig, request: Request, signal: Abort
       if (!count) throw new StepError('Reply with JSON lines only.');
       return;
     } catch (error) {
-      if (signal.aborted || deadline.aborted) report?.('cancelled');
+      if (requested && (signal.aborted || deadline.aborted)) report?.('cancelled');
       signal.throwIfAborted();
+      const reason = error instanceof Transient || error instanceof StepError || error instanceof AgentError ? error.message :
+        deadline.aborted ? 'The model took too long to answer.' : 'The model connection was interrupted.';
+      // Acceptance can precede both the steered marker and a disconnect.
+      if (steered || (response && socket?.wasSteered(response))) {
+        if (count) throw new StepError(reason);
+        throw new SteeredInterruptedError(reason);
+      }
       if (error instanceof AgentError || error instanceof StepError) throw error;
-      const reason = error instanceof Transient ? error.message : deadline.aborted ? 'The model took too long to answer.' : 'The model connection was interrupted.';
       // Steps already sent must not run twice. The caller observes again instead.
       if (count) throw new StepError(reason);
       if (request.singleAttempt || attempt === 3) throw new AgentError(reason);

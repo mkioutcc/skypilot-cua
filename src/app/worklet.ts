@@ -8,6 +8,16 @@ class Collector extends AudioWorkletProcessor {
   private readonly samples = new Float32Array(1600);
   private filled = 0;
 
+  constructor() {
+    super();
+    this.port.onmessage = ({ data }) => {
+      if (data.type !== 'flush') return;
+      if (this.filled) this.port.postMessage(this.samples.slice(0, this.filled));
+      this.filled = 0;
+      this.port.postMessage({ type: 'flushed' });
+    };
+  }
+
   process([input]: Float32Array[][]) {
     const channel = input?.[0];
     if (channel) for (const value of channel) {

@@ -17,14 +17,13 @@ import { egoRequest, EgoWorld } from '../ego.js';
 import { belongsTo, desktopReachable, device, foreground, identify, ownedBy, raise, refusesInput, windowAt, windowRect, wake } from '../win32.js';
 import type { Stage, WindowTarget, World } from '../world.js';
 import { LiveEye } from './eye.js';
-import type { Mood } from './messages.js';
+import type { Mood, VoiceMode } from './messages.js';
 import type { Text } from './text.js';
 import type { Bar, Overlay } from './windows.js';
 
 type Setup = { bar: Bar; overlay: Overlay; text: Text; preferences: () => Preferences; model: () => Promise<RelayConfig>; restyle: (look: { background?: string; text?: string }) => void };
 type Request = Limits & { backgroundOnly?: boolean; goal: string; apps?: App[]; foreground: boolean; plan?: boolean; speaking?: boolean; from?: string };
 
-const stopWords = /^(停|停止|停下來?|先停|不要動|取消|stop|cancel|abort)[。.!！]?$/iu;
 const noise = /^(嗯+|啊+|呃+|喔+|哦+|欸+|誒+|um+|uh+|hm+|ah+|oh+)[。.!！]?$/iu;
 
 /** Decides who controls the desktop: one task at a time, and the user before everything else. */
@@ -38,7 +37,6 @@ export class Conductor {
   private session?: Session;
   private spoken?: Session;
   private pendingWords?: NodeJS.Timeout;
-  private deaf = false;
   private mood: Mood = 'idle';
   private control?: 'waiting' | 'taken' | 'typing' | 'pointing';
   private userWindow?: WindowTarget;
@@ -368,7 +366,7 @@ export class Conductor {
     if (this.session) {
       try {
         this.session.steer(goal);
-        this.lease?.heard();
+        this.lease?.resume();
       } catch {
         // The task ended in this very moment. The words then start a new one.
         await this.finished?.promise;
@@ -411,26 +409,28 @@ export class Conductor {
   }
 
   /** The first clear words already start the work. The rest of the sentence refines it. */
-  hear(words: string, final: boolean) {
+  hear(words: string, final: boolean, mode: VoiceMode = 'open') {
     this.setup.bar.send({ type: 'words', text: words, final });
     clearTimeout(this.pendingWords);
-    if (this.deaf) {
-      this.deaf = !final;
-      return;
+    if (this.spoken) {
+      const spoken = this.spoken;
+      if (final || mode === 'ptt') this.spoken = undefined;
+      if (mode === 'open' && (!final || words.trim())) return spoken.hear(words, final);
+      // Never let an interrupted open-mic guess become a request on timeout.
+      this.stop();
     }
-    if (this.session && stopWords.test(words)) {
-      this.deaf = !final;
-      return this.stop();
-    }
-    if (this.spoken) return this.spoken.hear(words, final);
-    if (noise.test(words)) return;
+    if (!words.trim() || noise.test(words)) return;
     if (this.session) {
-      if (final) {
-        this.steer(words);
-        this.lease?.heard();
+      if (!final) return;
+      try { this.steer(words); }
+      catch {
+        const conversation = this.conversation;
+        void this.finished?.promise.then(() => {
+          if (conversation === this.conversation) return this.request(words);
+        });
       }
     } else if (final) void this.request(words);
-    else if (words.length >= 4) this.pendingWords = setTimeout(() => { if (!this.session) void this.request(words, true); }, 420);
+    else if (mode === 'open' && words.length >= 4) this.pendingWords = setTimeout(() => { if (!this.session) void this.request(words, true); }, 420);
   }
 
   /** Reads one key only: whether Escape is down. */

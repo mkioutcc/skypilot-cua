@@ -85,7 +85,7 @@ export async function serve(settings: Settings, shutdown: AbortSignal, patience:
     return reply({ phase });
   });
   server.registerTool('desktop_steer', {
-    description: 'Correct the current task while it runs. The rest of the current plan is discarded.',
+    description: 'Send new instructions to the current task. Uses live WebSocket steering before actions run when supported, otherwise delivers them on the next turn without aborting in-flight actions.',
     inputSchema: z.strictObject({ correction: goalSchema }),
   }, ({ correction }) => {
     if (!job?.running) return reply({ phase: job ? 'starting' : 'idle' }, true);

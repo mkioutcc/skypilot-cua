@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { Driver, LiveWindow } from '../dist/cua.js';
+import { Driver, filterPassiveOwnedWindows, LiveWindow } from '../dist/cua.js';
 import { Apps, displayLaunch, namedApps, pickWindow, soleTarget, startTarget, wantsNew } from '../dist/targets.js';
 
 const open = (id, name, title, z = id, minimized = false) => ({ pid: id * 10, window_id: id, app_name: name, title, is_on_screen: true, minimized, z_index: z });
@@ -310,4 +310,27 @@ test('the cursor layer of the driver and SkyPilot itself are never offered as wi
   const driver = new Driver();
   driver.call = async () => ({ structuredContent: { windows: [row('cua-driver.exe', 'Cua cursor'), row('electron.exe', 'SkyPilot'), row('electron.exe', 'My editor'), row('Notepad.exe', 'a.txt')] } });
   assert.deepEqual((await driver.windows(never)).map(w => w.title), ['My editor', 'a.txt']);
+});
+
+test('unactivated owned bubbles and tooltips are omitted so open and soleTarget choose the main window', () => {
+  const row = (window_id, title, z_index, pid = 58) => ({ pid, window_id, app_name: 'chrome.exe', title, is_on_screen: true, minimized: false, z_index });
+  const main = row(55, '2048 - Google Chrome', 12);
+  const bubble = row(37, '要翻譯這個網頁嗎？', 13);
+  const tooltip = row(38, 'Tooltip', 14);
+  const modal = row(39, 'Save As', 15);
+  const unownedTool = { ...row(40, 'Floating widget', 16, 99), app_name: 'Widget.exe' };
+  const baseWin32 = {
+    foreground: () => 1,
+    nonActivating: w => w === tooltip.window_id,
+    ownedBy: (w, parent, pid) => pid === 58 && parent === main.window_id && [bubble.window_id, tooltip.window_id, modal.window_id].includes(w),
+    standaloneWindow: w => w === main.window_id,
+    toolWindow: w => w === bubble.window_id || w === unownedTool.window_id,
+  };
+  const filtered = filterPassiveOwnedWindows([bubble, tooltip, main, unownedTool], baseWin32);
+  assert.deepEqual(filtered.map(w => w.window_id), [main.window_id, unownedTool.window_id]);
+  assert.equal(soleTarget('打開 chrome 玩 2048', filtered)?.window_id, main.window_id);
+  assert.equal(pick('chrome', '打開 chrome 玩 2048', filtered), main.window_id);
+  // An activated tool window or a modal dialog that disables its owner stays selectable.
+  assert.deepEqual(filterPassiveOwnedWindows([bubble, main], { ...baseWin32, foreground: () => bubble.window_id }).map(w => w.window_id), [bubble.window_id, main.window_id]);
+  assert.deepEqual(filterPassiveOwnedWindows([modal, main], { ...baseWin32, standaloneWindow: () => false }).map(w => w.window_id), [modal.window_id, main.window_id]);
 });

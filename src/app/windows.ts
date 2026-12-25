@@ -33,6 +33,8 @@ export class Bar {
   private suspended = false;
   private prior?: VisibleMode;
 
+  get isSuspended() { return this.suspended; }
+
   get compact() { return this.mode === 'compact' || this.mode === 'pill'; }
 
   constructor(corner: Preferences['corner'], private readonly moved: (corner: Preferences['corner']) => void) {

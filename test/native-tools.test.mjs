@@ -293,22 +293,32 @@ test('lost action receipt is terminal even during a correction; never send a sec
   });
 });
 
-test('steer cancels an observation and stop reaches the next driver call', async t=>{
-  const first=Promise.withResolvers(), second=Promise.withResolvers();
+test('steer preserves an in-flight observation and stop immediately aborts the next driver call', async t=>{
+  const first=Promise.withResolvers(), finish=Promise.withResolvers(), second=Promise.withResolvers();
   let calls=0;
   const run=agent(t,async (_name,_args,signal)=>{
-    (++calls===1?first:second).resolve();
+    if (++calls===1) {
+      first.resolve(signal);
+      await finish.promise;
+      signal.throwIfAborted();
+      return {content:[],structuredContent:{ok:true,marker:'first observation'}};
+    }
+    second.resolve(signal);
     await once(signal,'abort');
     signal.throwIfAborted();
   });
   await withRouter(res=>stream(res,[{cua:'new_observation'}]),async (env,requests)=>{
     const result=await run(env,async session=>{
-      await first.promise;
+      const observing=await first.promise;
       session.steer('Observe again');
-      await second.promise;
+      finish.resolve();
+      assert.equal(observing.aborted,false);
+      const next=await second.promise;
       session.stop();
+      assert.equal(next.aborted,true);
     });
     assert.equal(result.kind,'stopped');
+    assert.match(told(requests[1]),/first observation/);
     assert.match(told(requests[1]),/Observe again/);
     assert.equal(calls,2);
   });

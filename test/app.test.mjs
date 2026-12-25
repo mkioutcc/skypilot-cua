@@ -62,7 +62,7 @@ async function withApp(reply, use, { switches = [], settings = {}, model = true 
   const port = 9400 + Math.floor(Math.random() * 400);
   let app;
   try {
-    await writeFile(join(dir, 'settings.json'), JSON.stringify({ shortcut: 'Control+Alt+Shift+F23', ...settings }));
+    await writeFile(join(dir, 'settings.json'), JSON.stringify({ shortcut: 'Control+Alt+Shift+F23', pushToTalk: 'Control+Alt+Shift+F22', ...settings }));
     await withRouter(reply, async (env, requests) => {
       const own = { ...env, SKYPILOT_HOME: dir, SKYPILOT_CHANNEL: `app-${port}`, SKYPILOT_LOCALE: 'zh-TW', SKYPILOT_HEADLESS: '', ...(model ? {} : { SKYPILOT_MODEL: '', SKYPILOT_API_KEY: '' }) };
       app = spawn(electron, [`--remote-debugging-port=${port}`, ...switches, resolve('dist/app/main.js'), '--background'], { env: { ...process.env, ...own }, stdio: 'ignore' });
@@ -397,6 +397,28 @@ test('automatic window input and whole-desktop mode can be selected in settings'
     assert.equal(await bar("document.getElementById('new-chat').checkVisibility()"), true);
     assert.equal(await bar("document.getElementById('input').value"), '未送出的草稿');
   });
+});
+
+test('General settings records, rejects conflicting and disables push-to-talk shortcuts', options, async () => {
+  await withApp(() => assert.fail('No model call expected'), async ({ dir, bar, evaluate, capture }) => {
+    const settings = async expression => (await evaluate('settings', expression))[0];
+    const saved = async () => JSON.parse(await readFile(join(dir, 'settings.json'), 'utf8')).pushToTalk;
+    const record = (key, modifiers = {}) => settings(
+      `{ const button = document.querySelector('#pushToTalk'); button.click();
+         button.dispatchEvent(new KeyboardEvent('keydown', { code: '${key}', key: '${key}', ...${JSON.stringify(modifiers)} })); }`);
+    await bar("document.querySelector('#settings').click()");
+    await until(async () => await settings("document.querySelector('#pushToTalk')?.textContent === 'F8'"), 'the default PTT shortcut');
+    await settings(`document.querySelector('button[aria-controls="general"]').click(); document.querySelector('#pushToTalk').scrollIntoView({block:'center'})`);
+    assert.equal(await settings("document.querySelector('#pushToTalk').checkVisibility()"), true);
+    await capture('settings', 'push-to-talk.png');
+    await record('F24');
+    await until(async () => await saved() === 'F24' && await settings("document.querySelector('#pushToTalk').textContent === 'F24'"), 'saved PTT shortcut');
+    await record('F23', { ctrlKey: true, altKey: true, shiftKey: true });
+    await until(async () => await settings("!!document.querySelector('#toast.bad.on')"), 'the shortcut conflict');
+    assert.equal(await saved(), 'F24');
+    await record('Delete');
+    await until(async () => await saved() === '' && await settings("document.querySelector('#pushToTalk').textContent === '已停用'"), 'disabled PTT shortcut');
+  }, { settings: { pushToTalk: undefined } });
 });
 
 test('the action log is off until it is switched on, and holds no request or answer', options, async () => {
@@ -1059,6 +1081,55 @@ test('a first-time user sets up the model in the settings and the next request u
 
 const speech = process.env.SKYPILOT_TEST_SPEECH ?? join(homedir(), '.skypilot', 'speech', 'paraformer-zh-en');
 const wav = resolve(process.env.SKYPILOT_TEST_WAV ?? '.audit/say0.wav');
+test('PTT leaves Settings in front and restores the expanded bar only after Settings closes',
+  { ...options, skip: options.skip || (!existsSync(speech) && 'Needs the speech model.') }, async () => {
+    const { device } = await import('../dist/win32.js');
+    await withApp(() => assert.fail('No speech was provided.'), async ({ env, dir, bar, evaluate, capture }) => {
+      await mkdir(join(dir, 'speech'));
+      await symlink(speech, join(dir, 'speech', 'paraformer-zh-en'), 'junction');
+      await invoke(['app'], env);
+      await bar("document.querySelector('#settings').click()");
+      await until(async () => (await evaluate('settings', 'document.hasFocus()'))[0], 'Settings focus');
+      device.key('f24', true);
+      try {
+        await until(async () => await bar("document.querySelector('#mic').dataset.state === 'on'"), 'PTT capture');
+        assert.equal(ownWindow(env.pid)?.visible, false);
+        assert.equal((await evaluate('settings', 'document.hasFocus()'))[0], true);
+        await capture('settings', 'ptt-settings.png');
+      } finally { device.key('f24', false); }
+      await until(async () => await bar("document.querySelector('#mic').dataset.state === 'off'"), 'PTT release');
+      assert.equal(ownWindow(env.pid)?.visible, false);
+      await evaluate('settings', 'window.close()').catch(() => {});
+      await until(async () => ownWindow(env.pid)?.visible, 'the restored bar');
+      assert.equal(await bar("document.querySelector('#new-chat').checkVisibility()"), true);
+    }, { settings: { pushToTalk: 'F24' }, switches: ['--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream'] });
+  });
+
+test('global PTT wakes without focus and sends one request only after release', { ...options, skip: options.skip || (!(existsSync(speech) && existsSync(wav)) && 'Needs the speech model and a recording.') }, async () => {
+  const { device } = await import('../dist/win32.js');
+  await withApp(res => stream(res, [{ done: '聽到了。', proof: '已收到語音指令' }]), async ({ env, requests, dir, bar, capture }) => {
+    await mkdir(join(dir, 'speech'));
+    await symlink(speech, join(dir, 'speech', 'paraformer-zh-en'), 'junction');
+    assert.equal(ownWindow(env.pid)?.visible, false);
+    device.key('f24', true);
+    try {
+      await until(async () => await bar("document.querySelector('.live')?.textContent.includes('打開小畫家畫一隻貓')"), 'live PTT transcript');
+      await delay(1100);
+      assert.equal(ownWindow(env.pid)?.visible, true);
+      assert.equal(await bar('document.hasFocus()'), false);
+      assert.equal(await bar("document.querySelector('#card').dataset.mic"), 'ptt');
+      assert.equal(await bar("document.querySelector('.live').checkVisibility()"), true);
+      assert.equal(requests.length, 0);
+      await capture('bar', 'ptt-live.png');
+    } finally { device.key('f24', false); }
+    await until(async () => await bar("document.querySelector('#card').dataset.mic === 'off' && document.querySelector('#lines').innerText.includes('聽到了。')"), 'the answer and a closed mic');
+    // A completion check may require another model turn, but only one carries speech.
+    assert.equal(requests.filter(r => told(r).includes('打開小畫家畫一隻貓')).length, 1);
+    assert.equal(await bar("document.querySelectorAll('#lines .you').length"), 1);
+    assert.equal(await bar("document.querySelectorAll('.live').length"), 0);
+  }, { settings: { pushToTalk: 'F24' }, switches: ['--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream', `--use-file-for-fake-audio-capture=${wav}`] });
+});
+
 test('speech becomes a request while the user is still talking', { ...options, skip: options.skip || (!(existsSync(speech) && existsSync(wav)) && 'Needs the speech model and a recording.') }, async () => {
   await withApp((res, _n, data) => stream(res, told(data).includes('still speaking') ? [{ wait: 0 }] : [{ done: '聽到了。' }]), async ({ env, requests, dir, bar }) => {
     await mkdir(join(dir, 'speech'));

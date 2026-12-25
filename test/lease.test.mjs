@@ -5,7 +5,7 @@ import { Hand } from '../dist/hand.js';
 import { InputLanguageError } from '../dist/language.js';
 import { Lease } from '../dist/lease.js';
 import { Computer } from '../dist/computer.js';
-import { Taken } from '../dist/world.js';
+import { NeedsDesktop, Taken } from '../dist/world.js';
 
 const [mail, remote, dialog, bar] = [1, 2, 3, 9];
 const signal = () => AbortSignal.timeout(9000);
@@ -300,7 +300,7 @@ test('a long wait lends the computer out and does not take it back unasked', asy
   assert.equal(d.front, remote);
 });
 
-test('words typed into the bar are for SkyPilot: no pause, and a paused task goes on', async () => {
+test('explicit review approval allows the pending foreground step after takeover', async () => {
   const d = desktop();
   await d.step();
   await delay(80);
@@ -315,6 +315,20 @@ test('words typed into the bar are for SkyPilot: no pause, and a paused task goe
   assert.equal(d.shown.at(-1), 'taken');
   d.user.press(bar);
   d.lease.heard();
+  assert.equal(await d.step(), 'typed');
+});
+
+test('typing a correction in the bar after takeover requires a fresh look before foreground input', async () => {
+  const d = desktop();
+  await d.step();
+  await delay(80);
+  d.user.press(mail);
+  d.lease.watch();
+  assert.equal(d.shown.at(-1), 'taken');
+  d.user.press(bar);
+  d.lease.acknowledgeOwnInteraction();
+  d.lease.resume();
+  await assert.rejects(d.step(async () => assert.fail('Stale reply reached the foreground.')), Taken);
   assert.equal(await d.step(), 'typed');
 });
 
@@ -341,4 +355,28 @@ test('without a bar, quiet hands take the place of Continue', async () => {
   await assert.rejects(d.step(), Taken);
   assert.ok(performance.now() - start > 2500);
   assert.equal(await d.step(), 'typed');
+});
+
+test('a failed raise after synthetic focus input does not falsely trigger a user takeover pause', async () => {
+  const d = desktop();
+  await d.step();
+  await delay(80);
+  // Another window of the same app (or an unfocusable popup) took foreground without user input.
+  d.front = dialog;
+  let allowRaise = false;
+  const realRaise = d.lease['desk'].raise;
+  d.lease['desk'].raise = window => {
+    if (!allowRaise) {
+      // Simulates win32.raise() sending VK 0xfc via SendInput before failing.
+      d.user.press(dialog);
+      return false;
+    }
+    return realRaise(window);
+  };
+  await assert.rejects(d.step(), NeedsDesktop);
+  d.lease.watch();
+  assert.ok(!d.shown.includes('taken'), 'Failed raise must not poison watch() into taken.');
+  allowRaise = true;
+  assert.equal(await d.step(), 'typed');
+  d.lease.end();
 });

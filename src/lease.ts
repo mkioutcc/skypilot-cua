@@ -105,7 +105,11 @@ export class Lease {
       if (window !== this.window) hand.restoreLanguage();
       front = desk.foreground();
       const cursor = hand.cursor;
-      if (front !== window && !desk.raise(window)) throw new NeedsDesktop('Windows refused to activate the requested window.');
+      if (front !== window && !desk.raise(window)) {
+        // raise() may send an unassigned 0xfc key; never mistake it for user input.
+        hand.own();
+        throw new NeedsDesktop('Windows refused to activate the requested window.');
+      }
       this.origin ??= { window: this.isBar(front) ? this.host.user?.() ?? 0 : front, cursor };
     } finally {
       this.asking = false;
@@ -194,7 +198,7 @@ export class Lease {
     this.hand.own();
   }
 
-  /** New words for SkyPilot also hand control back. A fresh look follows them anyway. */
+  /** Explicit review approval allows the pending step. Corrections use resume() instead. */
   heard() {
     this.resume();
     this.stale = false;

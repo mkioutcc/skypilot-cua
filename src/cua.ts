@@ -57,6 +57,35 @@ export type WindowInfo = z.infer<typeof listing>['windows'][number];
 const ownWindow = ({ pid, app_name, title }: WindowInfo) => pid === process.pid || /^cua-driver(\.exe)?$/i.test(app_name) ||
   (/^electron(\.exe)?$/i.test(app_name) && /^SkyPilot\b/.test(title));
 
+/** Owned tooltips and unactivated tool bubbles sit above their owner in z-order
+ * on Windows. Never offer them as standalone targets while the owner is active. */
+export function filterPassiveOwnedWindows(
+  rows: WindowInfo[],
+  win32: {
+    foreground: () => number;
+    nonActivating: (window: number) => boolean;
+    ownedBy: (window: number, parent: number, pid: number) => boolean;
+    standaloneWindow: (window: number, pid: number) => boolean;
+    toolWindow: (window: number) => boolean;
+  },
+) {
+  if (rows.length < 2) return rows;
+  const front = win32.foreground();
+  const standalone = new Map<number, boolean>();
+  const isStandalone = (w: WindowInfo) => {
+    let ok = standalone.get(w.window_id);
+    if (ok === undefined) standalone.set(w.window_id, ok = win32.standaloneWindow(w.window_id, w.pid));
+    return ok;
+  };
+  return rows.filter(w => {
+    const owners = rows.filter(other => other.window_id !== w.window_id && other.pid === w.pid &&
+      win32.ownedBy(w.window_id, other.window_id, w.pid));
+    if (!owners.length) return true;
+    if (win32.nonActivating(w.window_id)) return false;
+    return !(win32.toolWindow(w.window_id) && front !== w.window_id && owners.some(isStandalone));
+  });
+}
+
 /** Window list and app launching. Reconnects when the driver process has gone away. */
 export class Driver {
   private client?: Promise<Client>;
@@ -119,7 +148,9 @@ export class Driver {
   async windows(signal: AbortSignal, filter: { app?: string; pid?: number } = {}) {
     const result = await this.call('list_windows', { on_screen_only: false, ...filter }, signal);
     if (result.isError) throw new AgentError('Cua Driver could not list windows.');
-    return listing.parse(result.structuredContent).windows.filter(w => w.title.trim() && (w.is_on_screen || w.minimized) && !ownWindow(w));
+    const rows = listing.parse(result.structuredContent).windows.filter(w => w.title.trim() && (w.is_on_screen || w.minimized) && !ownWindow(w));
+    if (process.platform !== 'win32' || rows.length < 2) return rows;
+    return filterPassiveOwnedWindows(rows, await import('./win32.js'));
   }
 
   async version(signal: AbortSignal) {
@@ -217,6 +248,18 @@ function toggleKey(item: Control) {
 class CaptureLost extends NeedsDesktop {}
 
 /** One app window, controlled in the background through Cua's live view. */
+const menuRoles = new Set(['Menu', 'MenuItem', 'MenuBar', 'ListItem', 'TreeItem', 'ComboBox']);
+
+export function isPassivePopupTree(tooltip: boolean, content: unknown, pid: number, window: number) {
+  const tree = z.object({
+    pid: z.literal(pid), window_id: z.literal(window), elements_complete: z.literal(true), truncated: z.literal(false),
+    elements: z.array(z.object({ role: z.string(), actions: z.array(z.string()).optional() })),
+  }).safeParse(content).data;
+  if (!tree) return false;
+  if (tooltip) return tree.elements.length > 0 && tree.elements.every(e => e.role === 'Text' && (!e.actions || e.actions.every(a => a === 'text')));
+  return !tree.elements.some(e => menuRoles.has(e.role));
+}
+
 export class LiveWindow implements Surface {
   private client = this.createClient();
   private reconnected = false;
@@ -500,20 +543,21 @@ export class LiveWindow implements Surface {
     } catch { /* Unsupported pixels: use the normal live observation. */ }
   }
 
-  /** Hovering can cause Cua to select a passive tooltip as the new dialog.
-   * Require both a non-activating window and a complete text-only tree. A
-   * missing tree, menu or real dialog stays visible for the model to inspect. */
+  /** Hovering or page loads can cause Cua to select a passive tooltip or an
+   * unactivated tool bubble as the active view. Stay on the owner unless the
+   * popup actually took activation, disabled its owner, or is a menu/list. */
   private async passive(window: number, signal: AbortSignal) {
-    const { driver, pid } = this.options;
-    if (!driver || !(await import('./win32.js')).nonActivating(window)) return false;
+    const { driver, pid, window: owner } = this.options;
+    if (!driver) return false;
+    const { foreground, nonActivating, standaloneWindow, toolWindow } = await import('./win32.js');
+    const tooltip = nonActivating(window);
+    const bubble = !tooltip && !!owner && toolWindow(window) && foreground() !== window && standaloneWindow(owner, pid);
+    if (!tooltip && !bubble) return false;
     try {
       const result = await driver.call('get_window_state', {
-        pid, window_id:window, include_screenshot:false, tree_format:'elements', max_elements:12, timeout_ms:160,
+        pid, window_id: window, include_screenshot: false, tree_format: 'elements', max_elements: 32, timeout_ms: 160,
       }, signal, 350);
-      return !result.isError && z.object({
-        pid:z.literal(pid), window_id:z.literal(window), elements_complete:z.literal(true), truncated:z.literal(false),
-        elements:z.array(z.object({role:z.literal('Text'), actions:z.array(z.literal('text')).optional()})).min(1),
-      }).safeParse(result.structuredContent).success;
+      return !result.isError && isPassivePopupTree(tooltip, result.structuredContent, pid, window);
     } catch { signal.throwIfAborted(); return false; }
   }
 
