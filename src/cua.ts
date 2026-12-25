@@ -57,6 +57,35 @@ export type WindowInfo = z.infer<typeof listing>['windows'][number];
 const ownWindow = ({ pid, app_name, title }: WindowInfo) => pid === process.pid || /^cua-driver(\.exe)?$/i.test(app_name) ||
   (/^electron(\.exe)?$/i.test(app_name) && /^SkyPilot\b/.test(title));
 
+/** Owned tooltips and unactivated tool bubbles sit above their owner in z-order
+ * on Windows. Never offer them as standalone targets while the owner is active. */
+export function filterPassiveOwnedWindows(
+  rows: WindowInfo[],
+  win32: {
+    foreground: () => number;
+    nonActivating: (window: number) => boolean;
+    ownedBy: (window: number, parent: number, pid: number) => boolean;
+    standaloneWindow: (window: number, pid: number) => boolean;
+    toolWindow: (window: number) => boolean;
+  },
+) {
+  if (rows.length < 2) return rows;
+  const front = win32.foreground();
+  const standalone = new Map<number, boolean>();
+  const isStandalone = (w: WindowInfo) => {
+    let ok = standalone.get(w.window_id);
+    if (ok === undefined) standalone.set(w.window_id, ok = win32.standaloneWindow(w.window_id, w.pid));
+    return ok;
+  };
+  return rows.filter(w => {
+    const owners = rows.filter(other => other.window_id !== w.window_id && other.pid === w.pid &&
+      win32.ownedBy(w.window_id, other.window_id, w.pid));
+    if (!owners.length) return true;
+    if (win32.nonActivating(w.window_id)) return false;
+    return !(win32.toolWindow(w.window_id) && front !== w.window_id && owners.some(isStandalone));
+  });
+}
+
 /** Window list and app launching. Reconnects when the driver process has gone away. */
 export class Driver {
   private client?: Promise<Client>;
@@ -119,7 +148,9 @@ export class Driver {
   async windows(signal: AbortSignal, filter: { app?: string; pid?: number } = {}) {
     const result = await this.call('list_windows', { on_screen_only: false, ...filter }, signal);
     if (result.isError) throw new AgentError('Cua Driver could not list windows.');
-    return listing.parse(result.structuredContent).windows.filter(w => w.title.trim() && (w.is_on_screen || w.minimized) && !ownWindow(w));
+    const rows = listing.parse(result.structuredContent).windows.filter(w => w.title.trim() && (w.is_on_screen || w.minimized) && !ownWindow(w));
+    if (process.platform !== 'win32' || rows.length < 2) return rows;
+    return filterPassiveOwnedWindows(rows, await import('./win32.js'));
   }
 
   async version(signal: AbortSignal) {
