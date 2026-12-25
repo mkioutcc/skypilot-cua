@@ -9,7 +9,7 @@ import { encodePng } from '../dist/som.js';
 import { pngGrid } from '../dist/view.js';
 import { ConversationLedger } from '../dist/ledger.js';
 import { InputLanguageError } from '../dist/language.js';
-import { Driver, LiveWindow } from '../dist/cua.js';
+import { Driver, isPassivePopupTree, LiveWindow } from '../dist/cua.js';
 import { controls, toggleAt } from '../dist/controls.js';
 import { Changed, NeedsDesktop, Unsent } from '../dist/world.js';
 import { complete, stream, told, withRouter } from './router.mjs';
@@ -1167,4 +1167,15 @@ test('a missing background image blocks even when a previous step has already ru
     assert.equal(result.metrics.dispatched, lostAt - 1);
     assert.equal(world.closed, true);
   }
+});
+
+test('passive popup detection ignores tooltips and unactivated non-menu bubbles while keeping menus', () => {
+  const tree = (elements, extra = {}) => ({ pid: 58, window_id: 37, elements_complete: true, truncated: false, elements, ...extra });
+  assert.equal(isPassivePopupTree(true, tree([{ role: 'Text' }]), 58, 37), true);
+  assert.equal(isPassivePopupTree(true, tree([{ role: 'Button' }]), 58, 37), false);
+  assert.equal(isPassivePopupTree(false, tree([{ role: 'TabItem' }, { role: 'Button' }]), 58, 37), true);
+  for (const role of ['Menu', 'MenuItem', 'ListItem', 'ComboBox']) {
+    assert.equal(isPassivePopupTree(false, tree([{ role }]), 58, 37), false);
+  }
+  assert.equal(isPassivePopupTree(false, tree([{ role: 'Button' }], { truncated: true }), 58, 37), false);
 });

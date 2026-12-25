@@ -6,7 +6,7 @@ import { Hand } from './hand.js';
 import { channel } from './input.js';
 import { Lease, type Desk } from './lease.js';
 import type { Trace } from './trace.js';
-import { belongsTo, captureRect, desktopReachable, device, foreground, identify, nonActivating, ownedBy, raise, refusesInput, windowAt } from './win32.js';
+import { belongsTo, captureRect, desktopReachable, device, foreground, identify, nonActivating, ownedBy, raise, refusesInput, standaloneWindow, windowAt } from './win32.js';
 import { sameView, targetMoved, type Frame } from './view.js';
 import { Changed, NeedsDesktop, Taken } from './world.js';
 
@@ -23,9 +23,10 @@ export function standalone(trace?: Trace): Assistance {
 /** One step in the task's foreground hold. Never reinterpret window pixels as desktop pixels. */
 export async function borrow(pid: number, window: number, signal: AbortSignal, read: () => Promise<Frame>,
   controls: Assistance, step?: Input, seen?: Frame, physical = false, owner = window, address?: AddressBar, acquired?: (first: boolean) => void) {
-  // Non-activating menus keep keyboard focus on their owner. Their screenshot
-  // and hit-test coordinates still belong to the menu, never to its owner.
-  const focus = owner !== window && nonActivating(window) ? owner : window;
+  // Non-activating menus and unactivated owned bubbles keep keyboard focus on
+  // their owner. Their screenshot and hit-test coordinates still belong to the popup.
+  const focus = owner !== window && (nonActivating(window) ||
+    (ownedBy(window, owner, pid) && standaloneWindow(owner, pid) && foreground() === owner)) ? owner : window;
   return withFocus(pid, focus, signal, controls, async (hand, check, first) => {
     acquired?.(first);
     const frame = await read();

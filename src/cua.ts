@@ -217,6 +217,18 @@ function toggleKey(item: Control) {
 class CaptureLost extends NeedsDesktop {}
 
 /** One app window, controlled in the background through Cua's live view. */
+const menuRoles = new Set(['Menu', 'MenuItem', 'MenuBar', 'ListItem', 'TreeItem', 'ComboBox']);
+
+export function isPassivePopupTree(tooltip: boolean, content: unknown, pid: number, window: number) {
+  const tree = z.object({
+    pid: z.literal(pid), window_id: z.literal(window), elements_complete: z.literal(true), truncated: z.literal(false),
+    elements: z.array(z.object({ role: z.string(), actions: z.array(z.string()).optional() })),
+  }).safeParse(content).data;
+  if (!tree) return false;
+  if (tooltip) return tree.elements.length > 0 && tree.elements.every(e => e.role === 'Text' && (!e.actions || e.actions.every(a => a === 'text')));
+  return !tree.elements.some(e => menuRoles.has(e.role));
+}
+
 export class LiveWindow implements Surface {
   private client = this.createClient();
   private reconnected = false;
@@ -500,20 +512,21 @@ export class LiveWindow implements Surface {
     } catch { /* Unsupported pixels: use the normal live observation. */ }
   }
 
-  /** Hovering can cause Cua to select a passive tooltip as the new dialog.
-   * Require both a non-activating window and a complete text-only tree. A
-   * missing tree, menu or real dialog stays visible for the model to inspect. */
+  /** Hovering or page loads can cause Cua to select a passive tooltip or an
+   * unactivated tool bubble as the active view. Stay on the owner unless the
+   * popup actually took activation, disabled its owner, or is a menu/list. */
   private async passive(window: number, signal: AbortSignal) {
-    const { driver, pid } = this.options;
-    if (!driver || !(await import('./win32.js')).nonActivating(window)) return false;
+    const { driver, pid, window: owner } = this.options;
+    if (!driver) return false;
+    const { foreground, nonActivating, standaloneWindow, toolWindow } = await import('./win32.js');
+    const tooltip = nonActivating(window);
+    const bubble = !tooltip && !!owner && toolWindow(window) && foreground() !== window && standaloneWindow(owner, pid);
+    if (!tooltip && !bubble) return false;
     try {
       const result = await driver.call('get_window_state', {
-        pid, window_id:window, include_screenshot:false, tree_format:'elements', max_elements:12, timeout_ms:160,
+        pid, window_id: window, include_screenshot: false, tree_format: 'elements', max_elements: 12, timeout_ms: 160,
       }, signal, 350);
-      return !result.isError && z.object({
-        pid:z.literal(pid), window_id:z.literal(window), elements_complete:z.literal(true), truncated:z.literal(false),
-        elements:z.array(z.object({role:z.literal('Text'), actions:z.array(z.literal('text')).optional()})).min(1),
-      }).safeParse(result.structuredContent).success;
+      return !result.isError && isPassivePopupTree(tooltip, result.structuredContent, pid, window);
     } catch { signal.throwIfAborted(); return false; }
   }
 
