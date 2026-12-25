@@ -294,7 +294,7 @@ test('an explicit destination from a different request can use the learned graph
   }
 });
 
-test('a learned route survives a missing control read but never claims an intermediate tab is the destination', windows, async t => {
+test('a learned route survives a missing control read and reports an unconfirmed destination to the agent', windows, async t => {
   const home = await mkdtemp(join(tmpdir(),'sky-route-'));
   const previous = process.env.SKYPILOT_HOME;
   process.env.SKYPILOT_HOME = home;
@@ -315,7 +315,12 @@ test('a learned route survives a missing control read but never claims an interm
     const blocked = mode === 'clear' || mode === 'offline';
     const goal = learn || mode === 'offline' ? 'Go to Overview then Details' : 'Follow the saved route to Details';
     const initial = learn ? {flow:[{select:'Overview'},{select:'Details'}]} : {navigate:'Details'};
-    await withPanel(async ({events}) => withRouter((res,n) => stream(res,[n === 1 && mode !== 'offline' ? initial : done]), async env => {
+    await withPanel(async ({events}) => withRouter((res,n,request) => {
+      if (told(request).includes('did not confirm its destination')) {
+        return stream(res,[{ask:'The destination is unconfirmed. Which tab should I use?'}]);
+      }
+      return stream(res,[n === 1 && mode !== 'offline' ? initial : done]);
+    }, async env => {
       // Keep the real window, driver and input path. Interrupt a read after
       // observing the first tab, or during the final confirmation of Details.
       const tab = mode === 'finish' ? 'Details' : 'Overview';
@@ -347,6 +352,7 @@ test('a learned route survives a missing control read but never claims an interm
           [{app:'SkyPilotFixture'}],{launch:false,auto:false},signal));
         if (!learn) assert.ok(missed, 'The test must interrupt a real control read');
         if (mode === 'clear') assert.equal(cleared?.code,0);
+        if (blocked) assert.equal(result.reason,'The destination is unconfirmed. Which tab should I use?');
         assert.deepEqual(events.slice(1),blocked ? ['tab Overview'] : ['tab Overview','tab Details'],mode);
         assert.equal(result.kind,blocked ? 'blocked' : 'done',JSON.stringify(result));
       } finally { await driver.close(); }

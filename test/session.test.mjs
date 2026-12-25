@@ -258,7 +258,7 @@ test('numbered marks default on, can be disabled, and never affect the verificat
     assert.deepEqual(frame.grid,original);
     assert.equal(frame.data,raw);
     assert.equal(picture(requests[0])===raw,visualMarks===false);
-    assert.equal(told(requests[0]).includes('Numbered badges [1]..[1] on the image match v1.1..v1.1'),visualMarks!==false);
+    assert.equal(told(requests[0]).includes('[1] = v1.1'),visualMarks!==false);
   }
 });
 
@@ -342,6 +342,24 @@ test('only a centered plain toggle inside its own scroll pane is inferred, never
     [pane,toggle,{...toggle,frame:{x:31,y:24,w:30,h:30}}],[pane,{...toggle,selected:null}],
     [{...toggle,actions:['invoke']}],[{...toggle,actions:['select']}],[{...toggle,enabled:false}]]) {
     assert.equal(toggleAt(toolbar(elements),[31,30]),undefined);
+  }
+});
+
+test('a named item past the last badge remains usable inside nested lists, but independent overlays still cover it', async () => {
+  const list = {...pane, role:'List', depth:3, frame:{x:0,y:0,w:800,h:600}};
+  const items = Array.from({length:64}, (_,i) => ({
+    role:'ListItem', label:`Choice ${i+1}`, enabled:true, depth:5, selected:false, actions:['select'],
+    frame:{x:10+i%8*80, y:10+Math.floor(i/8)*60, w:64,h:40},
+  }));
+  const last = items.at(-1);
+  const caption = {role:'Text',depth:6,actions:['text'],frame:last.frame};
+  const world = new Fake('window'), view = world.views.get('notepad'), read = view.observe;
+  view.observe = async () => ({...await read(),controls:toolbar([list,...items,caption])});
+  const {requests} = await play([[{click:{ref:'v1.64'}}],[verified]],world);
+  assert.match(told(requests[0]), /v1\.64 ListItem 602,450 "Choice 64"/);
+  assert.deepEqual(world.sent.map(s=>s.at),[[602,450]]);
+  for (const other of [{...caption,depth:5},{...caption,actions:['text','invoke']},{...caption,depth:undefined}]) {
+    assert.equal(toolbar([list,last,other]).items.length,0);
   }
 });
 
@@ -809,6 +827,28 @@ test('a page that finishes loading while the model thinks is looked at again bef
   assert.equal(requests.length, 2);
   assert.equal(result.metrics.turns, 1);
   assert.ok(result.metrics.elapsedMs < 850, 'The old answer is not awaited.');
+});
+
+test('a repaint during every reply still lets the agent ask about a confirmation dialog',async()=>{
+  const world = new Fake('window');
+  const reply = async res => {
+    world.light += 40;
+    await delay(400);
+    if (!res.destroyed) await stream(res,[{ask:'Confirm the dialog?'}]);
+  };
+  const {result,requests}=await play([reply],world,{options:{maxTurns:3}});
+  assert.equal(result.reason,'Confirm the dialog?');
+  assert.equal(requests.length,2);
+  assert.deepEqual(sent(world),[]);
+});
+
+test('independent visual clicks stay in one reply without a guessed boundary or an extra model turn',async()=>{
+  const world = new Fake('window');
+  const batch = [{click:[20,20]}, {click:[180,110]}, {click:[320,190]}];
+  const {result,requests}=await play([batch,[verified]],world);
+  assert.equal(result.kind,'done',result.reason);
+  assert.deepEqual(world.sent.map(s=>s.at),batch.map(s=>s.click));
+  assert.equal(requests.length,2);
 });
 
 test('a moving panel can cancel one stale plan but not a verified answer from a stable region', async () => {

@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { setTimeout as delay } from 'node:timers/promises';
 import { doubleEscape, Hand } from '../dist/hand.js';
+import { dispatch } from '../dist/desktop.js';
+import { Changed, Taken } from '../dist/world.js';
 import { Computer } from '../dist/computer.js';
 import { groupKeys } from '../dist/contract.js';
 
@@ -122,6 +124,27 @@ test('a curve is one press through every point, then one release', async () => {
   assert.deepEqual(buttons, [true, false]);
   const drawn = m.log.slice(m.log.findIndex(e => e[0] === 'left')).filter(e => e[0] === 'move').map(e => e.slice(1).join());
   assert.ok(drawn.includes('40,60') && drawn.at(-1) === '90,20');
+});
+
+test('a covered click never presses, while focus loss during a stroke releases a partial input',async()=>{
+  const m = machine(), hand = new Hand(m.device);
+  hand.pace = 'fast';
+  const send = (step,guard) => hand.scoped(1,()=>dispatch(hand,step,p=>p,signal(),false,guard));
+  let checked = false;
+  await assert.rejects(send({kind:'click',at:[160,150],hold:[]},()=>{
+    checked = true;
+    assert.deepEqual(m.at,[160,150]);
+    throw new Changed('Covered','target covered');
+  }),e=>e.reason==='target covered' && e.delivery==='not sent');
+  assert.ok(checked);
+  assert.deepEqual(m.log.filter(e=>e[0]==='left'),[]);
+  const move = m.device.move;
+  m.device.move = p => { move(p); if (m.down.has('left')) m.front=2; };
+  await assert.rejects(send({kind:'drag',path:[[160,150],[600,400]],hold:[]}),e=>
+    e instanceof Taken && e.reason==='focus lost' && e.delivery==='possibly partial');
+  assert.deepEqual(m.log.filter(e=>e[0]==='left').map(e=>e[1]),[true,false]);
+  assert.equal(m.down.size,0);
+  assert.notDeepEqual(m.at,[600,400]);
 });
 
 test('when the user moves the mouse mid-stroke, the button is released and the stroke ends', async () => {

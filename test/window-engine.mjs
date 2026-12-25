@@ -149,6 +149,32 @@ try {
   await count(0);
   await writeFile(join(dir,'windows.json'),JSON.stringify(rows,null,2));
   console.log('Window counts',rows.map(r=>r.length));
+  await withPanel(async pad=>{
+    ids.add(pad.pid);
+    const trace=[];
+    await withRouter((res,n)=>stream(res,n===1 ?
+      [{drag:[[60,240],[580,240]]},{drag:[[60,280],[580,280]]}] :
+      [{ask:'Inspect the interrupted drawing'}]),async env=>{
+      const model=async()=>({url:env.SKYPILOT_BASE_URL+'/responses',model:'fixture',apiKey:env.SKYPILOT_API_KEY});
+      const session=new Session({model,execute:true,instructions:'',maxTurns:4,timeoutMs:16000,
+        trace:(event,detail)=>trace.push({event,...detail})},'Draw two horizontal lines');
+      const result=await session.run(signal,inner=>WindowWorld.forApps(new Apps(driver),'',[{app,title:name(pad)}],
+        {launch:false,auto:true},inner));
+      const events=pad.events.filter(e=>['down','up','dialog active'].includes(e));
+      await writeFile(join(dir,'focus-loss.json'),JSON.stringify({result,events,trace},null,2));
+      assert.equal(result.kind,'blocked');
+      assert.equal(events.filter(e=>e==='down').length,1);
+      assert.ok(events.includes('dialog active'));
+      assert.equal(result.metrics.unconfirmedDrags,1);
+      const inputs=trace.filter(e=>e.event==='step');
+      assert.equal(inputs.length,1);
+      assert.equal(inputs[0].cause,'focus lost');
+      assert.equal(inputs[0].delivery,'possibly partial');
+      assert.equal(inputs[0].returned,false);
+      assert.ok(!device.held?.(),'Button must be released after the interruption');
+      console.log('Real focus loss stopped a partial drag and cancelled its tail',events);
+    });
+  },'strokeFocus');
   await withPanel(async panel=>{
     driver.windows = async (...args) => (await list(...args)).filter(w=>w.pid===panel.pid);
     driver.call = async (tool,...args) => {

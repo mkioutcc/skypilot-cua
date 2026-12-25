@@ -131,7 +131,7 @@ function shape(next: BarMode) {
 }
 
 function showPill() {
-  const detail = steps.lastElementChild?.querySelector('code')?.textContent || (activeForeground ? text.front : text.back);
+  const detail = steps.querySelector('[data-state=pending] code')?.textContent || (activeForeground ? text.front : text.back);
   const summary = `${text[mood]} · ${detail}`;
   if (pillLabel.textContent !== summary) pillLabel.textContent = pillLabel.title = summary;
 }

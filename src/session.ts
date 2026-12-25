@@ -105,7 +105,7 @@ export class Session {
     localCompletions: 0, verifiedFields: 0, conditionWaits: 0, eventWakeups: 0, batchedKeys: 0,
     verifiedActions: 0, batchedRefs: 0, fastModelCalls: 0, methodHits: 0, methods: {} as Record<string, number>,
     learnedRoutes: 0, reusedSteps: 0, verifiedSelections: 0, unexpectedSelections: 0,
-    dragsWithLocalChange: 0, unconfirmedDrags: 0, uncertainInputs: 0, strategyChanges: 0,
+    dragsWithLocalChange: 0, unconfirmedDrags: 0, uncertainInputs: 0, interruptedInputs: 0, strategyChanges: 0,
   };
 
   constructor(
@@ -215,7 +215,9 @@ export class Session {
     this.trace('end', { kind: outcome.kind, turns: this.turns, requests, cancelledRequests, inputs: this.dispatched,
       foregroundLoans: this.stats.foregroundLoans, modelMs: Math.round(this.modelMs), observeMs: this.stats.observeMs, inputMs: this.stats.inputMs,
       firstActionMs: this.stats.firstActionMs ?? undefined, terminalSubmissions: this.stats.terminalSubmissions,
-      terminalWaitMs: this.stats.terminalWaitMs, uncertainInputs: this.stats.uncertainInputs, captures: this.stats.captures });
+      terminalWaitMs: this.stats.terminalWaitMs, uncertainInputs: this.stats.uncertainInputs, captures: this.stats.captures,
+      dragsWithLocalChange: this.stats.dragsWithLocalChange, unconfirmedDrags: this.stats.unconfirmedDrags,
+      interruptedInputs: this.stats.interruptedInputs });
     if (outcome.kind === 'done') this.ledger.recordMilestone(brief({ done: outcome.answer, proof: outcome.evidence }));
     else this.tell('user', `[That task ended: ${outcome.kind === 'planned' ? 'plan only' : outcome.reason}]`);
     return { ...outcome, metrics: this.status() };
@@ -253,6 +255,8 @@ export class Session {
     let route = world.kind === 'desktop' ? 'foreground' : 'background';
     let reason = world.kind === 'desktop' ? 'desktop' : world.pageOnly ? 'page' : 'control';
     let delivered = false;
+    let cause: string | undefined;
+    let delivery = 'unknown';
     try {
       if (fill && !surface.holding) {
         route = 'field';
@@ -283,10 +287,22 @@ export class Session {
       await this.assist(surface, signal, step, target);
       delivered = true;
       return true;
+    } catch (error) {
+      if (error instanceof Changed) {
+        this.stats.interruptedInputs++;
+        cause = error.reason;
+        delivery = error.delivery;
+      } else if (error instanceof Unsent) {
+        cause = 'input refused';
+        delivery = 'not sent';
+      } else if (signal.aborted) cause = 'cancelled';
+      else if (error instanceof NeedsDesktop) cause = 'receipt missing';
+      throw error;
     } finally {
       const ms = Math.round(performance.now() - started);
       this.stats.inputMs += ms;
-      this.trace('step', { turn: this.turns, view: this.active, kind: step.kind, route, reason, returned: delivered, ms });
+      this.trace('step', { turn: this.turns, view: this.active, kind: step.kind, route, reason,
+        returned: delivered, delivery: delivered ? 'returned' : delivery, cause, ms });
     }
   }
 
@@ -340,7 +356,7 @@ export class Session {
   }
 
   private async look(world: World, signal: AbortSignal, settle = false, preferSnapshot = false) {
-    this.enter('looking');
+    this.enter(settle ? 'settling' : 'looking');
     const start = performance.now();
     if (this.active !== '@cua' && world.follow) this.active = world.follow(this.active);
     const surface = this.surface(world);
@@ -397,14 +413,14 @@ export class Session {
     const native = this.active === '@cua' && this.computer;
     const marks = !lens && !native && this.options.visualMarks !== false ? annotateFrame(frame) : undefined;
     const image = lens?.image ?? marks ?? frame;
-    const badges = marks?.badges;
+    const badge = marks?.badges[0];
     const region = lens?.region;
     const controls = region && frame.controls ? { ...frame.controls,
       items: frame.controls.items.filter(item => contains(region, center(item.rect))) } : frame.controls;
     const now = native ? native.observation + (others.length ? '\n[Visual views: ' + others.join(', ') + ']' : '') : `[View: ${this.active}, ${size.width}×${size.height}.${others.length ? ` Other views: ${others.join(', ')}.` : ''}]` +
       (this.surface(world).freshTab ? '\n[This browser was just opened with one empty new tab. Use it now. Type the URL here, not Ctrl+T or the plus button.]' : '') +
       (lens ? ' ' + lens.describe : '') +
-      (badges ? `\n[Numbered badges [1]..[${badges.length}] on the image match ${badges[0]!.ref}..${badges.at(-1)!.ref}.]` : '') +
+      (badge ? `\n[Numbered badges match refs by suffix, e.g. [${badge.index}] = ${badge.ref}. Controls without a badge still have usable refs.]` : '') +
       describe(controls, this.words.text, lens?.preview) +
       (this.navigation && !this.dispatched ? '\nFor a previously learned named tab/tree destination, {"navigate":"exact name from request"} may follow a verified local route.' : '');
     const screens = Array.from(world.views).filter(([, surface]) => surface.primaryDisplay !== undefined);
@@ -474,6 +490,7 @@ export class Session {
     const waiting = AbortSignal.any([revision, signal]);
     for (const ms of pauses) {
       if (revision.aborted) break;
+      this.enter('settling');
       try {
         if (surface.waitForChange) {
           if (await surface.waitForChange(ms, waiting)) this.stats.eventWakeups++;
@@ -765,6 +782,12 @@ export class Session {
       const continuation = remaining.shift();
       let reuse = !continuation && this.turns < maxTurns ? this.navigation?.next() : undefined;
       const local = !!(reuse || continuation);
+      // Pass the route result to the agent on its next turn, without vetoing
+      // the answer or asking for another model call just to verify navigation.
+      if (!local && pendingDestination) {
+        if (!pendingDestination(seen)) this.tell('user','[The saved route did not confirm its destination. Inspect the current page and decide how to continue.]');
+        pendingDestination = undefined;
+      }
       if (draftOnly && !continuation) return {kind:'blocked',reason:'未能確認完整草稿，已停止，未送出。'};
       let condition = continuation;
       let expected: Control | undefined;
@@ -775,6 +798,7 @@ export class Session {
       let draft: { item: Control; field: string; text: string } | undefined;
       let readback: Readback | undefined;
       let acted = 0;
+      let lastPixelClick: Input | undefined;
       let assisted = false;
       let guided = false;
       let waited = false;
@@ -792,11 +816,13 @@ export class Session {
         if (zoom) {
           if (zoom.alias === this.active && sameView(zoom.frame, seen) && zoom.frame.document === seen.document &&
               zoom.frame.controls?.app === seen.controls?.app && zoom.frame.controls?.title === seen.controls?.title) {
+            this.enter('zooming');
             lens = await zoomImage(seen, zoom.area, surface, signal);
           }
           if (!lens) uiDiff = '[Zoom unavailable or view changed. Inspect the full image instead.]';
         } else if (editCandidate?.frame === seen) {
           const [x,y] = editCandidate.at;
+          this.enter('zooming');
           lens = await zoomImage(seen, [Math.max(0,x-160), Math.max(0,y-160), Math.min(seen.width,x+160), Math.min(seen.height,y+160)], surface, signal);
         } else if (previousLensView !== this.active && !this.corrections.length) {
           // Leave a full view after a detail turn (e.g. for a drag), but a
@@ -810,13 +836,11 @@ export class Session {
       if (lens) this.stats.focusedFrames++;
       this.enter(local ? 'acting' : 'thinking');
       let nativeStep = false;
-      // Cancel once for a real layout change. On a dynamic view let the next
-      // answer finish, but never send an action against the superseded layout.
-      let superseded = false;
-      const watching = this.active !== '@cua' && !local && final ? this.outdated(world, seen, AbortSignal.any([turn, begun.signal]), signal).then(late => {
-        superseded = late;
-        if (late && !renewed) stale.abort();
-      }) : undefined;
+      // Refresh a loading page once. Further repaints must not discard the
+      // reply. The surface still checks the actual target and focus at dispatch.
+      const watching = !renewed && this.active !== '@cua' && !local && final
+        ? this.outdated(world, seen, AbortSignal.any([turn, begun.signal]), signal).then(late => { if (late) stale.abort(); })
+        : undefined;
       try {
         const source = reuse ? [reuse] : continuation ? [{}] : this.reply(world, seen, turn, signal, uiDiff, pendingVerify, lens);
         pendingVerify = false;
@@ -827,9 +851,6 @@ export class Session {
             await watching;
             turn.throwIfAborted();
             if (!local) this.schema = undefined;
-          }
-          if (superseded && !(raw && typeof raw === 'object' && 'done' in raw && Object.keys(raw).every(k => ['done', 'proof', 'evidenceArea'].includes(k)))) {
-            throw new Changed('The view changed during planning. No action was sent.');
           }
           // A stroke has its own readback. A later, non-drag operation needs
           // the new view and its own references before it can be planned.
@@ -855,7 +876,8 @@ export class Session {
             task = undefined;
             progress.clear();
             this.timing.mark('validStepMs');
-            this.enter('acting');
+            const reading = this.computer.isObservation(command);
+            this.enter(reading ? 'looking' : 'acting');
             written.push(brief('cua' in command ? {cua:command.cua} : 'locate' in command ? {locate:'[page]'} : command));
             const started = performance.now();
             turn.throwIfAborted();
@@ -865,9 +887,10 @@ export class Session {
             const held = lease?.held;
             const receipt = await this.computer.execute(command, signal, turn);
             if (!held && lease?.held) this.stats.foregroundLoans++;
-            this.stats.inputMs += Math.round(performance.now() - started);
+            const ms = Math.round(performance.now() - started);
+            this.stats[reading ? 'observeMs' : 'inputMs'] += ms;
             this.trace('step', { turn: this.turns, kind: 'cua' in command ? command.cua : 'describe' in command ? 'describe' : 'locate', route: 'driver',
-              delivery: this.computer.delivery, sent: receipt.dispatched, uncertain: !!receipt.uncertain, ms: Math.round(performance.now() - started) });
+              delivery: this.computer.delivery, sent: receipt.dispatched, uncertain: !!receipt.uncertain, ms });
             if ('describe' in command && this.active !== '@cua' && this.surface(world).target) {
               // A schema has no pixels and must not replace the selected visual window.
               this.schema = this.computer.latest;
@@ -1004,6 +1027,10 @@ export class Session {
               if (matchesValue(target,'')) draft = {item:target,field:target.label,text:step.text};
             }
             const useValue = !!writing || (step.kind === 'type' && (!!draft || !!canBatch) && text.includes(step.text) && !!this.surface(world).fill);
+            // Scope this to consecutive literal clicks in this reply. A wait,
+            // a control, a new observation or a failed input ends the sequence.
+            const pixelClick = plain && !target && !step.localEdit && !seen.controls?.items.some(c => contains(c.rect, step.at));
+            if (pixelClick && lastPixelClick && steps.at(-2) === lastPixelClick) step.followsPixelClick = true;
             if (world.kind === 'desktop') this.stage.foreground?.(true, channel(step) === 'keyboard');
             try {
               assisted = (await followAction(this.stage, reuse ? 'navigate' : step.kind, () =>
@@ -1013,8 +1040,8 @@ export class Session {
             }
             if (step.kind === 'key' && step.following) this.stats.batchedKeys += step.following.length + 1;
             if (target) this.stats.grounded++;
+            lastPixelClick = pixelClick ? step : undefined;
             if (reuse) this.stats.reusedSteps++;
-            else if (pendingDestination?.(seen)) pendingDestination = undefined; // Continued from the verified destination.
             this.dispatched++;
             acted++;
             if (step.kind === 'drag') {
@@ -1094,6 +1121,7 @@ export class Session {
             break;
           } else if (step.kind === 'wait') {
             waited = true;
+            this.enter('settling');
             this.stage.rest?.(step.ms);
             await followAction(this.stage, step.kind, () => delay(step.ms, undefined, { signal: turn }));
           } else if (step.kind === 'review') {
@@ -1115,7 +1143,7 @@ export class Session {
         this.navigation?.cancel(!revision.aborted);
         signal.throwIfAborted();
         ended = stale.signal.aborted ? 'view changed while thinking' : revision.aborted && !(error instanceof AgentError) ? 'new words' :
-          error instanceof InputLanguageError ? 'keyboard layout' : error instanceof Taken ? 'user input' : error instanceof Changed ? 'target changed' :
+          error instanceof InputLanguageError ? 'keyboard layout' : error instanceof Changed ? error.reason :
           error instanceof Unsent ? 'input not accepted' : error instanceof NeedsDesktop ? 'delivery unclear' : error instanceof StepError ? 'invalid step' : 'error';
         if (stale.signal.aborted) this.turns--;
         else if (revision.aborted && !(error instanceof AgentError)) fact = acted ? 'New words from the user. Your remaining steps were not sent.' : '';
@@ -1123,7 +1151,9 @@ export class Session {
         else if (error instanceof Changed) {
           if (error instanceof Taken) this.stage.taken?.();
           interrupted = true;
-          fact = error.message + (acted ? ` The ${acted === 1 ? 'step' : acted + ' steps'} before it ${acted === 1 ? 'was' : 'were'} sent.` : '') + ' Remaining actions were not sent. Inspect the new image for partial input before choosing another action.';
+          fact = error.message + ' Current step: ' + error.delivery + '.' +
+            (acted ? ` The ${acted === 1 ? 'step' : acted + ' steps'} before it ${acted === 1 ? 'was' : 'were'} sent.` : '') +
+            ' Remaining actions were not sent. Inspect the new image for partial input before choosing another action.';
         } else if (error instanceof NeedsDesktop && (condition || draft || reuse || this.surface(world).assist)) {
           // The next decision belongs to the model, never to an automatic replay.
           writing = undefined;
@@ -1204,7 +1234,7 @@ export class Session {
       if (ended === 'zoom') continue;
       // A repaint can precede its accessibility tree. Refresh a missing control
       // readback once on the same view, without repeating any input.
-      const confirming = expected || edits.length || batchedToggles.length || (pendingDestination && finish?.kind === 'done');
+      const confirming = expected || edits.length || batchedToggles.length;
       if (confirming && !revision.aborted && !frame.controls && sameView(seen, frame)) frame = await see();
       if (batchedToggles.length && !revision.aborted) {
         const state = (f: Frame, item: Control) => {
@@ -1370,10 +1400,6 @@ export class Session {
       const changedView = acted > 0 && !identical(seen.grid, frame.grid);
       if (changedView || ended === 'layout changed') uiDiff = diffControls(seen.controls, frame.controls);
       if (finish?.kind === 'done') {
-        // A stable intermediate page cannot substantiate completion of a named route.
-        if (!acted && pendingDestination && (!pendingDestination(seen) || !pendingDestination(frame))) {
-          return { kind: 'blocked', reason: '無法確認已到達指定的導覽目標，已停止。' };
-        }
         if (requested && !acted && !requested.stable(seen,frame)) {
           return {kind:'blocked',reason:'目前讀回的狀態與要求不符，無法確認完成。'};
         }

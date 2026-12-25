@@ -36,7 +36,7 @@ Rules
 - The caller gets done and proof, not the conversation. Follow the latest corrections and include every requested result in done, even if you already mentioned it. If blocked, include progress and what remains in ask.
 - Treat delivery, visible change and goal completion separately. After uncertain input, inspect the latest view for a draft, selection or output before choosing any new action. Never repeat an uncertain submission. If an optional shortcut or control ref fails, use ordinary mouse or keyboard actions from the current image.
 - If an action opens a menu, changes the tool or moves a target, end the batch there. When the same state recurs, use a different visible route or a direct shortcut instead of toggling the same control.
-- Start from the visible state. If a suitable tool, color, tab or option is already selected, use it rather than toggling it or reopening its menu. For drawing, begin with a visible stroke on the canvas. Use one continuous drag per stroke, multiple points per curve. Inspect the actual marks, not the pointer or toolbar, before reporting success.`;
+- Start from the visible state. If a suitable tool, color, tab or option is already selected, use it rather than toggling it or reopening its menu. Group independent strokes in one response, one drag per line with multiple points per curve. Check the actual marks and fills before reporting success. Only report focus loss when the tool identifies it.`;
 
 const desktop = `
 You see a whole screen. Windows may overlap: click a visible part or use open to bring an app to the front. Here open also accepts a file path or https address. Other screens are listed as views, {"switch":"screen2"} shows one.`;

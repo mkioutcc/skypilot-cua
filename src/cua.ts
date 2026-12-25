@@ -283,9 +283,9 @@ export class LiveWindow implements Surface {
   }
   private pixels(step: Input) {
     const at = 'at' in step ? step.at : undefined;
-    // Chromium exposes a full-page Document with set_value even over a canvas.
-    // Only a concrete control at the point is evidence for background delivery.
-    return !!this.seen && !!at && !this.seen.controls?.items.some(item => contains(item.rect, at));
+    // A list row can accept its UIA token yet ignore a background pointer
+    // message. Keep literal coordinates on their original pixel route.
+    return !!this.seen && !!at && !this.seen.controls?.items.some(item => item.role !== 'ListItem' && contains(item.rect, at));
   }
   private physical(step?: Input, control?: Control) {
     if (this.input) return this.input === 'physical';
@@ -369,22 +369,22 @@ export class LiveWindow implements Surface {
           // Let the driver report an intervening dialog instead of forcing the
           // old window back into selection while a menu covers its controls.
           const frame = await this.capture(step && this.current ? {} : { window: target }, signal);
-          if (frame.window !== target) throw new Changed('Another window opened.');
+          if (frame.window !== target) throw new Changed('Another window opened.', 'window changed');
           if (step?.kind === 'type' && control && editOf(control)?.matches('')) {
             const map = this.project(frame, await this.tree(signal));
             const field = unique(map, control.label, 'Edit');
             if (!field || !editOf(field)?.matches('') || map?.title !== this.seen?.controls?.title || !sameControl(control, field)) {
-              throw new Changed('The empty field changed before typing. No text was sent.');
+              throw new Changed('The empty field changed before typing. No text was sent.', 'control changed');
             }
           }
           if (step?.kind === 'click' && (control?.toggle || step.localEdit)) {
             const map = this.project(frame, await this.tree(signal));
-            if (!map || !this.seen || map.title !== this.seen.controls?.title) throw new Changed('The window changed while coming to the front.');
+            if (!map || !this.seen || map.title !== this.seen.controls?.title) throw new Changed('The target window could not be verified.', 'window changed');
             if (control) {
               const match = toggleAt(map, step.at);
-              if (!match || toggleKey(match) !== toggleKey(control)) throw new Changed('The toggle changed while coming to the front.');
+              if (!match || toggleKey(match) !== toggleKey(control)) throw new Changed('The toggle changed before input.', 'control changed');
             } else if (!pixelArea(map, step.at) || changedCells(this.seen.grid, frame.grid, {at:step.at, reach:2}, 3)) {
-              throw new Changed('The edit area changed while coming to the front.');
+              throw new Changed('The edit area changed before input.', 'target pixels changed');
             }
           }
           if (!step) this.seen = frame;
@@ -834,7 +834,7 @@ export class LiveWindow implements Surface {
             binding = this.matchLiveControl(seen, now, tree, bound);
           }
         }
-        if (!binding) throw new Changed('The control moved or changed. No input went to it.');
+        if (!binding) throw new Changed('The control moved or changed. No input went to it.', 'control changed');
         const { map, match } = binding;
         if (step.kind === 'click' && !step.hold.length) {
           if (bound.toggle && (toggleAt(map, step.at) !== match || this.useElement(match) !== this.useElement(bound))) {
@@ -845,9 +845,9 @@ export class LiveWindow implements Surface {
       }
       checkRoute?.();
       if (checkRoute && (!now.grid.columns || !identical(now.grid, seen.grid))) throw new Changed('The learned view changed before input.');
-      if (!sameView(seen, now)) throw new Changed('A different window or layout appeared.');
+      if (!sameView(seen, now)) throw new Changed('A different window or layout appeared.', 'window changed');
       const at = step.kind === 'drag' ? step.path[0] : 'at' in step ? step.at : undefined;
-      if (at && i === 0 && now.view !== seen.view && targetMoved(seen.grid, now.grid, at)) throw new Changed('The screen changed at the target.');
+      if (at && i === 0 && now.view !== seen.view && targetMoved(seen.grid, now.grid, at, step)) throw new Changed('The screen changed at the target.', 'target pixels changed');
       try {
         // Steering discards the tail, but must drain an already submitted receipt before
         // re-observing. A hard stop or deadline still cancels the in-flight call.

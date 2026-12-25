@@ -2,6 +2,13 @@
 
 Windows-first desktop voice and visual agent (`skypilot-cua` on npm) with CLI and MCP server interfaces.
 
+## Agent 與工具的分工
+
+- 效能優先。使用目前正式發布的版本作為比較基準，記錄版本與實測數據。修改前後用相同工作負載比較端到端耗時、模型請求次數和實際完成的操作。
+- 由 agent 自行選擇與呼叫 Cua 工具，決定下一步、何時重新觀察、何時詢問使用者，以及何時完成。SkyPilot 負責輔助執行，提供畫面、工具回執與必要的診斷資訊。
+- 優先沿用 Cua 的能力，保持工具層簡單且跨應用程式通用。不要根據畫面變動、繪圖幾何、像素或驗收推測，自行攔截工具呼叫、拆散正常批次、強制重試或停止 agent。不要為單一應用程式加入特例。
+- 保留既有的焦點、遮擋、使用者接管與停止操作保護。輸入可能已送達時不要自動重送。把實際發生的狀況回報給 agent，不要把一次輸入中斷當成整個任務失敗。
+
 ## Build and test
 
 - Edit sources under `src/` and compile to `dist/` with `npm run build`. `dist/` is gitignored and regenerated on `npm test`, `prepare`, and `prepublishOnly`.

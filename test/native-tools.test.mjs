@@ -91,6 +91,18 @@ test('uncertain typing re-observes the exact window once without a second model 
   });
 });
 
+test('a native batch delivers independent clicks together in the requested order',async()=>{
+  const signal=AbortSignal.timeout(3000), calls=[];
+  const steps=[{click:{x:120,y:45}},{click:{x:52,y:90}}];
+  const computer=new Computer({},{
+    tools:async()=>windowTools,
+    call:async(name,args)=>{calls.push([name,args.steps]);return {content:[],structuredContent:{ok:true,executed:2}};}
+  });
+  await computer.start(signal);
+  await computer.execute({cua:'run_steps',args:{pid:12,window_id:34,steps}},signal,signal);
+  assert.deepEqual(calls,[['run_steps',steps]]);
+});
+
 test('native click receipts need a post-action observation, including clicks inside a batch',async()=>{
   const signal=AbortSignal.timeout(2000), calls=[];
   let reply={ok:true,executed:1};

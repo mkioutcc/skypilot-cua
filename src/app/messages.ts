@@ -1,10 +1,11 @@
 import type { Point } from '../contract.js';
 import type { Hold } from '../lease.js';
 import type { Preferences } from '../preferences.js';
+import type { Phase } from '../world.js';
 
 export type Look = { background: string; text: string };
 export type BarMode = 'expanded' | 'compact' | 'pill' | 'hidden';
-export type Mood = 'idle' | 'listening' | 'thinking' | 'acting' | 'paused' | 'reviewing' | 'typing' | 'pointing' | 'waiting' | 'taken';
+export type Mood = Exclude<Phase, 'starting' | 'closing'> | 'idle' | 'preparing' | 'typing' | 'pointing' | 'waiting' | 'taken';
 export type Microphone = { state: 'off' } | { state: 'starting' } | { state: 'on' } | { state: 'downloading'; share: number } | { state: 'failed'; reason: 'denied' | 'missing' | 'download' | 'engine' };
 
 export type ToBar =

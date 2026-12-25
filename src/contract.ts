@@ -23,7 +23,8 @@ export type Modifier = 'ctrl' | 'shift' | 'alt' | 'meta';
 export type Chord = { hold: Modifier[]; key: string };
 
 export type Input =
-  | { kind: 'click'; at: Point; hold: Modifier[]; localEdit?: boolean }
+  // Only the session can mark a continuation. It is not a model argument.
+  | { kind: 'click'; at: Point; hold: Modifier[]; localEdit?: boolean; followsPixelClick?: boolean }
   | { kind: 'double_click' | 'right_click' | 'hover'; at: Point; hold: Modifier[] }
   | { kind: 'drag'; path: [Point, Point, ...Point[]]; hold: Modifier[] }
   | { kind: 'scroll'; at: Point; direction: 'up' | 'down' | 'left' | 'right'; amount: number }

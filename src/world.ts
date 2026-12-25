@@ -4,9 +4,22 @@ import type { Query, TerminalResult } from './terminal.js';
 import type { NavigationMap } from './navigation.js';
 import type { Frame, Grid, Observation } from './view.js';
 
-/** The view no longer matches what the model saw, so the step was not sent. */
-export class Changed extends Error {}
-export class Taken extends Changed {}
+/** Safe for traces. Never derive these values from exception text or screen contents. */
+type Interruption = 'target changed' | 'window changed' | 'window moved' | 'target covered'
+  | 'target pixels changed' | 'control changed' | 'view unavailable' | 'focus lost' | 'user input' | 'lease expired';
+export type Delivery = 'not sent' | 'possibly partial' | 'unknown';
+
+/** A guard can stop a gesture before dispatch or partway through it. */
+export class Changed extends Error {
+  constructor(message: string, readonly reason: Interruption = 'target changed', public delivery: Delivery = 'not sent') {
+    super(message);
+  }
+}
+export class Taken extends Changed {
+  constructor(message: string, reason: Interruption = 'user input', delivery: Delivery = 'unknown') {
+    super(message, reason, delivery);
+  }
+}
 
 /** Missing view or uncertain delivery: never retry the last input on this signal. */
 export class NeedsDesktop extends Error {}
@@ -79,7 +92,7 @@ export interface World {
   close(): Promise<void>;
 }
 
-export type Phase = 'starting' | 'looking' | 'thinking' | 'acting' | 'listening' | 'reviewing' | 'paused' | 'closing';
+export type Phase = 'starting' | 'looking' | 'zooming' | 'settling' | 'thinking' | 'acting' | 'listening' | 'reviewing' | 'paused' | 'closing';
 
 /** Where the user follows along. */
 export interface Stage {

@@ -63,6 +63,9 @@ export class Hand {
   pace: Pace = 'balanced';
   /** A temporary foreground loan must not type or press in a different app. */
   private target?: number;
+  private issued = 0;
+  /** Count potentially effective inputs. A glide alone cannot have applied a click. */
+  get inputs() { return this.issued; }
 
   async scoped<T>(window: number, work: () => Promise<T>) {
     this.target = window;
@@ -79,7 +82,7 @@ export class Hand {
   get cursor() { return this.device.cursor(); }
 
   private checkFocus() {
-    if (this.target && this.device.focus() !== this.target) throw new Taken('The target lost focus. Check any input already sent.');
+    if (this.target && this.device.focus() !== this.target) throw new Taken('The target lost focus. Check any input already sent.', 'focus lost');
   }
 
   constructor(private readonly device: Device, private readonly paused: (paused: boolean, taken: boolean) => void = () => {}, trace?: Trace) {
@@ -152,7 +155,7 @@ export class Hand {
         if (current !== front && !own?.(current)) {
           // Before a loan, a change between unrelated windows only changes
           // where focus must be returned. Never follow a desktop pixel target.
-          if (!borrowing || window === front || current === window) throw new Taken('The user switched windows before input.');
+          if (!borrowing || window === front || current === window) throw new Taken('The foreground window changed before input.', 'focus lost', 'not sent');
           front = current;
           until = now + inputQuiet;
         }
@@ -167,14 +170,14 @@ export class Hand {
           this.paused(true, taken);
         }
         // Asking the model again changes nothing while the user is still at work.
-        if (!borrowing && now - start >= waitLimit) throw new Taken('The user is still busy. No input was sent.');
+        if (!borrowing && now - start >= waitLimit) throw new Taken('The user is still busy. No input was sent.', 'user input', 'not sent');
         if (now >= until && now - start >= 150) break;
         await delay(waiting ? 50 : 25, undefined, { signal });
         pressed = this.device.pressed();
         if (pressed) until = performance.now() + inputQuiet;
       }
-      if (taken) throw new Taken('The user interacted with the target. Inspect it again before input.');
-      if (window && pid && this.device.owns && !this.device.owns(window, pid)) throw new Taken('The target window changed.');
+      if (taken) throw new Taken('The user interacted with the target. Inspect it again before input.', 'user input', 'not sent');
+      if (window && pid && this.device.owns && !this.device.owns(window, pid)) throw new Taken('The target window changed.', 'window changed', 'not sent');
       return waiting;
     } finally {
       if (waiting) this.paused(false, taken);
@@ -226,6 +229,7 @@ export class Hand {
   private press(button: Button) {
     this.checkFocus();
     this.heldButtons.add(button);
+    this.issued++;
     this.device.button(button, true);
     this.sent();
   }
@@ -240,6 +244,7 @@ export class Hand {
     this.checkFocus();
     if (key === 'escape') this.escapeAt = performance.now();
     this.heldKeys.add(key);
+    this.issued++;
     this.device.key(key, true, layout);
     this.sent();
   }
@@ -277,12 +282,15 @@ export class Hand {
     this.device.pressed();
   }
 
-  async click(at: Point, signal: AbortSignal, { button = 'left', count = 1, hold = [] }: { button?: Button; count?: 1 | 2; hold?: Modifier[] } = {}) {
+  async click(at: Point, signal: AbortSignal, { button = 'left', count = 1, hold = [], check }: {
+    button?: Button; count?: 1 | 2; hold?: Modifier[]; check?: (point: Point) => void;
+  } = {}) {
     await this.glide(at, signal);
     await this.holding(hold, async () => {
       for (let i = 0; i < count; i++) {
         if (i) await delay(60, undefined, { signal });
         await this.guard(signal);
+        check?.(at);
         this.press(button);
         await delay(24);
         this.lift(button);
@@ -319,7 +327,7 @@ export class Hand {
         for (let i = 0; i < pieces;) {
           await this.guard(signal);
           this.checkFocus();
-          if (this.focus() !== front) throw new Taken('Focus changed during the drag. Check the partial result.');
+          if (this.focus() !== front) throw new Taken('Focus changed during the drag. Check the partial result.', 'focus lost', 'possibly partial');
           const due = 1 + Math.round((performance.now() - startTime) / 8);
           i = Math.min(pieces, i + 2, Math.max(i + 1, due));
           const next: Point = [Math.round(from[0] + (to[0] - from[0]) * i / pieces), Math.round(from[1] + (to[1] - from[1]) * i / pieces)];
@@ -342,6 +350,7 @@ export class Hand {
     for (let i = 0; i < amount; i++) {
       await this.guard(signal);
       this.checkFocus();
+      this.issued++;
       this.device.wheel(sign * 120, direction === 'left' || direction === 'right');
       this.sent();
       await delay(14, undefined, { signal });
@@ -372,7 +381,7 @@ export class Hand {
   prepareEnglish(window = this.target ?? this.focus()) {
     if (!this.device.keyboard) return;
     this.checkKeyboard();
-    if (window !== this.focus()) throw new Taken('The target lost keyboard focus before input.');
+    if (window !== this.focus()) throw new Taken('The target lost keyboard focus before input.', 'focus lost', 'not sent');
     const keyboard = this.device.keyboard(window);
     if (!keyboard) throw new InputLanguageError('無法確認本機鍵盤焦點，已停止輸入。請先選取目標視窗。');
     const layout = this.language.english(keyboard);
@@ -404,9 +413,10 @@ export class Hand {
         for (let i = 0; i < letters.length; i += chunk) {
           signal.throwIfAborted();
           // A moving mouse does no harm to typing. Another window in front does.
-          if (this.device.focus() !== focus) throw new Taken('Another window took the keyboard while text was typed. Part of the text may have arrived.');
+          if (this.device.focus() !== focus) throw new Taken('Another window took the keyboard while text was typed. Part of the text may have arrived.', 'focus lost');
           if (this.interrupted) throw new Taken('Keyboard activity interrupted typing. Check the partial text.');
           this.checkFocus();
+          this.issued++;
           this.device.text(letters.slice(i, i + chunk).join(''));
           this.sent();
           await delay(gap, undefined, { signal });

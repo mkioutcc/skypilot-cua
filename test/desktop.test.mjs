@@ -1,11 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { DesktopWorld, screenFor } from '../dist/desktop.js';
+import { Session } from '../dist/session.js';
+import { stream, withRouter } from './router.mjs';
 
 /** A desktop whose windows are numbers. */
 function desk({ front = 1, admin = [] } = {}) {
   const d = { front, light: 0, sent: [], raised: [], touched: false };
-  const grid = () => ({ columns: 100, rows: 75, light: new Uint8Array(7500).fill(d.light) });
+  const grid = () => ({ columns: 100, rows: 75, light: d.pixels?.slice() ?? new Uint8Array(7500).fill(d.light) });
   d.hand = { get touched() { return d.touched; }, own() {}, yield: async () => { d.touched = d.busy ?? d.touched; return Boolean(d.busy); } };
   for (const name of ['click', 'type', 'key', 'drag', 'scroll', 'hover']) d.hand[name] = async (...args) => { d.sent.push([name, args[0]]); d.effect?.(); };
   const area = { x: 0, y: 0, width: 800, height: 600 };
@@ -83,6 +85,32 @@ test('a user who moved the mouse or confirmed a prompt does not cancel the comma
   d.busy = true;
   await d.view.perform(enter, signal);
   assert.deepEqual(d.sent.map(s => s[0]), ['type', 'key']);
+});
+
+test('adjacent clicks survive their own repaint without carrying permission to a different target, window or turn', async () => {
+  for (const change of ['adjacent','target','layout','focus','first','wait']) {
+    const d = desk();
+    const repaint = () => {
+      d.pixels = new Uint8Array(7500);
+      for (let y=9;y<=15;y++) d.pixels.fill(200,y*100+9,y*100+12);
+      if (change==='target') d.pixels[12*100+12] = 200;
+      if (change==='layout') d.pixels.fill(200,3000);
+    };
+    d.effect = repaint;
+    d.hand.yield = async () => { if (change==='focus' && d.sent.length) d.front=2; };
+    const second = {click:[100,100],followsPixelClick:true}; // a model cannot opt in
+    await withRouter((res,n) => {
+      if (n>1) return stream(res,[{ask:'Inspect'}]);
+      if (change==='first') { repaint(); return stream(res,[second]); }
+      return stream(res,[{click:[84,100]},...(change==='wait'?[{wait:1}]:[]),second]);
+    },async env => {
+      const session = new Session({model:async()=>({url:env.SKYPILOT_BASE_URL+'/responses',model:'fixture',apiKey:env.SKYPILOT_API_KEY}),
+        execute:true,instructions:'',maxTurns:3,timeoutMs:5000},'Select adjacent tiles');
+      const result = await session.run(signal,async()=>d.world);
+      assert.equal(result.metrics.interruptedInputs,change==='adjacent'?0:1,change);
+      assert.deepEqual(d.sent.map(([,p])=>p),change==='first'?[]:change==='adjacent'?[[84,100],[100,100]]:[[84,100]],change);
+    });
+  }
 });
 
 test('keys never go to a window the user switched to, but follow a window the steps opened', async () => {
