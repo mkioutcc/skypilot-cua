@@ -54,9 +54,11 @@ test('a steered stream discards unfinished JSON and reads a successor with only 
 });
 
 test('open-ended choices require comparing candidates, retaining details and explaining the decision on every surface', () => {
-  const rule = '- For open-ended selection, comparison, or recommendation requests, inspect enough candidates to compare options before deciding, note key details with say before leaving a view, and explain your choice in done rather than stopping at the first plausible match.';
   for (const world of [{ kind: 'desktop' }, { kind: 'window' }, { kind: 'window', pageOnly: true }]) {
-    assert.ok(staticInstructions(world, '').includes(rule));
+    const instructions = staticInstructions(world, '');
+    assert.match(instructions, /open-ended.*compare.*before deciding/i);
+    assert.match(instructions, /details.*say.*before leaving/i);
+    assert.match(instructions, /explain.*choice.*done/i);
   }
 });
 

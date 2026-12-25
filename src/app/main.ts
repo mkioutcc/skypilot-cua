@@ -36,7 +36,8 @@ process.on('uncaughtException', log);
 process.on('unhandledRejection', log);
 
 const fromBar = z.discriminatedUnion('type', [
-  z.object({ type: z.enum(['ready', 'stop', 'leave', 'settings', 'clear', 'proceed', 'fold', 'unfold', 'new-chat', 'ptt-flushed']) }),
+  z.object({ type: z.enum(['ready', 'stop', 'leave', 'settings', 'clear', 'proceed', 'fold', 'unfold', 'new-chat']) }),
+  z.object({ type: z.literal('ptt-flushed'), id: z.int().positive() }),
   z.object({ type: z.literal('submit'), text: z.string().trim().min(1).max(8000) }),
   z.object({ type: z.literal('review'), go: z.boolean() }),
   z.object({ type: z.literal('mic'), on: z.boolean() }),
@@ -123,8 +124,10 @@ async function begin(background: boolean) {
   };
   const onPttDown = (vks: readonly KeySpec[]) => {
     if (pttTimer) return;
-    if (!bar.visible) bar.show(false, 'compact', true);
-    else bar.promote();
+    if (!bar.isSuspended) {
+      if (!bar.visible) bar.show(false, 'compact');
+      else bar.promote();
+    }
     voice.startPtt();
     pttTimer = setInterval(() => { if (!keysDown(vks)) endPtt(); }, 25);
   };
@@ -250,7 +253,7 @@ async function begin(background: boolean) {
         case 'proceed': conductor.proceed(); break;
         case 'review': conductor.answerReview(message.go); break;
         case 'mic': if (message.on) voice.start(); else voice.stop(); break;
-        case 'ptt-flushed': voice.flushedAudio(); break;
+        case 'ptt-flushed': voice.flushedAudio(message.id); break;
         case 'mic-failed': voice.fail(message.reason); break;
         case 'standby':
           if (bar.generation === message.generation && !conductor.busy && !voice.listening && preferences.autoHide) {

@@ -1081,6 +1081,30 @@ test('a first-time user sets up the model in the settings and the next request u
 
 const speech = process.env.SKYPILOT_TEST_SPEECH ?? join(homedir(), '.skypilot', 'speech', 'paraformer-zh-en');
 const wav = resolve(process.env.SKYPILOT_TEST_WAV ?? '.audit/say0.wav');
+test('PTT leaves Settings in front and restores the expanded bar only after Settings closes',
+  { ...options, skip: options.skip || (!existsSync(speech) && 'Needs the speech model.') }, async () => {
+    const { device } = await import('../dist/win32.js');
+    await withApp(() => assert.fail('No speech was provided.'), async ({ env, dir, bar, evaluate, capture }) => {
+      await mkdir(join(dir, 'speech'));
+      await symlink(speech, join(dir, 'speech', 'paraformer-zh-en'), 'junction');
+      await invoke(['app'], env);
+      await bar("document.querySelector('#settings').click()");
+      await until(async () => (await evaluate('settings', 'document.hasFocus()'))[0], 'Settings focus');
+      device.key('f24', true);
+      try {
+        await until(async () => await bar("document.querySelector('#mic').dataset.state === 'on'"), 'PTT capture');
+        assert.equal(ownWindow(env.pid)?.visible, false);
+        assert.equal((await evaluate('settings', 'document.hasFocus()'))[0], true);
+        await capture('settings', 'ptt-settings.png');
+      } finally { device.key('f24', false); }
+      await until(async () => await bar("document.querySelector('#mic').dataset.state === 'off'"), 'PTT release');
+      assert.equal(ownWindow(env.pid)?.visible, false);
+      await evaluate('settings', 'window.close()').catch(() => {});
+      await until(async () => ownWindow(env.pid)?.visible, 'the restored bar');
+      assert.equal(await bar("document.querySelector('#new-chat').checkVisibility()"), true);
+    }, { settings: { pushToTalk: 'F24' }, switches: ['--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream'] });
+  });
+
 test('global PTT wakes without focus and sends one request only after release', { ...options, skip: options.skip || (!(existsSync(speech) && existsSync(wav)) && 'Needs the speech model and a recording.') }, async () => {
   const { device } = await import('../dist/win32.js');
   await withApp(res => stream(res, [{ done: '聽到了。', proof: '已收到語音指令' }]), async ({ env, requests, dir, bar, capture }) => {

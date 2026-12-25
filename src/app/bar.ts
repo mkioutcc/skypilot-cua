@@ -215,9 +215,11 @@ async function listen() {
     const context = new AudioContext({ sampleRate: 16000 });
     await context.audioWorklet.addModule(new URL('worklet.js', import.meta.url));
     const collector = new AudioWorkletNode(context, 'collector', { numberOfOutputs: 0 });
-    let flushed: (() => void) | undefined;
+    // Worklet replies arrive in order, even if the next press has already started.
+    const flushes: { id: number; finish: () => void }[] = [];
     collector.port.onmessage = ({ data }: MessageEvent<Float32Array | { type: 'flushed' }>) => {
-      if (!(data instanceof Float32Array)) return flushed?.();
+      if (!(data instanceof Float32Array)) return flushes.shift()?.finish();
+      if (flushes.length && flushes[0]?.id !== captureId) return;
       let power = 0;
       for (const value of data) power += value * value;
       document.documentElement.style.setProperty('--level', Math.min(1, Math.sqrt(power / data.length) * 9).toFixed(2));
@@ -228,9 +230,9 @@ async function listen() {
     // Unplugging the headset ends the track.
     track?.addEventListener('ended', () => sky.send({ type: 'mic-failed', reason: 'missing' }));
     return {
-      flush: () => new Promise<void>(resolve => {
+      flush: (id: number) => new Promise<void>(resolve => {
         const timer = setTimeout(resolve, 150);
-        flushed = () => { clearTimeout(timer); resolve(); };
+        flushes.push({ id, finish: () => { clearTimeout(timer); resolve(); } });
         collector.port.postMessage({ type: 'flush' });
       }),
       stop() {
@@ -247,8 +249,10 @@ async function listen() {
   }
 }
 
+let captureId = 0;
 let micState: Microphone['state'] = 'off';
 async function showMic(mic: Microphone, keepOpen: boolean) {
+  if (mic.state === 'on') captureId = mic.id;
   micState = mic.state;
   openMic = keepOpen;
   card.dataset.mic = mic.state === 'on' ? mic.mode : mic.state;
@@ -256,13 +260,12 @@ async function showMic(mic: Microphone, keepOpen: boolean) {
   labelMic();
   if (mic.state === 'flushing') {
     showMood();
-    await sound?.flush();
-    if (micState !== 'flushing') return;
-    if (!openMic) {
+    await sound?.flush(mic.id);
+    if (!openMic && captureId === mic.id) {
       sound?.stop();
       sound = undefined;
     }
-    sky.send({ type: 'ptt-flushed' });
+    sky.send({ type: 'ptt-flushed', id: mic.id });
     return;
   }
   if (mic.state !== 'on') {

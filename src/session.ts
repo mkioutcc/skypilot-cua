@@ -2,7 +2,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
 import { AgentError, brief, isGuidance, isInput, parseStep, StepError, type Input, type Point, type Step } from './contract.js';
 import { Computer, computerAction, type ComputerHints } from './computer.js';
-import { modelSocket, RelayError, steerCapability, think, type Message, type RelayConfig } from './model.js';
+import { modelSocket, RelayError, steerCapability, SteeredInterruptedError, think, type Message, type RelayConfig } from './model.js';
 import { parseFlow, parseReadback, readNumber, resolveCondition, selected, type Condition, type Readback } from './flow.js';
 import { center, contains, describe, diffControls, fieldPurpose, matchesValue, ground, pixelArea, sameControl, sanitizeLabel, toggleAt, toggleState, unique, type Control } from './controls.js';
 import { localIntent, pageHint, queryHint, toggleHint, type Intent } from './intent.js';
@@ -81,6 +81,7 @@ export class Session {
   private readonly pendingSteers: string[] = [];
   private steerPhase: 'idle' | 'pre-request' | 'thinking' | 'acting' = 'idle';
   private liveSteer?: Promise<void>;
+  private liveSteerReset = false;
   private readonly ledger: ConversationLedger;
   private rules = '';
   private readonly stage: Stage;
@@ -154,6 +155,7 @@ export class Session {
     const text = batch.join('\n');
     const outcome = await this.socket.steer(text);
     if (outcome === 'accepted') {
+      this.liveSteerReset = true;
       this.pendingSteers.splice(0, batch.length);
       this.tell('user', text);
     }
@@ -499,6 +501,7 @@ export class Session {
         }
       } catch (error) {
         signal.throwIfAborted();
+        if (error instanceof SteeredInterruptedError) throw error;
         verdict = undefined;
         if (error instanceof RelayError && (error.status === 400 || error.status === 404)) {
           this.model = { ...this.model, fastModel: undefined };
@@ -658,6 +661,7 @@ export class Session {
     let pendingDestination: ((frame: Frame) => boolean) | undefined;
     const filled: Extract<Condition, { field: string }>[] = [];
     let confused = 0;
+    let steeredRetries = 0;
     let unsettled = 0;
     let chatty = 0;
     let renewed = false;
@@ -757,26 +761,29 @@ export class Session {
       if (direct) requested = task;
       this.stats.uiaMs += Math.round(performance.now() - start);
     }
+    const resetCompletion = (priorSpeech: number) => {
+      this.liveSteerReset = false;
+      progress.clear();
+      pendingDrag = undefined;
+      still = unsupportedClaims = chatty = unsettled = 0;
+      said.splice(0, priorSpeech);
+      remaining = [];
+      task = requested = undefined;
+    };
     while (true) {
       signal.throwIfAborted();
+      if (this.liveSteerReset || this.pendingSteers.length) resetCompletion(said.length);
       if (this.pendingSteers.length) {
         uiDiff = '';
         pendingVerify = false;
         inspected.clear();
         recovered = false;
         this.navigation?.cancel(false);
-        progress.clear();
-        pendingDrag = undefined;
-        still = unsupportedClaims = chatty = unsettled = 0;
-        said.length = 0;
         plan.length = 0;
         unconfirmed = [];
         editCandidate = undefined;
         pendingZoom = undefined;
         previousLensView = undefined;
-        remaining = [];
-        task = undefined;
-        requested = undefined;
         draftOnly = false;
         fromMemory = false;
         selectedPage = undefined;
@@ -815,6 +822,7 @@ export class Session {
       let changedDrags = 0;
       let interrupted = false;
       let uncertainDelivery = false;
+      const preTurnSaid = said.length;
       const written: string[] = [];
       const steps: Step[] = [];
       const continuation = remaining.shift();
@@ -1174,7 +1182,7 @@ export class Session {
           }
           if (!reuse) this.enter('thinking');
         }
-        confused = 0;
+        confused = steeredRetries = 0;
       } catch (error) {
         remaining = [];
         task = undefined;
@@ -1184,6 +1192,12 @@ export class Session {
         ended = stale.signal.aborted ? 'view changed while thinking' : revision.aborted && !(error instanceof AgentError) ? 'new words' :
           error instanceof InputLanguageError ? 'keyboard layout' : error instanceof Changed ? error.reason :
           error instanceof Unsent ? 'input not accepted' : error instanceof NeedsDesktop ? 'delivery unclear' : error instanceof StepError ? 'invalid step' : 'error';
+        if (error instanceof SteeredInterruptedError) {
+          if (++steeredRetries > 2) throw new AgentError(error.message);
+          this.turns--;
+          ended = 'steered reply interrupted';
+          continue;
+        }
         if (stale.signal.aborted) this.turns--;
         else if (revision.aborted && !(error instanceof AgentError)) {
           if (this.steerPhase === 'pre-request') this.turns--;
@@ -1220,6 +1234,7 @@ export class Session {
         // An accepted correction must precede the successor's output in the ledger.
         if (this.liveSteer) await this.liveSteer;
         this.liveSteer = undefined;
+        if (this.liveSteerReset) resetCompletion(preTurnSaid);
         const timing = local ? undefined : this.timing.samples.at(-1);
         this.trace('turn', { turn: this.turns, view: initialView, local, steps: steps.length, inputs: acted, ended,
           firstTextMs: timing?.firstTextMs, validStepMs: timing?.validStepMs, ms: Math.round(performance.now() - began) });

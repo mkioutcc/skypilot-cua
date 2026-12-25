@@ -51,4 +51,4 @@ The configured model receives observations, including images and tool results. T
 - `stopped`, `failed`: say what remains uncertain. Input that was sent cannot be undone, so do not repeat the task without looking at the current state.
 - `planned`: nothing was sent. Describe the plan.
 
-Forward corrections with `desktop_steer({"correction":"…"})` and stop with `desktop_stop({})`. The user can also press Esc twice, or run `skypilot stop`.
+Forward corrections with `desktop_steer({"correction":"…"})` without interrupting actions already in progress. To stop immediately, call `desktop_stop({})`. The user can also press Esc twice or run `skypilot stop`.

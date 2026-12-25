@@ -8,23 +8,25 @@ type PendingSteer = { input: string; resolver: PromiseWithResolvers<SteerResult>
 type TurnPhase =
   | { kind: 'starting'; pending?: PendingSteer }
   | { kind: 'active'; responseId: string }
-  | { kind: 'steering'; responseId: string; resolver: PromiseWithResolvers<SteerResult> }
+  | { kind: 'steering'; responseId: string; buffered: string[]; resolver: PromiseWithResolvers<SteerResult> }
   | { kind: 'switching'; prevId: string };
-type Turn = { model: string; phase: TurnPhase };
+type Turn = { model: string; phase: TurnPhase; enqueue: (line: string) => void; steered?: boolean };
 
-const unsupportedSteer = /steering_not_supported|steer.*not.*support|unsupported.*steer|unknown.*(?:event|type)|invalid.*type|response\.steer/i;
+const unsupportedSteer = /steering_not_supported|steer.*not.*support|unsupported.*steer|unknown.*(?:event|type)|invalid.*type/i;
+const rejectedSteer = /response\.steer|response_not_active|already completed/i;
 
 /** One conversation per connection. Keep store=false and the same bounded
  * context as HTTP: don't retain old screenshots through previous_response_id. */
 export class ResponsesSocket {
   private socket?: WebSocket;
-  private readonly streams = new WeakSet<Response>();
+  private readonly streams = new WeakMap<Response, Turn>();
   private activeTurn?: Turn;
   private connecting?: Promise<WebSocket | undefined>;
 
   constructor(private config: RelayConfig) {}
 
   owns(response: Response) { return this.streams.has(response); }
+  wasSteered(response: Response) { return this.streams.get(response)?.steered; }
   get awaitingHandshake(): boolean { return this.socket?.readyState === WebSocket.CONNECTING; }
   get currentModel() { return this.activeTurn?.model ?? this.config.model; }
 
@@ -41,9 +43,10 @@ export class ResponsesSocket {
   }
 
   private sendSteer(socket: WebSocket, turn: Turn, responseId: string, { input, resolver }: PendingSteer) {
-    turn.phase = { kind: 'steering', responseId, resolver };
+    turn.phase = { kind: 'steering', responseId, resolver, buffered: [] };
     socket.send(JSON.stringify({ type: 'response.steer', previous_response_id: responseId, input }), error => {
-      if (error && turn.phase.kind === 'steering' && turn.phase.resolver === resolver) {
+      if (error && this.activeTurn === turn && turn.phase.kind === 'steering' && turn.phase.resolver === resolver) {
+        turn.phase.buffered.forEach(turn.enqueue);
         turn.phase = { kind: 'active', responseId };
         resolver.resolve('failed');
       }
@@ -102,8 +105,7 @@ export class ResponsesSocket {
     this.connecting = undefined;
     signal.throwIfAborted();
     if (!connection || connection.readyState !== WebSocket.OPEN) return;
-    const turn: Turn = { model: body.model ?? this.config.model, phase: { kind: 'starting' } };
-    this.activeTurn = turn;
+    let turn!: Turn;
     const encode = new TextEncoder();
     const terminate = () => {
       this.endTurn(turn);
@@ -111,6 +113,8 @@ export class ResponsesSocket {
     };
     const events = new ReadableStream<Uint8Array>({
       start: controller => {
+        turn = { model: body.model ?? this.config.model, phase: { kind: 'starting' }, enqueue: line => controller.enqueue(encode.encode(line)) };
+        this.activeTurn = turn;
         let size = 0;
         const complete = (error?: Error) => {
           signal.removeEventListener('abort', terminate);
@@ -137,18 +141,27 @@ export class ResponsesSocket {
               }
               return;
             }
+            const steered = item.type === 'response.incomplete' && incompleteReason(item) === 'steered';
+            const terminal = !steered && ['response.completed', 'response.incomplete', 'response.failed', 'error'].includes(item.type);
+            const line = 'data: ' + JSON.stringify(item) + '\n\n';
             if (phase.kind === 'steering') {
-              const { responseId, resolver } = phase;
+              const { responseId, resolver, buffered } = phase;
               if (item.type === 'response.steer.accepted') {
                 setSteerCapability(this.config.url, turn.model, 'supported');
+                turn.steered = true;
                 turn.phase = { kind: 'switching', prevId: responseId };
                 resolver.resolve('accepted');
                 return;
               }
+              if (!terminal && item.type !== 'response.steer.failed') {
+                buffered.push(line);
+                return;
+              }
+              buffered.forEach(turn.enqueue);
               if (item.type === 'response.steer.failed' || item.type === 'error') {
-                const unsupported = [item.error?.code, item.code, item.error?.message, item.message]
-                  .some(value => typeof value === 'string' && unsupportedSteer.test(value));
-                if (unsupported || item.type === 'response.steer.failed') {
+                const details = [item.error?.code, item.code, item.error?.message, item.message].filter(value => typeof value === 'string');
+                const unsupported = details.some(value => unsupportedSteer.test(value));
+                if (unsupported || item.type === 'response.steer.failed' || details.some(value => rejectedSteer.test(value))) {
                   if (unsupported) setSteerCapability(this.config.url, turn.model, 'unsupported');
                   turn.phase = { kind: 'active', responseId };
                   resolver.resolve(unsupported ? 'unsupported' : 'failed');
@@ -156,9 +169,8 @@ export class ResponsesSocket {
                 }
               }
             }
-            controller.enqueue(encode.encode('data: ' + JSON.stringify(item) + '\n\n'));
-            if (item.type === 'response.incomplete' && incompleteReason(item) === 'steered') return;
-            if (['response.completed','response.incomplete','response.failed','error'].includes(item.type)) complete();
+            turn.enqueue(line);
+            if (terminal) complete();
           } catch { closed(); }
         };
         signal.addEventListener('abort', terminate, { once: true });
@@ -169,7 +181,7 @@ export class ResponsesSocket {
       cancel: terminate,
     });
     const response = new Response(events, { headers: { 'Content-Type': 'text/event-stream' } });
-    this.streams.add(response);
+    this.streams.set(response, turn);
     return response;
   }
 

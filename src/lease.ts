@@ -194,7 +194,7 @@ export class Lease {
     this.hand.own();
   }
 
-  /** New words for SkyPilot also hand control back. A fresh look follows them anyway. */
+  /** Explicit review approval allows the pending step. Corrections use resume() instead. */
   heard() {
     this.resume();
     this.stale = false;

@@ -5,14 +5,13 @@ import type { VoiceMode } from './messages.js';
 /** Runs in its own process, so recognition never delays the pointer or the interface. */
 export type ToListener =
   | { type: 'load'; folder: string; traditional: boolean }
-  | { type: 'mode'; mode: VoiceMode }
-  | { type: 'audio'; samples: Float32Array }
-  | { type: 'flush' }
-  | { type: 'reset' };
+  | { type: 'mode'; mode: VoiceMode; id: number }
+  | { type: 'audio'; samples: Float32Array; id: number }
+  | { type: 'flush'; id: number };
 export type FromListener =
   | { type: 'ready' }
-  | { type: 'words'; text: string; final: boolean; mode: VoiceMode }
-  | { type: 'flushed' }
+  | { type: 'words'; text: string; final: boolean; mode: VoiceMode; id: number }
+  | { type: 'flushed'; id: number }
   | { type: 'failed' };
 
 type Stream = { acceptWaveform(input: { samples: Float32Array; sampleRate: number }): void };
@@ -42,15 +41,16 @@ export function joinSpeech(left: string, right: string): string {
 export class Listener {
   private stream: Stream;
   private mode: VoiceMode = 'open';
+  private activeId = 0;
   private buffered = '';
   private last = '';
   private convert = (text: string) => text;
 
   constructor(
     folder: string,
-    private readonly words: (text: string, final: boolean, mode: VoiceMode) => void,
+    private readonly words: (text: string, final: boolean, mode: VoiceMode, id: number) => void,
     private readonly recognizer: Recognizer = loadRecognizer(folder),
-    private readonly flushed: () => void = () => {},
+    private readonly flushed: (id: number) => void = () => {},
   ) {
     this.stream = recognizer.createStream();
   }
@@ -60,8 +60,9 @@ export class Listener {
     this.convert = Converter({ from: 'cn', to: 'tw' });
   }
 
-  setMode(mode: VoiceMode) {
+  setMode(mode: VoiceMode, id: number) {
     this.mode = mode;
+    this.activeId = id;
     this.reset();
   }
 
@@ -74,31 +75,34 @@ export class Listener {
     return this.convert(lower);
   }
 
-  hear(samples: Float32Array) {
+  hear(samples: Float32Array, id: number) {
+    if (id !== this.activeId) return;
     const text = this.decode(samples);
     const ended = this.recognizer.isEndpoint(this.stream);
     if (this.mode === 'ptt') {
       // An endpoint restarts the decoder, not the user's sentence.
       const combined = joinSpeech(this.buffered, text);
       if (ended && text) this.buffered = combined;
-      if (combined && combined !== this.last) this.words(combined, false, 'ptt');
+      if (combined && combined !== this.last) this.words(combined, false, 'ptt', id);
       this.last = combined;
     } else {
-      if (text && (ended || text !== this.last)) this.words(text, ended, 'open');
+      if (text && (ended || text !== this.last)) this.words(text, ended, 'open', id);
       this.last = ended ? '' : text;
     }
     if (ended) this.recognizer.reset(this.stream);
   }
 
-  flush() {
+  flush(id: number) {
+    if (id !== this.activeId) return this.flushed(id);
     // Give the streaming decoder enough right context to emit the final syllables.
     const text = joinSpeech(this.buffered, this.decode(new Float32Array(6400)));
+    if (text) this.words(text, true, 'ptt', id);
+    this.activeId = 0;
     this.reset();
-    if (text) this.words(text, true, 'ptt');
-    this.flushed();
+    this.flushed(id);
   }
 
-  reset() {
+  private reset() {
     this.stream = this.recognizer.createStream();
     this.buffered = this.last = '';
   }
@@ -112,13 +116,13 @@ if (port) {
     void (async () => {
       try {
         if (data.type === 'load') {
-          listener = new Listener(data.folder, (text, final, mode) => send({ type: 'words', text, final, mode }), undefined, () => send({ type: 'flushed' }));
+          listener = new Listener(data.folder, (text, final, mode, id) => send({ type: 'words', text, final, mode, id }),
+            undefined, id => send({ type: 'flushed', id }));
           if (data.traditional) await listener.useTraditional();
           send({ type: 'ready' });
-        } else if (data.type === 'audio') listener?.hear(data.samples);
-        else if (data.type === 'mode') listener?.setMode(data.mode);
-        else if (data.type === 'flush') listener?.flush();
-        else listener?.reset();
+        } else if (data.type === 'audio') listener?.hear(data.samples, data.id);
+        else if (data.type === 'mode') listener?.setMode(data.mode, data.id);
+        else if (data.type === 'flush') listener?.flush(data.id);
       } catch {
         send({ type: 'failed' });
       }

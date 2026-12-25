@@ -366,7 +366,7 @@ export class Conductor {
     if (this.session) {
       try {
         this.session.steer(goal);
-        this.lease?.heard();
+        this.lease?.resume();
       } catch {
         // The task ended in this very moment. The words then start a new one.
         await this.finished?.promise;
@@ -412,16 +412,23 @@ export class Conductor {
   hear(words: string, final: boolean, mode: VoiceMode = 'open') {
     this.setup.bar.send({ type: 'words', text: words, final });
     clearTimeout(this.pendingWords);
-    if (!words.trim()) return;
     if (this.spoken) {
       const spoken = this.spoken;
-      if (final) this.spoken = undefined;
-      spoken.hear(words, final);
-      return;
+      if (final || mode === 'ptt') this.spoken = undefined;
+      if (mode === 'open' && (!final || words.trim())) return spoken.hear(words, final);
+      // Never let an interrupted open-mic guess become a request on timeout.
+      this.stop();
     }
-    if (noise.test(words)) return;
+    if (!words.trim() || noise.test(words)) return;
     if (this.session) {
-      if (final) this.steer(words);
+      if (!final) return;
+      try { this.steer(words); }
+      catch {
+        const conversation = this.conversation;
+        void this.finished?.promise.then(() => {
+          if (conversation === this.conversation) return this.request(words);
+        });
+      }
     } else if (final) void this.request(words);
     else if (mode === 'open' && words.length >= 4) this.pendingWords = setTimeout(() => { if (!this.session) void this.request(words, true); }, 420);
   }

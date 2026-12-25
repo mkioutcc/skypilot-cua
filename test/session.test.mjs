@@ -647,7 +647,7 @@ async function socketRelay(t) {
   });
   await once(server, 'listening');
   const url = 'http://127.0.0.1:' + server.address().port + '/responses';
-  async function run(model, respond) {
+  async function run(model, respond, { connections: expected = 1, kind = 'done' } = {}) {
     const world = new Fake(), requests = [], steers = [];
     const session = new Session({ model: async () => ({ url, model, apiKey: 'fixture', transport: 'websocket' }),
       execute: true, instructions: '', maxTurns: 4, timeoutMs: 4000 }, 'check the view');
@@ -659,16 +659,16 @@ async function socketRelay(t) {
         const message = JSON.parse(data);
         if (message.type === 'response.create') requests.push(message);
         else steers.push(message);
-        respond(message, requests.length, session, send);
+        respond(message, requests.length, session, send, socket);
       });
     };
     server.on('connection', connected);
     const result = await session.run(new AbortController().signal, async () => world);
     server.off('connection', connected);
-    assert.equal(result.kind, 'done', result.reason);
-    assert.equal(connections, 1);
+    assert.equal(result.kind, kind, result.reason);
+    assert.equal(connections, expected);
     assert.equal(result.metrics.cancelledRequests, 0);
-    return { world, requests, steers };
+    return { world, requests, steers, result };
   }
   return { url, run };
 }
@@ -698,6 +698,105 @@ test('native steering replaces partial JSON on the same socket and records the c
   assert.equal(history.filter(text => text.includes(correction)).length, 1);
   assert.equal(history[history.findIndex(text => text.includes('"click"')) - 1], correction);
   assert.doesNotMatch(told(requests[1]), /right pane|abandoned/);
+});
+
+test('complete old steps wait for the steer decision and only run on rejection', async t => {
+  const { run } = await socketRelay(t);
+  for (const outcome of ['accepted', 'failed', 'completed']) {
+    const { world, requests, result } = await run(outcome, (message, n, session, send) => {
+      if (message.type === 'response.create') {
+        if (n > 1) return send({ type: 'response.completed', response: complete([verified]) });
+        session.steer('inspect the new pane');
+        return send({ type: 'response.created', response: { id: 'old' } });
+      }
+      send({ type: 'response.output_text.delta', delta: '{"click":[1,1]}' });
+      send({ type: 'response.output_text.delta', delta: '{"done":"old","proof":"old pane"}' });
+      if (outcome === 'accepted') {
+        send({ type: 'response.steer.accepted' });
+        send({ type: 'response.incomplete', response: { incomplete_details: { reason: 'steered' } } });
+        send({ type: 'response.created', response: { id: 'new' } });
+        send({ type: 'response.completed', response: complete([verified]) });
+      } else {
+        if (outcome === 'failed') send({ type: 'response.steer.failed' });
+        send({ type: 'response.completed', response: complete([]) });
+      }
+    });
+    assert.equal(result.answer, verified.done);
+    assert.deepEqual(world.sent.map(step => step.at), outcome === 'accepted' ? [] : [[1, 1]]);
+    assert.equal(requests.length, outcome === 'accepted' ? 1 : 2);
+    if (requests[1]) {
+      assert.match(told(requests[1]), /inspect the new pane/);
+      assert.match(JSON.stringify(requests[1].input), /click.*old pane/);
+    }
+  }
+});
+
+test('an accepted steer survives a disconnect or failed successor before the first step', async t => {
+  const { run } = await socketRelay(t);
+  for (const failure of ['disconnect', 'failed']) {
+    const { requests, result } = await run(failure, (message, n, session, send, socket) => {
+      if (n > 1) return send({ type: 'response.completed', response: complete([verified]) });
+      if (message.type === 'response.create') {
+        session.steer('use the replacement view');
+        return send({ type: 'response.created', response: { id: 'old' } });
+      }
+      send({ type: 'response.steer.accepted' });
+      if (failure === 'disconnect') return socket.close();
+      send({ type: 'response.incomplete', response: { incomplete_details: { reason: 'steered' } } });
+      send({ type: 'response.created', response: { id: 'new' } });
+      send({ type: 'response.failed', response: { error: { message: 'interrupted' } } });
+    }, { connections: failure === 'disconnect' ? 2 : 1 });
+    assert.equal(requests.length, 2);
+    assert.equal(result.metrics.turns, 1);
+    assert.match(JSON.stringify(requests[1].input), /use the replacement view/);
+  }
+});
+
+test('repeated failures after steer acceptance cannot evade the retry limit', async t => {
+  const { run } = await socketRelay(t);
+  const { requests, result } = await run('broken', (message, n, session, send) => {
+    if (message.type === 'response.create') {
+      session.steer('revision ' + n);
+      send({ type: 'response.created', response: { id: String(n) } });
+    } else {
+      send({ type: 'response.steer.accepted' });
+      send({ type: 'response.failed', response: { error: { message: 'relay failure' } } });
+    }
+  }, { kind: 'failed' });
+  assert.equal(requests.length, 3);
+  assert.match(result.reason, /relay failure/);
+});
+
+test('only speech from the steered task counts toward a conversational answer', async t => {
+  const { run } = await socketRelay(t);
+  const { requests, result } = await run('say', (message, n, session, send) => {
+    if (message.type === 'response.steer') {
+      send({ type: 'response.steer.accepted' });
+      send({ type: 'response.incomplete', response: { incomplete_details: { reason: 'steered' } } });
+      send({ type: 'response.created', response: { id: 'new' } });
+    } else if (n === 2) {
+      session.steer('describe the other pane');
+      return send({ type: 'response.created', response: { id: 'old' } });
+    }
+    send({ type: 'response.completed', response: complete([{ say: ['old', 'new', 'more'][n - 1] }]) });
+  });
+  assert.equal(requests.length, 3);
+  assert.equal(result.answer, 'new\nmore');
+});
+
+test('an already completed response rejects one steer without disabling the next', async t => {
+  const { url, run } = await socketRelay(t);
+  const { steers, requests } = await run('late', (message, n, session, send) => {
+    if (message.type === 'response.create' && n <= 2) {
+      session.steer('revision ' + n);
+      return send({ type: 'response.created', response: { id: String(n) } });
+    }
+    if (message.type === 'response.steer') send({ type: 'error', message: 'response.steer: response already completed' });
+    send({ type: 'response.completed', response: complete([verified]) });
+  });
+  assert.equal(steerCapability(url, 'late'), 'unknown');
+  assert.equal(steers.length, 2);
+  assert.equal(requests.length, 3);
 });
 
 test('a rejected steer preserves the running response and suppresses probes only for that endpoint and model', async t => {

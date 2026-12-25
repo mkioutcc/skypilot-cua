@@ -11,6 +11,9 @@ export type Message = { role: 'user' | 'assistant'; text: string };
 export type Request = { instructions: string; talk: Message[]; image?: { data: string; mimeType: string }; cacheKey?: string; singleAttempt?: boolean };
 export type RelayConfig = ModelConfig & { transport?: Preferences['transport']; fastModel?: string };
 
+/** A retry needs a fresh ledger snapshot, not the request from before the correction. */
+export class SteeredInterruptedError extends Error {}
+
 export class RelayError extends AgentError {
   constructor(readonly status: number, reason: string) { super(reason); }
 }
@@ -242,9 +245,11 @@ async function* streamSteps(config: RelayConfig, request: Request, signal: Abort
     const deadline = AbortSignal.timeout(90000);
     let count = 0;
     let requested = false;
+    let response: Response | undefined;
+    let steered = false;
     try {
       signal.throwIfAborted();
-      const response = await open(config, request, AbortSignal.any([signal, deadline]), socket, () => {
+      response = await open(config, request, AbortSignal.any([signal, deadline]), socket, () => {
         requested = true;
         report?.('request');
       });
@@ -252,6 +257,7 @@ async function* streamSteps(config: RelayConfig, request: Request, signal: Abort
       let started = false;
       for await (const part of texts(response)) {
         if (part.kind === 'steered') {
+          steered = true;
           scanner = new ObjectScanner();
           started = false;
           continue;
@@ -270,8 +276,14 @@ async function* streamSteps(config: RelayConfig, request: Request, signal: Abort
     } catch (error) {
       if (requested && (signal.aborted || deadline.aborted)) report?.('cancelled');
       signal.throwIfAborted();
+      const reason = error instanceof Transient || error instanceof StepError || error instanceof AgentError ? error.message :
+        deadline.aborted ? 'The model took too long to answer.' : 'The model connection was interrupted.';
+      // Acceptance can precede both the steered marker and a disconnect.
+      if (steered || (response && socket?.wasSteered(response))) {
+        if (count) throw new StepError(reason);
+        throw new SteeredInterruptedError(reason);
+      }
       if (error instanceof AgentError || error instanceof StepError) throw error;
-      const reason = error instanceof Transient ? error.message : deadline.aborted ? 'The model took too long to answer.' : 'The model connection was interrupted.';
       // Steps already sent must not run twice. The caller observes again instead.
       if (count) throw new StepError(reason);
       if (request.singleAttempt || attempt === 3) throw new AgentError(reason);

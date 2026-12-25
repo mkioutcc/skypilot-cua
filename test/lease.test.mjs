@@ -300,7 +300,7 @@ test('a long wait lends the computer out and does not take it back unasked', asy
   assert.equal(d.front, remote);
 });
 
-test('words typed into the bar are for SkyPilot: no pause, and a paused task goes on', async () => {
+test('explicit review approval allows the pending foreground step after takeover', async () => {
   const d = desktop();
   await d.step();
   await delay(80);
@@ -315,6 +315,20 @@ test('words typed into the bar are for SkyPilot: no pause, and a paused task goe
   assert.equal(d.shown.at(-1), 'taken');
   d.user.press(bar);
   d.lease.heard();
+  assert.equal(await d.step(), 'typed');
+});
+
+test('typing a correction in the bar after takeover requires a fresh look before foreground input', async () => {
+  const d = desktop();
+  await d.step();
+  await delay(80);
+  d.user.press(mail);
+  d.lease.watch();
+  assert.equal(d.shown.at(-1), 'taken');
+  d.user.press(bar);
+  d.lease.acknowledgeOwnInteraction();
+  d.lease.resume();
+  await assert.rejects(d.step(async () => assert.fail('Stale reply reached the foreground.')), Taken);
   assert.equal(await d.step(), 'typed');
 });
 

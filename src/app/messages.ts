@@ -10,8 +10,8 @@ export type VoiceMode = 'open' | 'ptt';
 export type Microphone =
   | { state: 'off' }
   | { state: 'starting'; mode: VoiceMode }
-  | { state: 'on'; mode: VoiceMode }
-  | { state: 'flushing' }
+  | { state: 'on'; mode: VoiceMode; id: number }
+  | { state: 'flushing'; id: number }
   | { state: 'downloading'; share: number; mode: VoiceMode }
   | { state: 'failed'; reason: 'denied' | 'missing' | 'download' | 'engine' };
 
@@ -40,7 +40,7 @@ export type FromBar =
   | { type: 'proceed' }
   | { type: 'review'; go: boolean }
   | { type: 'mic'; on: boolean }
-  | { type: 'ptt-flushed' }
+  | { type: 'ptt-flushed'; id: number }
   | { type: 'mic-failed'; reason: 'denied' | 'missing' }
   | { type: 'standby'; generation: number }
   | { type: 'pin'; pinned: boolean }
