@@ -6,9 +6,13 @@ import type { Surface } from './world.js';
 type Drag = Extract<Input, {kind:'drag'}>;
 type Click = Extract<Input, {kind:'click'}>;
 type Bounds = { within: Area; at: Point };
-type Patch = { width: number; height: number; pixels: Uint32Array; seed: number };
+type Patch = { width: number; height: number; pixels: Uint32Array; seed: number; sourceWidth: number; sourceHeight: number };
 type Component = { mask: Uint8Array; count: number };
-export type FillCheck = Bounds & { before: Patch; region: Component };
+export type FillCheck = Bounds & { before: Patch; region: Component; readbackTitle?: string };
+type ImageIssue = 'bounds changed' | 'original missing' | 'invalid image' | 'scale changed' | 'region too large'
+  | 'pixel read failed' | 'region changed';
+export type FillResult = { result:'unavailable'; reason:ImageIssue } | { result:'different view' } |
+  { result:'verified' | 'leak' | 'unchanged' | 'partial'; changed:number; outside:number; expected:number };
 
 export function sameSurface(a: Frame, b: Frame) {
   return sameView(a,b) && a.document === b.document && a.scroll?.y === b.scroll?.y &&
@@ -63,25 +67,26 @@ function inside(path: Point[], [x,y]: Point) {
 
 // Use original, unannotated pixels. A downsampled preview can close a single
 // pixel opening. Keep only a bounded crop, never a second full image in history.
-async function patch(frame: Frame, surface: Surface, bounds: Bounds, signal: AbortSignal): Promise<Patch | undefined> {
+async function patch(frame: Frame, surface: Surface, bounds: Bounds, signal: AbortSignal, readbackTitle?: string): Promise<Patch | ImageIssue> {
   const [l,t,r,b] = bounds.within;
-  if (l < 0 || t < 0 || r > frame.width || b > frame.height || r-l < 3 || b-t < 3) return;
+  if (l < 0 || t < 0 || r > frame.width || b > frame.height || r-l < 3 || b-t < 3) return 'bounds changed';
   const source = frame.screen ?? frame.controls;
   const scaled = source ? source.width > frame.width * 1.02 || source.height > frame.height * 1.02 : !!surface.native;
   try {
-    const data = scaled || frame.screen ? await surface.native?.(frame, signal) :
+    const data = scaled || frame.screen ? await surface.native?.(frame, signal, readbackTitle) :
       frame.mimeType === 'image/png' ? frame.data : undefined;
     signal.throwIfAborted();
-    const image = data && decodePng(data);
-    if (!image) return;
+    if (!data) return 'original missing';
+    const image = decodePng(data);
+    if (!image) return 'invalid image';
     const sx = image.width / frame.width, sy = image.height / frame.height;
-    if (Math.abs(sx/sy-1) > 0.02 || sx < 0.98 || sy < 0.98) return;
-    if (scaled && source && (Math.abs(image.width/source.width-1)>0.02 || Math.abs(image.height/source.height-1)>0.02)) return;
+    if (Math.abs(sx/sy-1) > 0.02 || sx < 0.98 || sy < 0.98) return 'scale changed';
+    if (scaled && source && (Math.abs(image.width/source.width-1)>0.02 || Math.abs(image.height/source.height-1)>0.02)) return 'scale changed';
     const left=Math.floor(l*sx), top=Math.floor(t*sy);
     const width=Math.min(image.width,Math.ceil(r*sx))-left, height=Math.min(image.height,Math.ceil(b*sy))-top;
-    if (width * height > 4_000_000) return;
+    if (width * height > 4_000_000) return 'region too large';
     const x = Math.floor((bounds.at[0]+0.5)*sx)-left, y = Math.floor((bounds.at[1]+0.5)*sy)-top;
-    if (x<1 || y<1 || x>=width-1 || y>=height-1) return;
+    if (x<1 || y<1 || x>=width-1 || y>=height-1) return 'bounds changed';
     const pixels=new Uint32Array(width*height), src=image.pixels;
     for(let row=0, i=0; row<height; row++) {
       let p=((row+top)*image.width+left)*image.channels;
@@ -89,8 +94,8 @@ async function patch(frame: Frame, surface: Surface, bounds: Bounds, signal: Abo
         pixels[i++]=src[p]! << 16 | src[p+1]! << 8 | src[p+2]!;
       }
     }
-    return {width,height,pixels,seed:y*width+x};
-  } catch { signal.throwIfAborted(); }
+    return {width,height,pixels,seed:y*width+x,sourceWidth:image.width,sourceHeight:image.height};
+  } catch { signal.throwIfAborted(); return 'pixel read failed'; }
 }
 
 function near(a: number, b: number) {
@@ -121,10 +126,10 @@ function enclosed({pixels,seed,width,height}: Patch): Component | undefined {
 
 async function prepareFill(frame: Frame, surface: Surface, bounds: Bounds, signal: AbortSignal) {
   const before = await patch(frame, surface, bounds, signal);
-  if (!before) return 'unavailable';
+  if (typeof before === 'string') return 'unavailable';
   const region = enclosed(before);
   if (!region) return 'open';
-  return { ...bounds, before, region };
+  return { ...bounds, before, region, readbackTitle:frame.controls?.title };
 }
 
 // Scope inferred boundaries to one surface and coordinate system. No pixels,
@@ -138,7 +143,7 @@ export class VisualChecks {
   private drawn?: Area;
   private readonly issues: Issue[] = [];
   private readonly rejected = new Set<'drag' | 'fill' | 'change' | 'tool'>();
-  private latest?: { surface: Surface; space: string; check: FillCheck };
+  private latest?: { surface: Surface; space: string; check: FillCheck; verified: boolean };
   private gesture?: { surface: Surface; space: string; before: Observation & {grid: Grid}; move: Drag | Point };
 
   get pending() { return this.issues[0]?.kind ?? this.rejected.values().next().value; }
@@ -173,6 +178,14 @@ export class VisualChecks {
       (kind === 'unsent click' || (issue.space === space && Math.hypot(at[0]-issue.at[0],at[1]-issue.at[1]) <= 2)));
   }
   uncertain(surface: Surface, frame: Frame, at: Point) {
+    const last = this.latest;
+    if (last && !last.verified && last.surface === surface && last.space === spaceOf(frame)) {
+      const {before,region,within} = last.check;
+      const sx = before.sourceWidth / frame.width, sy = before.sourceHeight / frame.height;
+      const x = Math.floor((at[0]+0.5)*sx) - Math.floor(within[0]*sx);
+      const y = Math.floor((at[1]+0.5)*sy) - Math.floor(within[1]*sy);
+      if (x>=0 && x<before.width && y>=0 && y<before.height && region.mask[y*before.width+x]) return true;
+    }
     return this.find('interrupted',surface,frame,at) >= 0;
   }
   record(kind: Issue['kind'], surface: Surface, frame: Frame, at: Point, verified: boolean) {
@@ -183,7 +196,8 @@ export class VisualChecks {
 
   // A fresh frame after a separate decision can reveal late rendering.
   sent(step: Input) {
-    this.latest = undefined;
+    // Selecting a tool or moving the pointer cannot settle an earlier click.
+    if (this.latest?.verified) this.latest = undefined;
     this.gesture = undefined;
     if (step.kind === 'click' && step.effect === 'tool') this.rejected.delete('tool');
   }
@@ -205,12 +219,29 @@ export class VisualChecks {
     } else if (!same || !frame.grid.columns || last.before.grid.columns !== frame.grid.columns || last.before.grid.rows !== frame.grid.rows ||
         !changedCells(last.before.grid,frame.grid,{at:last.move,reach:1},3)) return 'click';
   }
-  filled(surface: Surface, frame: Frame, check: FillCheck) {
-    this.rejected.delete('fill');
-    this.record('fill',surface,frame,check.at,true);
-    this.latest = {surface,space:spaceOf(frame),check};
+  trackFill(surface: Surface, frame: Frame, check: FillCheck, verified: boolean) {
+    if (verified) this.rejected.delete('fill');
+    this.record('fill',surface,frame,check.at,verified);
+    this.latest = {surface,space:spaceOf(frame),check,verified};
   }
-  async confirm(surface: Surface, frame: Frame, signal: AbortSignal) {
+
+  get fillPending() { return !!this.latest && !this.latest.verified; }
+
+  /** Only account for a transition once, even if the agent asks to inspect
+   * several more frames. A different document cannot clear this issue. */
+  updateFill(frame: Frame, verified: boolean) {
+    const last = this.latest;
+    if (!last || last.verified === verified) return 0;
+    last.verified = verified;
+    if (verified) {
+      this.rejected.delete('fill');
+      this.record('fill',last.surface,frame,last.check.at,true);
+      return 1;
+    }
+    this.issues.push({kind:'fill',surface:last.surface,space:last.space,at:last.check.at});
+    return -1;
+  }
+  async confirm(surface: Surface, frame: Frame, signal: AbortSignal): Promise<FillResult | undefined> {
     const last = this.latest;
     if (!last) return;
     if (last.surface !== surface || last.space !== spaceOf(frame)) return {result:'different view'};
@@ -297,11 +328,13 @@ export class VisualChecks {
   }
 }
 
-export async function inspectFill(check: FillCheck, frame: Frame, surface: Surface, signal: AbortSignal) {
+export async function inspectFill(check: FillCheck, frame: Frame, surface: Surface, signal: AbortSignal): Promise<FillResult> {
   const {before,region} = check;
-  const after = await patch(frame, surface, check, signal);
-  if (!after || after.width !== before.width || after.height !== before.height || after.seed !== before.seed) {
-    return {result:'unavailable' as const};
+  const after = await patch(frame, surface, check, signal, check.readbackTitle);
+  if (typeof after === 'string') return {result:'unavailable',reason:after};
+  if (after.sourceWidth !== before.sourceWidth || after.sourceHeight !== before.sourceHeight ||
+      after.width !== before.width || after.height !== before.height || after.seed !== before.seed) {
+    return {result:'unavailable',reason:'region changed'};
   }
   const color = after.pixels[after.seed]!;
   let changed=0, outside=0;

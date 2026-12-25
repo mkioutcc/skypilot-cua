@@ -324,6 +324,115 @@ test('bounded changes need the right region, stable interior and unchanged exter
   }
 });
 
+test('a missing second fill read never replays the click, loses a good result or conceals a leak',async()=>{
+  const before=canvasFrame({outline:true}), painted=canvasFrame({outline:true,fill:true});
+  const spill=canvasFrame({outline:true,fill:true,leak:true});
+  for(const fault of ['temporary','two missing','missing first','leak','wrong window','reverted','persistent','completion']) {
+    const world=new Fake('window'), view=world.views.get('notepad'), events=[];
+    let reads=0;
+    view.observe=async()=>{
+      if (!world.sent.length) return before;
+      reads++;
+      if(fault==='wrong window' && reads>=3) return {...painted,window:22};
+      if(fault==='leak' && reads>=3) return spill;
+      if(fault==='reverted' && reads>=3) return before;
+      return painted;
+    };
+    view.peek=async()=>world.sent.length?painted.grid:before.grid;
+    view.native=async frame=>{
+      if(!world.sent.length)return before.data;
+      if(fault==='persistent' && reads>=2)return;
+      if(fault==='missing first')return reads===1?undefined:frame.data;
+      if(fault==='completion')return reads===3?undefined:frame.data;
+      if(reads===2 || (reads===3 && fault==='two missing'))return;
+      return frame.data;
+    };
+    const {result}=await play([[bounded],[verified]],world,{options:{trace:(event,detail)=>events.push({event,...detail})}});
+    assert.deepEqual(sent(world),['click'],fault);
+    const success=['temporary','two missing','missing first','completion'].includes(fault);
+    assert.equal(result.kind,success?'done':'blocked',fault);
+    assert.equal(result.metrics.verifiedFills,Number(success),fault);
+    if(fault==='temporary') assert.ok(events.some(e=>e.kind==='fill' && e.result==='unavailable'));
+    if(fault==='leak') assert.ok(events.some(e=>e.kind==='fill' && e.result==='leak'));
+    if(fault==='persistent') {
+      const attempts=events.filter(e=>e.phase==='sample' && e.stage==='after');
+      assert.equal(attempts.length,4,'Two samples plus at most two automatic read-only retries');
+      assert.equal(reads,6,'Later completion claims each get just one fresh observation');
+    }
+  }
+});
+
+test('a missing confirmation goes back to the agent and can recover without a second fill',async()=>{
+  const before=canvasFrame({outline:true}), painted=canvasFrame({outline:true,fill:true});
+  const world=new Fake('window'), view=world.views.get('notepad');
+  let missing=true, post=0;
+  view.observe=async()=>world.sent.length?painted:before;
+  view.peek=async()=>(await view.observe()).grid;
+  view.native=async frame=>world.sent.length && ++post>1 && missing ? undefined : frame.data;
+  const {result,requests}=await play([
+    [bounded,{click:[30,20]}],
+    [{click:[81,56],effect:'change'}], // Changing the intent and coordinate cannot bypass the pending fill.
+    res=>{missing=false;return stream(res,[{wait:0}]);},
+    [verified]
+  ],world);
+  assert.match(told(requests[1]),/already sent once.*original pixels/i);
+  assert.match(told(requests[2]),/without repeating it/);
+  assert.match(told(requests[3]),/previous fill is now visible/i);
+  assert.equal(result.kind,'done',result.reason);
+  assert.deepEqual(sent(world),['click']);
+  assert.equal(result.metrics.verifiedFills,1);
+  assert.equal(result.metrics.unconfirmedFills,0);
+});
+
+test('zoom can confirm a delayed fill before a different edit, without replaying a stale batch',async()=>{
+  const before=canvasFrame({outline:true}), painted=canvasFrame({outline:true,fill:true});
+  const world=new Fake('window'), view=world.views.get('notepad');
+  let missing=true;
+  view.observe=async()=>world.sent.length?painted:before;
+  view.peek=async()=>(await view.observe()).grid;
+  view.native=async frame=>world.sent.length && missing ? undefined : frame.data;
+  const {result,requests}=await play([
+    [bounded,{click:[30,20]}],
+    res=>{missing=false;return stream(res,[{zoom:[15,8,145,105]}]);},
+    [{wait:0}],
+    [{click:[10,10],effect:'tool'}],
+    [verified]
+  ],world);
+  assert.match(told(requests[2]),/previous fill is now visible/i);
+  assert.equal(result.kind,'done',result.reason);
+  assert.deepEqual(world.sent.map(s=>s.at),[bounded.click,[10,10]]);
+  assert.equal(result.metrics.verifiedFills,1);
+  assert.equal(result.metrics.unconfirmedFills,0);
+});
+
+test('a visible spill returns evidence and a new image to the agent, without automatically undoing it',async()=>{
+  const before=canvasFrame({outline:true}), spill=canvasFrame({outline:true,fill:true,leak:true});
+  const world=new Fake('window'), view=world.views.get('notepad');
+  view.observe=async()=>world.sent.length?spill:before;
+  view.peek=async()=>(await view.observe()).grid;
+  const {result,requests}=await play([[bounded,{click:[30,20]}],[{ask:'Inspect the spill'}]],world);
+  assert.equal(result.kind,'blocked');
+  assert.equal(result.reason,'Inspect the spill');
+  assert.match(told(requests[1]),/outside the intended boundary/);
+  assert.equal(picture(requests[1]),spill.data);
+  assert.deepEqual(sent(world),['click']);
+});
+
+test('a single toggle can be read back across a cropped border, but a moved target is not accepted',async()=>{
+  for (const [width,dx,expected] of [[802,1,'done'],[800,1,'blocked'],[802,2,'blocked']]) {
+    const world=new Fake('window'), view=world.views.get('notepad'), observe=view.observe;
+    view.observe=async()=>{
+      const clicked=!!world.sent.length;
+      const controls=toolbar([pane,{...toggle,selected:clicked}]);
+      if(clicked) { controls.width=width; controls.items[0].rect.x+=dx; }
+      return {...await observe(),window:2,controls};
+    };
+    const {result}=await play([[{click:[30,30]}],[verified]],world);
+    assert.deepEqual(sent(world),['click']);
+    assert.equal(result.kind,expected,result.reason);
+  }
+});
+
 test('a stroke must reach its destination, while a drop may move only its endpoints',async()=>{
   const before=canvasFrame(), path=[[16,55],[136,55]];
   for(const [effect,output,expected] of [
@@ -344,6 +453,21 @@ test('a drop that snaps back or a temporary mark cannot pass the completion chec
     const {result,inputs}=await visualTrial(blank,sent=>sent.length && ++reads===1 ? painted : blank,[[step]]);
     assert.equal(result.kind,'blocked');
     assert.equal(inputs.length,1);
+  }
+});
+
+test('a temporary disappearance at completion returns the new image and lets the agent recheck',async()=>{
+  const blank=canvasFrame(), marked=canvasFrame({ends:true});
+  for(const step of [{drag:[[16,55],[136,55]],effect:'drop'},{click:[16,55],effect:'change'}]){
+    const world=new Fake('window'), view=world.views.get('notepad');
+    let reads=0, current=blank;
+    view.observe=async()=>current=world.sent.length && ++reads!==2 ? marked : blank;
+    view.peek=async()=>current.grid;
+    const {result,requests}=await play([[step],[verified],[{wait:0}],[verified]],world);
+    assert.equal(result.kind,'done',result.reason);
+    assert.match(told(requests[2]),/no longer confirmed/);
+    assert.equal(picture(requests[2]),blank.data);
+    assert.equal(world.sent.length,1);
   }
 });
 

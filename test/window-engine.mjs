@@ -151,7 +151,7 @@ try {
     await withRouter((res,n)=>stream(res,n===1 ?
       [{drag:[[120,295],[250,295],[250,338],[120,338],[120,295]],effect:'stroke'}] : n===2 ?
       [{click:[180,316],effect:'fill',within:[108,283,262,350]},{click:[90,69]}] :
-      [{done:'Filled',proof:'Fixture claims the interior changed'}]),async env=>{
+      n===3 ? [{wait:0}] : [{done:'Filled',proof:'Fixture claims the interior changed'}]),async (env,requests)=>{
       const model = async () => ({url:env.SKYPILOT_BASE_URL+'/responses',model:'fixture',apiKey:env.SKYPILOT_API_KEY});
       const session = new Session({model,execute:true,instructions:'',maxTurns:5,timeoutMs:20000,
         trace:(event,detail)=>trace.push({event,...detail})},'Draw and fill a rectangle');
@@ -173,6 +173,8 @@ try {
       assert.deepEqual(events,['down','up','down','up']);
       assert.equal(result.kind,'blocked');
       assert.equal(result.metrics.unconfirmedFills,1);
+      assert.match(told(requests[2]),/already sent once.*unchanged/i);
+      assert.ok(trace.some(e=>e.kind==='fill'&&e.phase==='recheck'&&e.result==='unchanged'));
       assert.ok(trace.some(e=>e.kind==='fill'&&e.phase==='after'&&e.result==='unchanged'));
       console.log('Unapplied fill rejected, no repeated click or tail',events);
     });

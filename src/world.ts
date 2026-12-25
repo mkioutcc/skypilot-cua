@@ -29,6 +29,8 @@ export class Unsent extends NeedsDesktop {}
 
 export type WindowTarget = { pid: number; window_id: number; app_name?: string };
 
+export type ObservationMode = 'snapshot' | 'verify controls';
+
 /** One view the model can see and control: a single window, or a whole screen. */
 export interface Surface {
   readonly target?: WindowTarget;
@@ -36,14 +38,16 @@ export interface Surface {
   /** First pixels are available, but the live change subscription still needs a read. */
   readonly previewOnly?: boolean;
   /** What it returns is what the model plans on until the next call. */
-  observe(signal: AbortSignal, settle?: boolean, preferSnapshot?: boolean): Promise<Frame>;
+  observe(signal: AbortSignal, settle?: boolean, mode?: ObservationMode): Promise<Frame>;
   /** A fresh read without pixels. Never used for a model turn or pointer input. */
   readState?(signal: AbortSignal): Promise<Observation | undefined>;
   /** Can re-resolve an element or viewport directly, without pixel coordinates from a model. */
   readonly semanticInput?: boolean;
   /** A bounded, local-only UIA read, when bound to one named background window. */
   navigation?(frame: Frame, signal: AbortSignal): Promise<NavigationMap | undefined>;
-  native?(frame: Frame, signal: AbortSignal): Promise<string | undefined>;
+  /** For readback only, a previously verified title can bind a new image
+   * when the control tree is temporarily missing. Never reused for input. */
+  native?(frame: Frame, signal: AbortSignal, readbackTitle?: string): Promise<string | undefined>;
   counters?(): { captures: number; reusedFrames: number; accessibilityMs: number; decodeMs: number;
     methodHits?: number; methods?: Record<string, number> };
   /** Learn only from a fresh postcondition on the same target. */

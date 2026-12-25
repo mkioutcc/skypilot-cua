@@ -17,7 +17,7 @@ import { changedCells, identical, mostlySame, pngGrid, sameView, targetMoved, ty
 import { AddressBar } from './address.js';
 import type { Assistance } from './assist.js';
 import { channel, type Channel } from './input.js';
-import { Changed, NeedsDesktop, Unsent, type Surface } from './world.js';
+import { Changed, NeedsDesktop, Unsent, type ObservationMode, type Surface } from './world.js';
 
 export const installHelp = 'Install Cua Driver from https://cua.ai/docs or set SKYPILOT_DRIVER.';
 
@@ -202,7 +202,7 @@ function translate(step: Input): Action[] {
 // Driver view numbers restart on every connection. Never resolve a ref from a
 // different app (or a previous request) against a coincidentally equal view number.
 let snapshotSerial = 0;
-type WindowFrame = Frame & { window: number; view?: number };
+type WindowFrame = Frame & { window: number; view?: number; interruptedTree?: boolean };
 type LiveFrame = WindowFrame & { view: number };
 function capability(step: Input, target?: Control) {
   if (step.kind === 'key') return JSON.stringify([step.chord, ...step.following ?? []]);
@@ -533,8 +533,8 @@ export class LiveWindow implements Surface {
     return { window, controls:map, width:seen?.width ?? map.width, height:seen?.height ?? map.height };
   }
 
-  async observe(signal: AbortSignal, settle = false, preferSnapshot = false) {
-    try { return await this.readFrame(signal, settle, preferSnapshot); }
+  async observe(signal: AbortSignal, settle = false, mode?: ObservationMode) {
+    try { return await this.readFrame(signal, settle, mode); }
     catch (error) {
       const { driver, pid, window } = this.options;
       if (!(error instanceof NeedsDesktop) || !driver || !window || this.options.foreground) throw error;
@@ -564,13 +564,13 @@ export class LiveWindow implements Surface {
     }
   }
 
-  private async readFrame(signal: AbortSignal, settle: boolean, preferSnapshot = false): Promise<WindowFrame> {
+  private async readFrame(signal: AbortSignal, settle: boolean, mode?: ObservationMode): Promise<WindowFrame> {
     let pending: Promise<unknown> | undefined;
     if (!this.liveStarted) {
       const attempt = this.snapshot(signal);
       // Do not serialize a slow accessibility walk ahead of live capture.
       // Only the initial read can race. A post-action observation must finish.
-      const preview = this.seen || preferSnapshot ? await attempt : await Promise.race([attempt, delay(160, 'slow' as const, { ref: false })]);
+      const preview = this.seen || mode === 'snapshot' ? await attempt : await Promise.race([attempt, delay(160, 'slow' as const, { ref: false })]);
       if (preview === 'slow') pending = attempt;
       else if (preview) {
         signal.throwIfAborted();
@@ -615,7 +615,10 @@ export class LiveWindow implements Surface {
     const parallel = !settle || answered;
     // A snapshot and a tree share the driver's token namespace. Finish the
     // outstanding read before asking for fresh tokens.
-    const walk = pending ? pending.then(() => this.tree(signal)) : parallel ? this.tree(signal) : undefined;
+    // Only a verification read following an interrupted walk gets extra time.
+    // Keep the fresh pixels and complete control map, never reuse a partial tree.
+    const budget = mode === 'verify controls' && this.seen?.interruptedTree ? recoveryWalk : normalWalk;
+    const walk = pending ? pending.then(() => this.tree(signal)) : parallel ? this.tree(signal,false,budget) : undefined;
     const [pixels, state] = await Promise.allSettled([read(), walk]);
     if (pixels.status === 'rejected') throw pixels.reason;
     if (state.status === 'rejected') throw state.reason;
@@ -624,7 +627,7 @@ export class LiveWindow implements Surface {
     // the first live pixels arrive. Give an interrupted walk one fresh read.
     if (!parallel || (answered && !identical(current.grid, frame.grid)) ||
         (!current && this.totals.accessibilityMs >= 300 && interruptedWalk(tree))) {
-      tree = await this.tree(signal);
+      tree = await this.tree(signal,false,budget);
     }
     frame.controls = this.project(frame, tree);
     // Chrome can report a complete tree for the window frame before its tab
@@ -658,6 +661,8 @@ export class LiveWindow implements Surface {
       this.silent.clear();
     }
     this.observationDelay = afterInput ? Math.round(performance.now() - afterInput.at) : 0;
+    frame.interruptedTree = budget === normalWalk && frame.window === this.options.window &&
+      !frame.controls && !!this.options.driver && !this.options.foreground && interruptedWalk(tree);
     this.seen = frame;
     return frame;
   }
@@ -679,9 +684,13 @@ export class LiveWindow implements Surface {
     return frame;
   }
 
-  async native(frame: Frame, signal: AbortSignal) {
-    if (this.seen !== frame || this.seen.window !== this.options.window || !frame.controls) return;
-    return (await this.sharp(signal, frame.controls.title))?.data;
+  async native(frame: Frame, signal: AbortSignal, readbackTitle?: string) {
+    if (this.seen !== frame || this.seen.window !== this.options.window) return;
+    // A transient UIA failure does not invalidate an independent pixel read.
+    // sharp still requires a fresh, matching PID, HWND, title and window frame.
+    const title = frame.controls?.title ?? readbackTitle;
+    if (title === undefined) return;
+    return (await this.sharp(signal, title))?.data;
   }
 
   /** The window's own pixels, not reduced for the model. */
