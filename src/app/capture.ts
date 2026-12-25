@@ -51,16 +51,6 @@ const api = {
     live.set(name, screen);
     void follow(screen).catch(() => {}).finally(() => { if (live.get(name) === screen) live.delete(name); });
   },
-  /** Full resolution, local use only. Lossy model previews cannot prove a boundary is closed. */
-  async lossless(name: string) {
-    const frame = live.get(name)?.latest;
-    if (!frame || frame.displayWidth * frame.displayHeight > 16_000_000) return;
-    const canvas = new OffscreenCanvas(frame.displayWidth, frame.displayHeight);
-    const context = canvas.getContext('2d');
-    if (!context) return;
-    context.drawImage(frame, 0, 0);
-    return new Uint8Array(await (await canvas.convertToBlob({ type: 'image/png' })).arrayBuffer());
-  },
   async shoot(name: string, settle: boolean) {
     const screen = live.get(name);
     if (!screen) throw new Error('Screen not captured.');

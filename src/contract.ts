@@ -17,16 +17,15 @@ export const appSchema = z.strictObject({
 export type App = z.infer<typeof appSchema>;
 
 export type Point = [number, number];
-export type Area = [number, number, number, number];
 export type Size = { width: number; height: number };
 export type Rect = Size & { x: number; y: number };
 export type Modifier = 'ctrl' | 'shift' | 'alt' | 'meta';
 export type Chord = { hold: Modifier[]; key: string };
 
 export type Input =
-  | { kind: 'click'; at: Point; hold: Modifier[]; localEdit?: boolean; effect?: 'tool' | 'change' | 'fill'; within?: Area }
+  | { kind: 'click'; at: Point; hold: Modifier[]; localEdit?: boolean }
   | { kind: 'double_click' | 'right_click' | 'hover'; at: Point; hold: Modifier[] }
-  | { kind: 'drag'; path: [Point, Point, ...Point[]]; hold: Modifier[]; effect?: 'stroke' | 'drop' }
+  | { kind: 'drag'; path: [Point, Point, ...Point[]]; hold: Modifier[] }
   | { kind: 'scroll'; at: Point; direction: 'up' | 'down' | 'left' | 'right'; amount: number }
   | { kind: 'type'; text: string; at?: Point }
   | { kind: 'key'; chord: Chord; following?: Chord[] };
@@ -139,13 +138,12 @@ export function* groupKeys(steps: unknown[]) {
 }
 
 const verbs = {
-  click: z.object({ click: point, hold, localEdit: z.boolean().optional(), effect: z.enum(['tool','change','fill']).optional(), within: area.optional() })
+  click: z.object({ click: point, hold, localEdit: z.boolean().optional() })
     .transform(({ click: at, ...options }) => ({ kind: 'click' as const, at, ...options })),
   double_click: z.object({ double_click: point, hold }).transform(v => ({ kind: 'double_click' as const, at: v.double_click, hold: v.hold })),
   right_click: z.object({ right_click: point, hold }).transform(v => ({ kind: 'right_click' as const, at: v.right_click, hold: v.hold })),
   hover: z.object({ hover: point, hold }).transform(v => ({ kind: 'hover' as const, at: v.hover, hold: v.hold })),
-  drag: z.object({ drag: path, hold, effect: z.enum(['stroke','drop']).optional() })
-    .transform(({ drag: path, ...options }) => ({ kind: 'drag' as const, path, ...options })),
+  drag: z.object({ drag: path, hold }).transform(v => ({ kind: 'drag' as const, path: v.drag, hold: v.hold })),
   scroll: z.object({ scroll: point, direction: z.enum(['up', 'down', 'left', 'right']).default('down'), amount: z.number().min(1).max(50).default(3) })
     .transform(v => ({ kind: 'scroll' as const, at: v.scroll, direction: v.direction, amount: Math.round(v.amount) })),
   type: z.object({ type: z.string().min(1).max(12000), at: point.optional() }).transform(v => ({ kind: 'type' as const, text: v.type.replace(/\r\n?/g, '\n'), at: v.at })),
@@ -199,15 +197,6 @@ export function parseStep(raw: unknown, view: Size): Step {
   const parsed = verbs[verb].safeParse(raw);
   if (!parsed.success) throw new StepError(`Invalid "${verb}": ${parsed.error.issues[0]?.message ?? 'wrong format'}.`);
   const step: Step = parsed.data;
-  if (step.kind === 'click' && (step.effect === 'fill' || step.within)) {
-    if (step.effect !== 'fill' || !step.within || step.hold.length || step.localEdit) {
-      throw new StepError('Use a plain click with effect "fill" and within [left,top,right,bottom] around the closed region, including an outside margin.');
-    }
-    const [left, top, right, bottom] = step.within, [x,y] = step.at;
-    if (left >= x || top >= y || x >= right-1 || y >= bottom-1 || right > view.width || bottom > view.height) {
-      throw new StepError('The fill point must be inside the visible bounds, away from all four edges.');
-    }
-  }
   if (step.kind === 'zoom') {
     const [left, top, right, bottom] = step.area;
     if (right - left < 24 || bottom - top < 24 || right > view.width || bottom > view.height) {

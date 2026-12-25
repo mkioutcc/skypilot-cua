@@ -40,7 +40,6 @@ export interface Eye {
   screens(): [Screen, ...Screen[]];
   shoot(screen: Screen, settle: boolean, signal: AbortSignal): Promise<Frame>;
   grid(screen: Screen): Promise<Grid>;
-  lossless?(screen: Screen): Promise<string | undefined>;
 }
 
 /** What the operating system knows about windows. */
@@ -79,14 +78,6 @@ class ScreenView implements Surface {
 
   peek() {
     return this.body.eye.grid(this.screen);
-  }
-
-  async native(frame: Frame, signal: AbortSignal) {
-    const valid = () => this.seen === frame && this.body.shell.reachable() && this.body.shell.foreground() === this.front;
-    if (!valid()) return;
-    const image = await this.body.eye.lossless?.(this.screen);
-    signal.throwIfAborted();
-    if (valid()) return image;
   }
 
   async perform(step: Input, signal: AbortSignal) {

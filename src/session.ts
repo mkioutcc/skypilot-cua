@@ -17,11 +17,10 @@ import { Timing } from './timing.js';
 import type { Trace } from './trace.js';
 import { Navigation } from './navigation.js';
 import { staticInstructions, turnDirectives } from './prompt.js';
-import { cell, changedCells, dragEvidence, identical, mostlySame, sameEvidence, sameView, type Frame, type Observation } from './view.js';
-import { inspectFill, pointChanged, VisualChecks, sameSurface, type FillCheck, type FillResult } from './visual.js';
+import { cell, changedCells, dragEffect, identical, mostlySame, sameEvidence, sameView, type Frame, type Observation } from './view.js';
 import { AddressBlocked, opensTab } from './address.js';
 import { Progress } from './progress.js';
-import { Changed, NeedsDesktop, Taken, Unsent, followAction, type ObservationMode, type Phase, type Stage, type Surface, type World } from './world.js';
+import { Changed, NeedsDesktop, Taken, Unsent, followAction, type Phase, type Stage, type Surface, type World } from './world.js';
 import { channel } from './input.js';
 import { InputLanguageError } from './language.js';
 
@@ -35,19 +34,6 @@ type Outcome =
 export type Result = (Outcome | { kind: 'stopped' | 'failed'; reason: string }) & { metrics: ReturnType<Session['status']> };
 
 const silent: Stage = { phase() {}, show() {}, async review() {} };
-
-function fillFeedback(result: FillResult) {
-  const observation = {
-    unavailable: 'The original pixels could not be compared. This is not evidence that the click failed.',
-    'different view': 'The view changed. Inspect the original window and region.',
-    leak: 'The new color was seen outside the intended boundary. Inspect the spill before any correction.',
-    unchanged: 'The intended region still looks unchanged. Inspect the selected tool and color.',
-    partial: 'Only part of the intended region changed. Inspect its boundaries and colors.',
-    verified: 'The fill is visible inside the boundary.',
-  }[result.result];
-  return 'Fill click already sent once. ' + observation +
-    ' Later actions were withheld. Inspect the fresh image, wait or zoom as needed. Do not repeat this click. Correct only a visible problem or use ask to explain what is unresolved.';
-}
 
 function isSelfContainedRequest(goal: string): boolean {
   // Quoted labels and literal field contents (e.g. an "IT" tab) are not pronouns.
@@ -66,7 +52,7 @@ function batchableControl(step: Input, item: Control): boolean {
   if (item.selectable || item.addressBar) return false;
   if (step.kind === 'type') return item.role === 'Edit' && fieldPurpose(item) !== 'message' &&
     !/[\r\n]/u.test(step.text) && matchesValue(item, '');
-  return step.kind === 'click' && !step.hold.length && !step.localEdit && !step.effect && !submitLabel.test(item.label) &&
+  return step.kind === 'click' && !step.hold.length && !step.localEdit && !submitLabel.test(item.label) &&
     (item.role === 'CheckBox' || item.role === 'RadioButton' || (item.role === 'Button' && !!item.toggle));
 }
 
@@ -119,8 +105,7 @@ export class Session {
     localCompletions: 0, verifiedFields: 0, conditionWaits: 0, eventWakeups: 0, batchedKeys: 0,
     verifiedActions: 0, batchedRefs: 0, fastModelCalls: 0, methodHits: 0, methods: {} as Record<string, number>,
     learnedRoutes: 0, reusedSteps: 0, verifiedSelections: 0, unexpectedSelections: 0,
-    dragsWithLocalChange: 0, unconfirmedDrags: 0, uncertainInputs: 0, strategyChanges: 0,
-    verifiedFills: 0, refusedFills: 0, unconfirmedFills: 0, interruptedInputs: 0,
+    dragsWithLocalChange: 0, unconfirmedDrags: 0, uncertainInputs: 0, interruptedInputs: 0, strategyChanges: 0,
   };
 
   constructor(
@@ -232,7 +217,6 @@ export class Session {
       firstActionMs: this.stats.firstActionMs ?? undefined, terminalSubmissions: this.stats.terminalSubmissions,
       terminalWaitMs: this.stats.terminalWaitMs, uncertainInputs: this.stats.uncertainInputs, captures: this.stats.captures,
       dragsWithLocalChange: this.stats.dragsWithLocalChange, unconfirmedDrags: this.stats.unconfirmedDrags,
-      verifiedFills: this.stats.verifiedFills, refusedFills: this.stats.refusedFills, unconfirmedFills: this.stats.unconfirmedFills,
       interruptedInputs: this.stats.interruptedInputs });
     if (outcome.kind === 'done') this.ledger.recordMilestone(brief({ done: outcome.answer, proof: outcome.evidence }));
     else this.tell('user', `[That task ended: ${outcome.kind === 'planned' ? 'plan only' : outcome.reason}]`);
@@ -371,13 +355,13 @@ export class Session {
     }
   }
 
-  private async look(world: World, signal: AbortSignal, settle = false, mode?: ObservationMode) {
+  private async look(world: World, signal: AbortSignal, settle = false, preferSnapshot = false) {
     this.enter('looking');
     const start = performance.now();
     if (this.active !== '@cua' && world.follow) this.active = world.follow(this.active);
     const surface = this.surface(world);
     try {
-      const frame = await surface.observe(signal, settle, mode);
+      const frame = await surface.observe(signal, settle, preferSnapshot);
       if (frame.controls && !frame.screen && this.active !== '@cua') {
         const { app, title } = frame.controls;
         this.ledger.anchoredWindow = { app:sanitizeLabel(app), title:sanitizeLabel(title, 120) };
@@ -620,16 +604,7 @@ export class Session {
     const said: string[] = [];
     let still = 0;
     const progress = new Progress();
-    let visual = new VisualChecks();
-    const reconcileFill = (phase: 'recheck' | 'completion', frame: Frame, result: FillResult) => {
-      this.trace('verification',{turn:this.turns,kind:'fill',phase,...result});
-      const change = visual.updateFill(frame,result.result === 'verified');
-      this.stats.verifiedFills += change;
-      this.stats.unconfirmedFills -= change;
-      if (result.result !== 'verified') this.tell('user','[' + fillFeedback(result) + ']');
-      else if (change > 0) this.tell('user','[The previous fill is now visible inside its boundary. No click was repeated. Inspect the result before continuing.]');
-    };
-    let pendingDrag: { alias: string; before: Frame; step: Extract<Input, { kind: 'drag' }>; partial: boolean } | undefined;
+    let pendingDrag: { alias: string; before: Frame; step: Extract<Input, { kind: 'drag' }> } | undefined;
     let unsupportedClaims = 0;
     let unconfirmed: Input[] = [];
     let editCandidate: { frame: Frame; at: Point } | undefined;
@@ -651,7 +626,7 @@ export class Session {
     const inspected = new Set<string>();
     let recovered = false;
     const plan: Input[] = [];
-    const see = (settle = false, mode?: ObservationMode) => this.look(world, signal, settle, mode);
+    const see = (settle = false) => this.look(world, signal, settle);
     let uiDiff = '';
     let pendingVerify = false;
     const independent = world.kind === 'window' && this.options.execute && this.words.final && !this.corrections.length &&
@@ -695,7 +670,7 @@ export class Session {
         }
       }
     }
-    let frame = await see(false,allowExact && toggleHint(this.words.text) ? 'snapshot' : undefined);
+    let frame = await this.look(world,signal,false,allowExact && toggleHint(this.words.text));
     // Never replay across windows, on a desktop overview, or after a correction during observation.
     const goal = frame.controls ? windowRequest(this.words.text, frame.controls.app, frame.controls.title) : this.words.text;
     if (independent && eligible(goal) && !frame.screen && !this.corrections.length) {
@@ -753,7 +728,6 @@ export class Session {
         recovered = false;
         this.navigation?.cancel(false);
         progress.clear();
-        visual = new VisualChecks();
         pendingDrag = undefined;
         still = unsupportedClaims = 0;
         unconfirmed = [];
@@ -798,12 +772,7 @@ export class Session {
         for (const [name, surface] of world.views) if (surface.primaryDisplay) inspected.add(name);
       }
       const initialView = this.active;
-      const initialSurface = this.surface(world);
       let checkpoint: Frame | undefined;
-      let fillCheck: FillCheck | undefined;
-      let verifyPoint: Point | undefined;
-      let pixelClicked = false;
-      let proposed: unknown;
       let changedDrags = 0;
       let interrupted = false;
       let uncertainDelivery = false;
@@ -812,6 +781,12 @@ export class Session {
       const continuation = remaining.shift();
       let reuse = !continuation && this.turns < maxTurns ? this.navigation?.next() : undefined;
       const local = !!(reuse || continuation);
+      // Pass the route result to the agent on its next turn, without vetoing
+      // the answer or asking for another model call just to verify navigation.
+      if (!local && pendingDestination) {
+        if (!pendingDestination(seen)) this.tell('user','[The saved route did not confirm its destination. Inspect the current page and decide how to continue.]');
+        pendingDestination = undefined;
+      }
       if (draftOnly && !continuation) return {kind:'blocked',reason:'未能確認完整草稿，已停止，未送出。'};
       let condition = continuation;
       let expected: Control | undefined;
@@ -857,27 +832,21 @@ export class Session {
       if (lens) this.stats.focusedFrames++;
       this.enter(local ? 'acting' : 'thinking');
       let nativeStep = false;
-      // Cancel once for a real layout change. On a dynamic view let the next
-      // answer finish, but never send an action against the superseded layout.
-      let superseded = false;
-      const watching = this.active !== '@cua' && !local && final ? this.outdated(world, seen, AbortSignal.any([turn, begun.signal]), signal).then(late => {
-        superseded = late;
-        if (late && !renewed) stale.abort();
-      }) : undefined;
+      // Refresh a loading page once. Further repaints must not discard the
+      // reply. The surface still checks the actual target and focus at dispatch.
+      const watching = !renewed && this.active !== '@cua' && !local && final
+        ? this.outdated(world, seen, AbortSignal.any([turn, begun.signal]), signal).then(late => { if (late) stale.abort(); })
+        : undefined;
       try {
         const source = reuse ? [reuse] : continuation ? [{}] : this.reply(world, seen, turn, signal, uiDiff, pendingVerify, lens);
         pendingVerify = false;
         uiDiff = '';
         for await (let raw of source) {
-          proposed = raw;
           if (!written.length) {
             begun.abort();
             await watching;
             turn.throwIfAborted();
             if (!local) this.schema = undefined;
-          }
-          if (superseded && !(raw && typeof raw === 'object' && 'done' in raw && Object.keys(raw).every(k => ['done', 'proof', 'evidenceArea'].includes(k)))) {
-            throw new Changed('The view changed during planning. No action was sent.');
           }
           // A stroke has its own readback. A later, non-drag operation needs
           // the new view and its own references before it can be planned.
@@ -928,8 +897,8 @@ export class Session {
             }
             this.active = '@cua';
             nativeStep = true;
-            if ((receipt.uncertain || this.computer.needsObservation) && !turn.aborted) {
-              if (receipt.uncertain) this.stats.uncertainInputs++;
+            if (receipt.uncertain && !turn.aborted) {
+              this.stats.uncertainInputs++;
               this.enter('looking');
               await this.computer.checkInput(turn);
             }
@@ -986,19 +955,6 @@ export class Session {
           const step = parseStep(resolved.raw, seen);
           const plain = step.kind === 'click' && !step.hold.length;
           let target = resolved.item ?? (plain ? toggleAt(seen.controls, step.at) : undefined);
-          // A previous click may have changed the tool or the pixels around a
-          // subsequent target. Its image belongs to the next decision only.
-          if (pixelClicked && isInput(step) && step.kind !== 'key' && (step.kind !== 'type' || step.at)) {
-            ended = 'look first';
-            fact = 'Previous click sent once. Later pointer actions were not sent. Inspect this fresh frame and choose the next target.';
-            break;
-          }
-          if (step.kind === 'click' && (step.effect || !target) && acted) { ended = 'look first'; break; }
-          if (step.kind === 'click' && step.effect === 'fill' &&
-              (target || seen.controls?.items.some(item=>contains(item.rect,step.at)))) {
-            visual.record('unsent click',this.surface(world),seen,step.at,false);
-            throw new StepError('Use a fill point on the visible surface, outside controls.');
-          }
           const canBatch = resolved.item && isInput(step) && !seen.screen && !!this.surface(world).readState &&
             !condition && !reuse && !(raw && typeof raw === 'object' && 'readNumber' in raw) &&
             batchableControl(step, resolved.item) && unique(seen.controls, resolved.item.label, resolved.item.role) === resolved.item;
@@ -1058,48 +1014,6 @@ export class Session {
               fact = 'The launch already supplied the requested empty new tab. No extra tab or later steps were sent. Use this tab for the URL.';
               break;
             }
-            const surface = this.surface(world);
-            if (step.kind === 'click' && visual.uncertain(surface,seen,step.at)) {
-              // This belongs to the existing receipt. A second label on the
-              // same target must not create another outstanding edit.
-              ended = 'unconfirmed click';
-              fact = 'This click may have arrived. Inspect the original result without repeating it. No new click or later step was sent.';
-              remaining = [];
-              task = undefined;
-              this.navigation?.cancel(false);
-              break;
-            }
-            if (step.kind === 'click' && !target && !acted) {
-              const check = await visual.click(step,seen,surface,turn,async () => {
-                const current = await see(false,'verify controls');
-                if (this.active !== initialView || this.surface(world) !== surface) return;
-                // A new region's preflight may be the first usable observation
-                // of the previous edit. Check it before replacing the crop.
-                if (visual.fillPending) {
-                  const prior = await visual.confirm(surface,current,turn);
-                  turn.throwIfAborted();
-                  if (prior?.result === 'verified') reconcileFill('recheck',current,prior);
-                }
-                return current;
-              });
-              turn.throwIfAborted();
-              if (typeof check === 'string') {
-                this.trace('verification', {turn:this.turns, kind:'fill', phase:'before', result:check, delivery:'not sent'});
-                this.stats.refusedFills++;
-                visual.record('fill',surface,seen,step.at,false);
-                ended = 'fill refused';
-                fact = (check === 'open' ? 'The connected region reaches the outside margin. Inspect and close the gap before filling.' :
-                  check === 'changed' ? 'The region changed since the last observation. Inspect its boundary again.' :
-                  'Cannot verify the boundary in the original image. Inspect a lossless view of the whole region.') +
-                  ' No click or later action was sent. Do not claim the requested fill is complete.';
-                break;
-              }
-              fillCheck = check;
-              if (fillCheck) this.trace('verification', {turn:this.turns, kind:'fill', phase:'before', result:'closed', expected:fillCheck.region.count});
-            }
-            if (step.kind === 'drag' && pendingDrag?.alias === this.active && isDeepStrictEqual(pendingDrag.step.path, step.path)) {
-              throw new StepError('That gesture is still unconfirmed. Inspect the result and do not replay it.');
-            }
             if (!local) this.timing.mark('firstInputMs');
             if (condition && 'field' in condition) writing = resolved.item;
             if (!writing && step.kind === 'type' && target && fieldPurpose(target) === 'message') {
@@ -1117,65 +1031,31 @@ export class Session {
             if (step.kind === 'key' && step.following) this.stats.batchedKeys += step.following.length + 1;
             if (target) this.stats.grounded++;
             if (reuse) this.stats.reusedSteps++;
-            else if (pendingDestination?.(seen)) pendingDestination = undefined; // Continued from the verified destination.
             this.dispatched++;
             acted++;
-            visual.sent(step);
-            if (step.kind === 'click') {
-              visual.record('unsent click',surface,seen,step.at,true);
-            }
-            if (step.kind === 'click' && !canBatch) {
-              pixelClicked = true;
-              if (step.effect === 'change' || step.localEdit) verifyPoint = step.at;
-            }
             if (step.kind === 'drag') {
               const before = checkpoint ?? seen;
               this.navigation?.cancel(false);
               checkpoint = await see();
-              let evidence = dragEvidence(before, checkpoint, step.path, step.effect);
+              let effect = dragEffect(before, checkpoint, step.path);
               // Rendering can lag behind mouse-up. Wait only for a new
               // observation. Never issue another drag to test delivery.
-              if ((evidence.effect === 'unchanged' || evidence.effect === 'partial') && !revision.aborted) {
+              if (effect === 'unchanged' && !revision.aborted) {
                 checkpoint = await see(true);
-                evidence = dragEvidence(before, checkpoint, step.path, step.effect);
+                effect = dragEffect(before, checkpoint, step.path);
               }
-              const {effect} = evidence;
-              this.trace('verification', { turn:this.turns, kind:'drag', phase:'after', ...evidence });
               if (effect !== 'path' && effect !== 'endpoints') {
                 this.stats.unconfirmedDrags++;
-                if (!pendingDrag?.partial) pendingDrag = { alias: initialView, before, step, partial:effect !== 'unchanged' };
+                if (effect === 'unchanged') pendingDrag = { alias: this.active, before, step };
                 fact = 'Drag sent once. ' + (effect === 'unchanged' ? 'No visible change along its path or at both ends.' :
-                  effect === 'partial' ? 'Only part of the requested gesture is visible. Check both ends and any missing segments.' :
                   'The view changed or local pixels could not be compared.') +
                   ' Later actions were not sent. Check the actual target area, focus, tool state and overlays. Try another approach. Do not replay the drag automatically.';
                 ended = 'drag readback';
                 break;
               }
-              if (pendingDrag?.alias === this.active && !pendingDrag.partial) pendingDrag = undefined;
+              pendingDrag = undefined;
               changedDrags++;
               this.stats.dragsWithLocalChange++;
-              visual.watch(surface,before,step);
-              if (effect === 'endpoints') {
-                ended = 'drop readback';
-                fact = 'Both endpoints changed. Inspect the actual destination before continuing. Later actions were not sent.';
-                break;
-              }
-              if (effect === 'path' && !revision.aborted) {
-                const result = await visual.stroke(step,checkpoint,surface,turn,async () => {
-                  this.trace('verification',{turn:this.turns,kind:'boundary',phase:'reread',result:'unavailable'});
-                  checkpoint = await see();
-                  turn.throwIfAborted();
-                  if (surface === this.surface(world) && dragEvidence(before,checkpoint,step.path,step.effect).effect === 'path') return checkpoint;
-                });
-                if (result) {
-                  this.trace('verification',{turn:this.turns,kind:'boundary',phase:'after',result});
-                  if (result !== 'closed') {
-                    ended = 'boundary unconfirmed';
-                    fact = 'The outline may be open or its boundary could not be verified. Inspect the joins at high detail. No later actions were sent.';
-                    break;
-                  }
-                }
-              }
               if (!mostlySame(before.grid, checkpoint.grid) || revision.aborted) {
                 ended = 'layout changed';
                 fact = 'The layout changed during the drag. Inspect the new view before continuing.';
@@ -1198,10 +1078,6 @@ export class Session {
             if (reuse || condition || readback || expected || (batchedToggles.length && !canBatch) ||
                 (resolved.item && ['TabItem', 'TreeItem', 'MenuItem', 'Hyperlink'].includes(resolved.item.role)) ||
                 (step.kind === 'type' && target && fieldPurpose(target) === 'message')) { ended = 'verify control'; break; }
-            if (fillCheck || verifyPoint || (step.kind === 'click' && step.effect === 'tool')) {
-              ended = 'visual readback';
-              break;
-            }
           } else if (step.kind === 'open') {
             if (!this.options.execute) return { kind: 'blocked', reason: `Planning only. The first step is to open ${step.app}.` };
             this.enter('acting');
@@ -1275,21 +1151,14 @@ export class Session {
           fact = error.message + (error instanceof Unsent ? ' No input sent.' : ' Delivery uncertain. Do not repeat the action.') +
             ' Remaining actions cancelled. Inspect the new view before choosing another action.';
         } else if (error instanceof StepError) {
-          if (this.options.execute) visual.rejectedStep(proposed);
           if (++confused > 3) throw new AgentError(`The model could not continue: ${error.message}`);
           fact = error.message + (nativeStep ? ' Inspect the earlier Cua receipts. Do not replay them.' :
             acted ? ' The steps before it were sent.' : ' Nothing was sent.');
         } else throw error;
         const last = steps.at(-1);
-        const unsent = error instanceof Unsent || (error instanceof Changed && error.delivery === 'not sent');
-        if (interrupted && last?.kind === 'click') {
-          visual.record(unsent ? 'unsent click' : 'interrupted',this.surface(world),seen,last.at,false);
-          if (fillCheck) visual.record('fill',this.surface(world),seen,last.at,false);
-        }
         if (interrupted && last?.kind === 'drag') {
           this.stats.unconfirmedDrags++;
-          if (!pendingDrag?.partial) pendingDrag = {alias:initialView, before:checkpoint ?? seen, step:last, partial:!unsent};
-          this.trace('verification',{turn:this.turns,kind:'drag',phase:'after',effect:'interrupted'});
+          pendingDrag = {alias:this.active, before:checkpoint ?? seen, step:last};
         }
       } finally {
         begun.abort();
@@ -1305,7 +1174,6 @@ export class Session {
         continue;
       }
       if (acted || waited || revision.aborted || initialView !== this.active) renewed = false;
-      if (acted || waited || ended === 'zoom') unsupportedClaims = 0;
       if (nativeStep) {
         if (fact) this.tell('user', '[' + fact + ']');
         frame = await see();
@@ -1350,102 +1218,28 @@ export class Session {
       const settle = (acted > 0 && !writing && !submitted) || waited;
       frame = checkpoint && !interrupted && !revision.aborted ? checkpoint : await see(settle || interrupted);
       editCandidate = undefined;
-      // A missing image is not evidence of a failed edit. Count comparable
-      // observations, not read attempts. Only re-read the same target; there
-      // is no path back to input dispatch from this loop.
-      const readFill = async (stage: 'after' | 'recheck' | 'completion', inspect: () => Promise<FillResult | undefined>) => {
-        let samples = 0, missing = 0;
-        while (!revision.aborted) {
-          const result = await inspect();
-          if (!result || revision.aborted) return;
-          this.trace('verification',{turn:this.turns,kind:'fill',phase:'sample',stage,
-            attempt:samples+missing+1, controls:!!frame.controls, ...result});
-          if (result.result === 'different view' || result.result === 'leak') return result;
-          if (result.result === 'unavailable') {
-            if ((stage !== 'after' && visual.fillPending) || ++missing > 2) return result;
-          } else if (++samples >= (stage === 'after' ? 2 : 1)) return result;
-          frame = await see(result.result === 'unchanged' || result.result === 'partial','verify controls');
-        }
-      };
-      const confirmFill = async (stage: 'recheck' | 'completion') => {
-        const latest = await readFill(stage,() => visual.confirm(this.surface(world),frame,signal));
-        if (latest && !revision.aborted) reconcileFill(stage,frame,latest);
-      };
-      // Let a new observation resolve a pending change before the next edit.
-      if (visual.fillPending && !acted && !finish && (waited || ended === 'zoom' || ended === 'switched view')) {
-        await confirmFill('recheck');
-      }
+      // An observation neither confirms previous input nor counts as a failed action.
       if (ended === 'zoom') continue;
-      if ((fillCheck || verifyPoint) && acted && !interrupted && !revision.aborted) {
-        const surface = initialSurface;
-        const current = () => initialView === this.active && surface === this.surface(world) && sameSurface(seen, frame);
-        this.navigation?.cancel(false);
-        if (fillCheck) {
-          const check = fillCheck;
-          const result = await readFill('after',async () => current() ?
-            inspectFill(check,frame,surface,signal) : {result:'different view'});
-          if (!result) continue; // A correction superseded the pending check.
-          // An image without its control map can confirm pixels, but is a poor
-          // basis for the next action. Restore the model's view before it plans
-          // a new click, keeping the strict title check at dispatch.
-          if (seen.controls && !frame.controls && current()) frame = await see(false,'verify controls');
-          if (revision.aborted) continue;
-          this.trace('verification',{turn:this.turns,kind:'fill',phase:'after',...result});
-          visual.trackFill(surface,seen,check,result.result === 'verified');
-          if (result.result !== 'verified') {
-            this.stats.unconfirmedFills++;
-            this.tell('user','[' + fillFeedback(result) + ']');
-            remaining = [];
-            task = undefined;
-            continue;
-          } else {
-            this.stats.verifiedFills++;
-            fact = 'The bounded fill changed the interior and stayed within its boundary. Inspect the actual result before finishing. Later actions were not sent.';
-          }
-        } else if (verifyPoint) {
-          const at = verifyPoint;
-          const changed = () => current() && pointChanged(seen,frame,at);
-          if (current() && !changed()) frame = await see(true);
-          const verified = changed();
-          this.trace('verification',{turn:this.turns,kind:'click',phase:'after',result:verified ? 'local change' : 'unconfirmed'});
-          visual.record('change',surface,seen,at,verified);
-          if (verified) visual.watch(surface,seen,at);
-          else {
-            fact = 'No confirmed change at the requested point. Inspect that area. Do not repeat the click or report success.';
-          }
-        }
-      }
       // A repaint can precede its accessibility tree. Refresh a missing control
       // readback once on the same view, without repeating any input.
-      const confirming = expected || edits.length || batchedToggles.length || (pendingDestination && finish?.kind === 'done');
-      if (confirming && !revision.aborted && !frame.controls && sameView(seen, frame)) frame = await see(false,'verify controls');
+      const confirming = expected || edits.length || batchedToggles.length;
+      if (confirming && !revision.aborted && !frame.controls && sameView(seen, frame)) frame = await see();
       if (batchedToggles.length && !revision.aborted) {
         const state = (f: Frame, item: Control) => {
           if (initialView !== this.active || !sameView(seen, f) || !sameWindow(seen, f)) return;
           const current = toggleState(f.controls, item);
-          if (current !== undefined) return current;
+          if (current !== undefined || (item.toggle && batch.size < 2)) return current;
           const match = unique(f.controls, item.label, item.role);
           // Windows can include a DWM border in the final tree but not the
           // cropped snapshot. Allow rounding only for readback, never dispatch.
-          const border = Math.max(Math.abs(seen.controls!.width-f.controls!.width), Math.abs(seen.controls!.height-f.controls!.height));
-          const rounding = border > 0 && border <= 2 ? 1 : 0;
+          const rounding = seen.controls?.width !== f.controls?.width || seen.controls?.height !== f.controls?.height ? 1 : 0;
           if (match && sameControl({ ...match, selected: item.selected }, item) &&
               center(match.rect).every((v, axis) => Math.abs(v - center(item.rect)[axis]!) <= rounding)) return match.selected;
         };
-        const settled = (f: Frame) => batchedToggles.every(item => {
-          const value = state(f,item);
-          return item.selected === undefined || (value !== undefined && value !== item.selected);
-        });
+        const settled = (f: Frame) => batchedToggles.every(item => item.selected === undefined || state(f, item) !== item.selected);
         frame = await this.until(world, frame, settled, revision, signal, [50, 110, 220, 420]);
         for (const [index, item] of batchedToggles.entries()) {
           const current = item.selected === undefined ? undefined : state(frame, item);
-          if (!revision.aborted && item.selected !== undefined) {
-            const confirmed = current !== undefined && current !== item.selected;
-            this.trace('verification',{turn:this.turns,kind:'control',phase:'after',
-              result:confirmed ? 'verified' : current === undefined ? 'unavailable' : 'unchanged'});
-            visual.record('control',this.surface(world),seen,center(item.rect),confirmed);
-            if (confirmed) visual.record('interrupted',this.surface(world),seen,center(item.rect),true);
-          }
           if (current !== undefined && !assisted && !revision.aborted) {
             if (current === item.selected) this.surface(world).unchangedToggle?.(item);
             this.surface(world).feedback?.(item, current !== item.selected);
@@ -1459,24 +1253,17 @@ export class Session {
         }
       }
       if (edits.length && !revision.aborted) {
-        let incomplete = false;
-        for (const {item, text} of edits) {
+        const confirmed = edits.filter(({item, text}) => {
           const field = unique(frame.controls, item.label, 'Edit');
-          const confirmed = !!field && sameWindow(seen, frame) && sameControl(field, item) && matchesValue(field, text);
-          visual.record('control',this.surface(world),seen,center(item.rect),confirmed);
-          if (confirmed) this.stats.verifiedFields++;
-          else incomplete = true;
-        }
-        if (incomplete) fact += ' Field write unconfirmed. Inspect the current values before acting.';
+          return field && sameWindow(seen, frame) && sameControl(field, item) && matchesValue(field, text);
+        }).length;
+        this.stats.verifiedFields += confirmed;
+        if (confirmed !== edits.length) fact += ' Field write unconfirmed. Inspect the current values before acting.';
       }
       if (changedDrags) this.tell('user', '[Local changes observed for ' + changedDrags + ' drag(s). Inspect the actual result before claiming success.]');
-      if (pendingDrag?.alias === this.active && !interrupted && !acted) {
-        const evidence = dragEvidence(pendingDrag.before, frame, pendingDrag.step.path, pendingDrag.step.effect);
-        if (evidence.effect === 'path' || evidence.effect === 'endpoints') {
-          const surface = this.surface(world);
-          visual.watch(surface,pendingDrag.before,pendingDrag.step);
-          if (evidence.effect === 'path') await visual.stroke(pendingDrag.step,frame,surface,signal);
-          this.trace('verification',{turn:this.turns,kind:'drag',phase:'late',...evidence});
+      if (pendingDrag?.alias === this.active) {
+        const effect = dragEffect(pendingDrag.before, frame, pendingDrag.step.path);
+        if (effect === 'path' || effect === 'endpoints') {
           pendingDrag = undefined;
           this.tell('user', '[A later observation shows local changes at the previous drag. Inspect the result.]');
         }
@@ -1491,9 +1278,7 @@ export class Session {
         if (sameWindow(seen, frame)) {
           frame = await this.until(world, frame, f => !!selected(expected!, seen, f), revision, signal, [50, 110, 220, 420]);
         }
-        const confirmed = !!selected(expected, seen, frame);
-        if (!revision.aborted) visual.record('control',this.surface(world),seen,center(expected.rect),confirmed);
-        if (confirmed) {
+        if (selected(expected, seen, frame)) {
           if (!assisted && !revision.aborted) this.surface(world).feedback?.(expected, true);
           this.stats.verifiedActions++;
           selectedPage = expected;
@@ -1521,9 +1306,7 @@ export class Session {
       if (writing && condition && 'field' in condition && !revision.aborted) {
         const field = condition;
         frame = await this.until(world, frame, f => fieldChanged(writing!, field, seen, f), revision, signal, [50, 120, 240]);
-        const confirmed = fieldChanged(writing, field, seen, frame);
-        if (!revision.aborted) visual.record('control',this.surface(world),seen,center(writing.rect),!!confirmed);
-        if (!revision.aborted && !confirmed) {
+        if (!revision.aborted && !fieldChanged(writing, field, seen, frame)) {
           this.navigation?.cancel();
           remaining = [];
           task = undefined;
@@ -1534,7 +1317,7 @@ export class Session {
           this.stats.verifiedFields++;
         }
       }
-      if (readback && !revision.aborted && !assisted && final && !visual.pending && !pendingDrag) {
+      if (readback && !revision.aborted && !assisted && final) {
         const start = performance.now();
         const number = await readNumber(readback, seen, frame, async () => frame = await see(), signal);
         this.stats.readbackMs += Math.round(performance.now() - start);
@@ -1578,7 +1361,7 @@ export class Session {
           fact = 'The expected page or field did not appear or changed. No remaining input was sent. Inspect the new view.';
         }
       }
-      if (task && !remaining.length && !revision.aborted && !visual.pending && !pendingDrag && (task.route ? this.stats.directSteps === task.route.length :
+      if (task && !remaining.length && !revision.aborted && (task.route ? this.stats.directSteps === task.route.length :
           task.fields?.length === filled.length) && task.matches(frame)) {
         const confirmed = await see();
         if (!revision.aborted && task.stable(frame, confirmed)) {
@@ -1605,25 +1388,6 @@ export class Session {
       const changedView = acted > 0 && !identical(seen.grid, frame.grid);
       if (changedView || ended === 'layout changed') uiDiff = diffControls(seen.controls, frame.controls);
       if (finish?.kind === 'done') {
-        const reverted = !acted && visual.lostResult(this.surface(world),frame);
-        if (reverted) {
-          this.trace('verification',{turn:this.turns,kind:reverted,phase:'completion',result:'unconfirmed'});
-          if (++unsupportedClaims >= 2) return {kind:'blocked',reason:'重看目標區域後仍無法確認先前的操作結果，未重送輸入。'};
-          this.tell('user','[The previous ' + reverted + ' is no longer confirmed in this view. Check the original target, wait or zoom if needed, or explain the unresolved result with ask. Do not replay the input.]');
-          continue;
-        }
-        if (!acted) await confirmFill('completion');
-        if (revision.aborted) continue;
-        if (visual.pending) {
-          this.trace('verification',{turn:this.turns,kind:visual.pending,phase:'completion',result:'unconfirmed'});
-          if (++unsupportedClaims >= 2) return {kind:'blocked',reason:visual.reason};
-          this.tell('user', '[Unconfirmed ' + visual.pending + '. A stable image is not proof. Inspect the actual target, fix the unresolved result, or explain what remains with ask. Do not replay an uncertain action.]');
-          continue;
-        }
-        // A stable intermediate page cannot substantiate completion of a named route.
-        if (!acted && pendingDestination && (!pendingDestination(seen) || !pendingDestination(frame))) {
-          return { kind: 'blocked', reason: '無法確認已到達指定的導覽目標，已停止。' };
-        }
         if (requested && !acted && !requested.stable(seen,frame)) {
           return {kind:'blocked',reason:'目前讀回的狀態與要求不符，無法確認完成。'};
         }
@@ -1632,14 +1396,8 @@ export class Session {
           continue;
         }
         if (pendingDrag) {
-          this.trace('verification',{turn:this.turns,kind:'drag',phase:'completion',result:'unconfirmed'});
           if (++unsupportedClaims >= 2) return { kind: 'blocked', reason: 'No visible result at the drag target. The requested change is unconfirmed.' };
           this.tell('user', '[No visible result at the drag target. A pointer or toolbar change is insufficient evidence. Inspect the image, try a different strategy, or report the unresolved step with ask.]');
-          continue;
-        }
-        if (!finish.proof && (this.stats.dragsWithLocalChange || this.stats.verifiedFills)) {
-          if (++unsupportedClaims >= 2) return {kind:'blocked',reason:'尚未取得操作結果的具體畫面證據，請檢查目標區域。'};
-          this.tell('user','[Describe the visible result at the actual target in proof. If unsure, inspect the area or explain the unfinished work with ask.]');
           continue;
         }
         // A claim holds for the image the model saw, not for the effect of steps in the same reply.
@@ -1690,7 +1448,7 @@ export class Session {
         editCandidate = { frame, at: click.at };
         this.tell('user', '[No local pixel change at the click. This alone does not prove failure. Only for a reversible canvas edit, if you can see the intended mark is absent, choose a new {"click":[x,y],"localEdit":true} there to use the guarded pointer. Never use for controls or uncertain actions.]');
       }
-      if (guided && !acted && !waited && !fact && !pendingDrag && !visual.pending) {
+      if (guided && !acted && !waited && !fact && !pendingDrag) {
         if (++chatty > 1) return { kind: 'done', answer: said.join('\n'), evidence: '' };
         this.tell('user', '[Your marks and reply are on the screen. Write done if that answers the request, otherwise go on.]');
       }

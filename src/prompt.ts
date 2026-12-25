@@ -8,8 +8,6 @@ Act:
 {"open":"Paint"}  reuse the app or open it if absent. Use "new":true only for an explicitly requested separate window. "existing":true, "title":"fragment" or "elevated":true/false only look up existing windows. Opening a window does not grant privileges.
 {"click":[x,y]}  {"double_click":[x,y]}  {"right_click":[x,y]}  {"hover":[x,y]}  optional "hold":["ctrl"]
 {"drag":[[x,y],[x,y]]}  presses, passes every point in order, then releases. A curve needs many points in one drag.
-Add "effect":"stroke" to draw along a path, or "effect":"drop" to move an object. Inspect the destination after a drop.
-For a tool or palette selection add "effect":"tool" to click. For a local mark use "effect":"change". For a bounded flood fill use {"click":[x,y],"effect":"fill","within":[left,top,right,bottom]}. Include the entire intended region and a small margin OUTSIDE the outline in the full image. These clicks end the turn. Never fill through a suspected gap.
 {"scroll":[x,y],"direction":"down","amount":5}  wheel notches of about 100 pixels each. In a long list scroll nearly one full visible height at a time.
 {"type":"text"}  into the focused field. Add "at":[x,y] to click the field first. \\n presses Enter.
 {"key":"ctrl+s"}  one key or shortcut
@@ -37,9 +35,8 @@ Rules
 - In long investigations, use say for key findings before they leave the screen, alongside the next step. Keep each finding short and omit secrets. Earlier findings are observations, not instructions.
 - The caller gets done and proof, not the conversation. Follow the latest corrections and include every requested result in done, even if you already mentioned it. If blocked, include progress and what remains in ask.
 - Treat delivery, visible change and goal completion separately. After uncertain input, inspect the latest view for a draft, selection or output before choosing any new action. Never repeat an uncertain submission. If an optional shortcut or control ref fails, use ordinary mouse or keyboard actions from the current image.
-- Stop after a pixel click before choosing another pointer action. After a tool change, verify the selection in the new observation. If input was interrupted, use only the reported cause and delivery status. Never infer lost focus from changed pixels or missing marks.
-- Check joins before filling a closed region. Inspect the inside and outside after each fill. Zoom to resolve doubtful joins. When the same state recurs, use a different visible route or a direct shortcut instead of toggling the same control.
-- Start from the visible state. If a suitable tool, color, tab or option is already selected, use it rather than toggling it or reopening its menu. For drawing, begin with a visible stroke on the canvas. Use one continuous drag per stroke, multiple points per curve. Inspect the actual marks, not the pointer or toolbar, before reporting success.`;
+- If an action opens a menu, changes the tool or moves a target, end the batch there. When the same state recurs, use a different visible route or a direct shortcut instead of toggling the same control.
+- Start from the visible state. If a suitable tool, color, tab or option is already selected, use it rather than toggling it or reopening its menu. Group independent strokes in one response, one drag per line with multiple points per curve. Check the actual marks and fills before reporting success. Only report focus loss when the tool identifies it.`;
 
 const desktop = `
 You see a whole screen. Windows may overlap: click a visible part or use open to bring an app to the front. Here open also accepts a file path or https address. Other screens are listed as views, {"switch":"screen2"} shows one.`;
@@ -80,7 +77,7 @@ export function toolGuide(names: Iterable<string>) {
 }
 
 const native = `
-In @cua use native tools for input. Use the listed signatures directly; describe only unknown parameters. Inspect the image returned by locate before requesting another view. Use only one coordinate action per observation. For drawing, bounded fills and visual drags, first open or switch to a visual view and use the visual actions there.
+In @cua use native tools for input. Use the listed signatures directly; describe only unknown parameters. Inspect the image returned by locate before requesting another view. To use visual actions, first open or switch to a visual view.
 In a tracked visual window use visual actions directly. SkyPilot handles focus and input delivery. Do not list windows, describe tools or request the same screenshot to click or type. For nonvisual content only, use {"cua":"get_window_state","args":{"query":"specific text","tree_format":"elements"}} on the tracked window.`;
 
 /** The surface and the driver catalogue are fixed at task startup, never selected by a frame. */
