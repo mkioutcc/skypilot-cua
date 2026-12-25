@@ -228,9 +228,9 @@ export const device: Device = {
   },
   pressed() {
     let any = false;
-    // Read even ignored keys to drain the press latch before the shortcut changes.
+    // Drain latches for ignored keys and raise()'s unassigned 0xfc dummy key.
     for (let code = 1; code < 255; code++) {
-      if ((Number(GetAsyncKeyState(code)) & 0x8001) && !ignoredKeys.has(code)) any = true;
+      if ((Number(GetAsyncKeyState(code)) & 0x8001) && code !== 0xfc && !ignoredKeys.has(code)) any = true;
     }
     return any;
   },

@@ -324,7 +324,11 @@ export class Session {
         cause = 'input refused';
         delivery = 'not sent';
       } else if (signal.aborted) cause = 'cancelled';
-      else if (error instanceof NeedsDesktop) cause = 'receipt missing';
+      else if (error instanceof NeedsDesktop) {
+        cause = /refused to activate/i.test(error.message) ? 'activation refused' :
+          /cannot give input/i.test(error.message) ? 'window unavailable' :
+          /did not accept all input/i.test(error.message) ? 'input rejected' : 'receipt missing';
+      }
       throw error;
     } finally {
       const ms = Math.round(performance.now() - started);
