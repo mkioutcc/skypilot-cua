@@ -7,10 +7,11 @@ const maxPreallocation = 64 * 1024 * 1024;
 export function pngPixels(parts: Buffer[], width: number, height: number, channels: number, purpose: 'grid' | 'marks') {
   const stride = width * channels, length = (stride + 1) * height;
   if (!Number.isSafeInteger(length)) throw new Error('Unsupported PNG layout.');
+  const strict = purpose === 'marks';
   // One spare byte lets zlib finish in a single output buffer.
   // For unusually large headers, let zlib grow the output incrementally.
-  const chunkSize = length < maxPreallocation ? Math.max(64, length + 1) : undefined;
-  const strict = purpose === 'marks';
+  // Grid payloads can exceed the declared size. Avoid inflating them in tiny chunks.
+  const chunkSize = length < maxPreallocation ? Math.max(strict ? 64 : 16 * 1024, length + 1) : undefined;
   let raw = inflateSync(parts.length === 1 ? parts[0]! : Buffer.concat(parts), { maxOutputLength: strict ? length : undefined, chunkSize });
   if (strict && raw.length !== length) throw new Error('Incomplete PNG pixels.');
   if (raw.length < length) {
