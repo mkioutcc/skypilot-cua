@@ -35,7 +35,7 @@ export async function borrow(pid: number, window: number, signal: AbortSignal, r
     const entry = seen && address?.entry(step, seen);
     if (!seen || (!entry && target && !frame.grid.columns)) throw new Changed('No comparable target image. No input sent.', 'view unavailable');
     if (!sameView(seen, frame)) throw new Changed('The target window or its dimensions changed.', 'window changed');
-    if (!entry && target && targetMoved(seen.grid, frame.grid, target)) {
+    if (!entry && target && targetMoved(seen.grid, frame.grid, target, step)) {
       throw new Changed('Pixels near the target changed since the last observation. No input sent. Inspect the new image.', 'target pixels changed');
     }
     check();

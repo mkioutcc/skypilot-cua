@@ -1,6 +1,6 @@
 import type { Controls } from './controls.js';
 import { pngPixels } from './png.js';
-import type { Point, Rect, Size } from './contract.js';
+import type { Input, Point, Rect, Size } from './contract.js';
 
 /** Average brightness per 8×8 pixel cell. Enough to tell whether part of a view changed. */
 export type Grid = { columns: number; rows: number; light: Uint8Array };
@@ -31,7 +31,14 @@ export function changedCells(a: Grid, b: Grid, around?: { at: Point; reach: numb
 }
 
 /** A blinking caret or a spinner next to the target does not invalidate a plan. A moved control does. */
-export const targetMoved = (seen: Grid, now: Grid, at: Point) => changedCells(seen, now, { at, reach: 3 }) > 9;
+export function targetMoved(seen: Grid, now: Grid, at: Point, step?: Input) {
+  if (changedCells(seen, now, { at, reach: 3 }) <= 9) return false;
+  // An earlier click can repaint the neighbourhood of the next one. Keep
+  // comparing the target itself and the layout to the agent's original view.
+  if (step?.kind === 'click' && step.followsPixelClick &&
+      !changedCells(seen, now, { at, reach: 0 }) && mostlySame(seen, now)) return false;
+  return true;
+}
 
 /** Notices even a word that only changes its color. */
 export const identical = (a: Grid, b: Grid) => !changedCells(a, b, undefined, 3);

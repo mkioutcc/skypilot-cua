@@ -797,6 +797,7 @@ export class Session {
       let draft: { item: Control; field: string; text: string } | undefined;
       let readback: Readback | undefined;
       let acted = 0;
+      let lastPixelClick: Input | undefined;
       let assisted = false;
       let guided = false;
       let waited = false;
@@ -1021,6 +1022,10 @@ export class Session {
               if (matchesValue(target,'')) draft = {item:target,field:target.label,text:step.text};
             }
             const useValue = !!writing || (step.kind === 'type' && (!!draft || !!canBatch) && text.includes(step.text) && !!this.surface(world).fill);
+            // Scope this to consecutive literal clicks in this reply. A wait,
+            // a control, a new observation or a failed input ends the sequence.
+            const pixelClick = plain && !target && !step.localEdit && !seen.controls?.items.some(c => contains(c.rect, step.at));
+            if (pixelClick && lastPixelClick && steps.at(-2) === lastPixelClick) step.followsPixelClick = true;
             if (world.kind === 'desktop') this.stage.foreground?.(true, channel(step) === 'keyboard');
             try {
               assisted = (await followAction(this.stage, reuse ? 'navigate' : step.kind, () =>
@@ -1030,6 +1035,7 @@ export class Session {
             }
             if (step.kind === 'key' && step.following) this.stats.batchedKeys += step.following.length + 1;
             if (target) this.stats.grounded++;
+            lastPixelClick = pixelClick ? step : undefined;
             if (reuse) this.stats.reusedSteps++;
             this.dispatched++;
             acted++;

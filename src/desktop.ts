@@ -94,7 +94,7 @@ class ScreenView implements Surface {
     const target = step.kind === 'drag' ? step.path[0] : 'at' in step ? step.at : undefined;
     // Also tells the eye what the screen looked like before this step.
     const now = await eye.grid(this.screen);
-    if (target && targetMoved(seen.grid, now, target)) throw new Changed('The screen changed at the target.', 'target pixels changed');
+    if (target && targetMoved(seen.grid, now, target, step)) throw new Changed('The screen changed at the target.', 'target pixels changed');
     await shell.shield(async () => {
       const front = shell.foreground();
       if (this.world.follow(this.screen.name) !== this.screen.name) throw new Changed('The target moved to another screen. Inspect its new position.');

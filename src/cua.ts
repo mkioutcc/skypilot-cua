@@ -847,7 +847,7 @@ export class LiveWindow implements Surface {
       if (checkRoute && (!now.grid.columns || !identical(now.grid, seen.grid))) throw new Changed('The learned view changed before input.');
       if (!sameView(seen, now)) throw new Changed('A different window or layout appeared.', 'window changed');
       const at = step.kind === 'drag' ? step.path[0] : 'at' in step ? step.at : undefined;
-      if (at && i === 0 && now.view !== seen.view && targetMoved(seen.grid, now.grid, at)) throw new Changed('The screen changed at the target.', 'target pixels changed');
+      if (at && i === 0 && now.view !== seen.view && targetMoved(seen.grid, now.grid, at, step)) throw new Changed('The screen changed at the target.', 'target pixels changed');
       try {
         // Steering discards the tail, but must drain an already submitted receipt before
         // re-observing. A hard stop or deadline still cancels the in-flight call.
