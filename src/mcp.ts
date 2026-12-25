@@ -3,7 +3,7 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import { z } from 'zod';
 import { AgentError, appSchema, goalSchema } from './contract.js';
-import { perform, type Running, type Settings } from './host.js';
+import { prepare, type Running, type Settings } from './host.js';
 import { version } from './version.js';
 
 function reply(data: unknown, isError = false): CallToolResult {
@@ -16,6 +16,8 @@ const succeeded = (result: Record<string, unknown>) => result.kind === 'done' ||
 type Job = { running?: Running; stop: AbortController; result: Promise<Record<string, unknown>> };
 
 export async function serve(settings: Settings, shutdown: AbortSignal, patience: number) {
+  const perform = await prepare(settings);
+  shutdown.throwIfAborted();
   let job: Job | undefined;
   let finished: Record<string, unknown> | undefined;
   const server = new McpServer({ name: 'skypilot-cua', version });
@@ -50,7 +52,7 @@ export async function serve(settings: Settings, shutdown: AbortSignal, patience:
     const from = server.server.getClientVersion()?.name ?? 'MCP';
     finished = undefined;
     const current: Job = { stop, result: Promise.resolve({}) };
-    current.result = perform(settings, { goal, apps, foreground: foreground ?? false, backgroundOnly: foreground === false, from }, AbortSignal.any([stop.signal, shutdown]), running => { current.running = running; })
+    current.result = perform({ goal, apps, foreground: foreground ?? false, backgroundOnly: foreground === false, from }, AbortSignal.any([stop.signal, shutdown]), running => { current.running = running; })
       .catch(error => stop.signal.aborted ? { kind: 'stopped', reason: 'Stopped. Check any input already sent.' } : failed(error))
       .then(result => {
         if (job === current) job = undefined;

@@ -60,11 +60,22 @@ export async function startApp(executable: string, args: string[] = []) {
   return false;
 }
 
-async function here(settings: Settings, task: Task, signal: AbortSignal, started: (running: Running) => void) {
-  // Delegated tasks run in Electron and never need a local driver or session.
-  const [{ Driver }, { egoRequest, EgoWorld }, { Session }, { Apps, WindowWorld }] = await Promise.all([
-    import('./cua.js'), import('./ego.js'), import('./session.js'), import('./targets.js'),
-  ]);
+function canDelegate(settings: Settings) {
+  return process.platform === 'win32' && !settings.targets && !settings.ownModel && process.env.SKYPILOT_HEADLESS !== '1';
+}
+
+function loadLocal() {
+  return Promise.all([import('./cua.js'), import('./ego.js'), import('./session.js'), import('./targets.js')]);
+}
+
+/** A correction can arrive with the goal. Load local dependencies before accepting commands. */
+export async function prepare(settings: Settings) {
+  if (canDelegate(settings)) return perform.bind(null, settings);
+  return here.bind(null, await loadLocal(), settings);
+}
+
+async function here(local: Awaited<ReturnType<typeof loadLocal>>, settings: Settings, task: Task, signal: AbortSignal, started: (running: Running) => void) {
+  const [{ Driver }, { egoRequest, EgoWorld }, { Session }, { Apps, WindowWorld }] = local;
   const page = settings.targets ? undefined : egoRequest(task.goal,task.apps);
   const automatic = !page && settings.execute && !settings.targets && !settings.backgroundOnly && !task.backgroundOnly;
   const trace = loadPreferences().log ? openTrace() : undefined;
@@ -105,8 +116,7 @@ async function here(settings: Settings, task: Task, signal: AbortSignal, started
 
 /** Runs in the desktop app when possible, so the user sees the work and can take over. */
 export async function perform(settings: Settings, task: Task, signal: AbortSignal, started: (running: Running) => void = () => {}): Promise<Record<string, unknown>> {
-  const shared = process.platform === 'win32' && !settings.targets && !settings.ownModel && process.env.SKYPILOT_HEADLESS !== '1';
-  if (shared) {
+  if (canDelegate(settings)) {
     const executable = installedApp();
     if (await reachable() || (executable && await startApp(executable, ['--background']))) {
       started({ status: () => ask({ op: 'status' }), stop: () => void ask({ op: 'stop' }), steer: text => void ask({ op: 'steer', text }) });
@@ -116,5 +126,5 @@ export async function perform(settings: Settings, task: Task, signal: AbortSigna
       if (result) return result;
     }
   }
-  return await here(settings, task, signal, started);
+  return await here(await loadLocal(), settings, task, signal, started);
 }

@@ -153,12 +153,13 @@ async function main() {
   };
   if (command === 'mcp') {
     const { serve } = await import('./mcp.js');
-    shutdown.signal.throwIfAborted();
     return serve(settings, shutdown.signal, 1000 * limit(values.patience, 1, 3600));
   }
   const goal = goalSchema.safeParse(args.join(' '));
   if (!goal.success) throw new AgentError('Provide a task (1–8000 characters).');
-  const { perform } = await import('./host.js');
+  const { prepare } = await import('./host.js');
+  const perform = await prepare(settings);
+  shutdown.signal.throwIfAborted();
   let running: Running | undefined;
   const input = process.stdin.isTTY ? createInterface({ input: process.stdin, output: process.stderr }) : undefined;
   input?.on('SIGINT', () => shutdown.abort());
@@ -170,7 +171,7 @@ async function main() {
     }
   });
   try {
-    const result = await perform(settings, { goal: goal.data, apps: wanted ? [wanted.data] : undefined, foreground: settings.foreground, from: 'CLI' }, shutdown.signal, r => { running = r; });
+    const result = await perform({ goal: goal.data, apps: wanted ? [wanted.data] : undefined, foreground: settings.foreground, from: 'CLI' }, shutdown.signal, r => { running = r; });
     console.log(JSON.stringify(result));
     if (result.kind !== 'done' && result.kind !== 'planned') process.exitCode = 1;
   } finally {
