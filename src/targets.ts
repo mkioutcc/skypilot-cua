@@ -125,10 +125,18 @@ function remoteWindow(w: WindowInfo, web: boolean) {
   return !web && isShell(app) && (!nativeConsole(app) || /\bssh\b|\w+@[\w.-]+|\bprod(?:uction)?\b|正式站/iu.test(w.title));
 }
 
+const ignoredWindowWords = new Set(['cmd', 'rdp', 'ssh', 'terminal', 'windows', 'powershell', 'chrome', 'edge', 'ego', 'ego-lite', 'uploads']);
+
 function mentionedWindow(rows: WindowInfo[], goal: string) {
-  const words = normalize(goal).match(/[a-z0-9][a-z0-9_.-]{2,}/g)?.filter(s => !['cmd','rdp','ssh','terminal','windows','powershell','chrome','edge','ego','ego-lite','uploads'].includes(s)) ?? [];
-  const hits = rows.filter(w => words.some(word => normalize(w.title).split(/[^a-z0-9_.-]/).includes(word)));
-  return hits.length === 1 ? hits[0] : undefined;
+  const words = new Set(normalize(goal).match(/[a-z0-9][a-z0-9_.-]{2,}/g)?.filter(word => !ignoredWindowWords.has(word)));
+  if (!words.size) return;
+  let hit: WindowInfo | undefined;
+  for (const row of rows) {
+    if (!normalize(row.title).split(/[^a-z0-9_.-]/).some(word => words.has(word))) continue;
+    if (hit) return;
+    hit = row;
+  }
+  return hit;
 }
 
 // A window may be owned by a host rather than by the requested executable.
@@ -159,11 +167,16 @@ export function windowRequest(goal: string, app: string, title: string) {
 export function pickWindow({ app, title }: App, goal: string, windows: WindowInfo[]) {
   const { names } = family(app);
   const matched = windows.filter(w => matchesApp(app, w) && (!title || normalize(w.title).includes(normalize(title))));
+  if (!matched.length) return;
   const exact = title && matched.find(w => normalize(w.title) === normalize(title));
   if (title && matched.length > 1 && (!exact || matched.some(w => w !== exact && normalize(w.title) === normalize(title)))) {
     throw new AgentError('Several windows match that title. Use a more specific title.');
   }
-  const mentioned = matched.filter(w => normalize(goal).includes(normalize(w.title)) && !names.includes(normalize(w.title)));
+  const text = normalize(goal);
+  const mentioned = matched.filter(w => {
+    const label = normalize(w.title);
+    return text.includes(label) && !names.includes(label);
+  });
   if (matched.length > 1 && diagnostics(goal, names[0])) {
     if (!title && remoteTask(goal)) {
       const remote = matched.filter(w => remoteWindow(w, webRemote(goal)));
