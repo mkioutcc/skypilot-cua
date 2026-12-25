@@ -62,7 +62,7 @@ async function withApp(reply, use, { switches = [], settings = {}, model = true 
   const port = 9400 + Math.floor(Math.random() * 400);
   let app;
   try {
-    await writeFile(join(dir, 'settings.json'), JSON.stringify({ shortcut: 'Control+Alt+Shift+F23', ...settings }));
+    await writeFile(join(dir, 'settings.json'), JSON.stringify({ shortcut: 'Control+Alt+Shift+F23', pushToTalk: 'Control+Alt+Shift+F22', ...settings }));
     await withRouter(reply, async (env, requests) => {
       const own = { ...env, SKYPILOT_HOME: dir, SKYPILOT_CHANNEL: `app-${port}`, SKYPILOT_LOCALE: 'zh-TW', SKYPILOT_HEADLESS: '', ...(model ? {} : { SKYPILOT_MODEL: '', SKYPILOT_API_KEY: '' }) };
       app = spawn(electron, [`--remote-debugging-port=${port}`, ...switches, resolve('dist/app/main.js'), '--background'], { env: { ...process.env, ...own }, stdio: 'ignore' });
@@ -418,7 +418,7 @@ test('General settings records, rejects conflicting and disables push-to-talk sh
     assert.equal(await saved(), 'F24');
     await record('Delete');
     await until(async () => await saved() === '' && await settings("document.querySelector('#pushToTalk').textContent === '已停用'"), 'disabled PTT shortcut');
-  });
+  }, { settings: { pushToTalk: undefined } });
 });
 
 test('the action log is off until it is switched on, and holds no request or answer', options, async () => {
