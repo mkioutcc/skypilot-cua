@@ -169,6 +169,17 @@ function keyboardFor(window: number): Keyboard | undefined {
   };
 }
 
+const ignoredKeys = new Set<number>();
+export function setIgnoredKeys(vks: Iterable<number>) {
+  ignoredKeys.clear();
+  for (const vk of vks) ignoredKeys.add(vk);
+}
+
+const down = (vk: number) => (Number(GetAsyncKeyState(vk)) & 0x8000) !== 0;
+export function keysDown(vks: readonly (number | readonly [number, number])[]): boolean {
+  return vks.length > 0 && vks.every(key => typeof key === 'number' ? down(key) : key.some(down));
+}
+
 export const device: Device = {
   keyboard: keyboardFor,
   cursor() {
@@ -217,7 +228,10 @@ export const device: Device = {
   },
   pressed() {
     let any = false;
-    for (let code = 1; code < 255; code++) if (Number(GetAsyncKeyState(code)) & 0x8001) any = true;
+    // Read even ignored keys to drain the press latch before the shortcut changes.
+    for (let code = 1; code < 255; code++) {
+      if ((Number(GetAsyncKeyState(code)) & 0x8001) && !ignoredKeys.has(code)) any = true;
+    }
     return any;
   },
   held: () => [1, 2, 4, 5, 6, 0x10, 0x11, 0x12, 0x5b, 0x5c].some(vk => (Number(GetAsyncKeyState(vk)) & 0x8000) !== 0),

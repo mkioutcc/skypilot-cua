@@ -142,12 +142,13 @@ export class Session {
     if (this.steerPhase === 'pre-request') this.revise();
     else if (this.steerPhase === 'thinking' && this.socket && this.model &&
         steerCapability(this.model.url, this.socket.currentModel) !== 'unsupported') {
-      this.liveSteer = this.tryLiveSteer();
+      const previous = this.liveSteer;
+      this.liveSteer = this.tryLiveSteer(previous);
     }
   }
 
-  private async tryLiveSteer() {
-    await this.liveSteer;
+  private async tryLiveSteer(previous?: Promise<void>) {
+    await previous;
     if (this.steerPhase !== 'thinking' || !this.pendingSteers.length || !this.socket) return;
     const batch = this.pendingSteers.slice();
     const text = batch.join('\n');

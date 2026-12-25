@@ -26,6 +26,7 @@ const zh = {
   methodStats: '已確認 {successes} 次 · 連續未生效 {failures} 次', removedMethod: '已忘記這項操作記錄',
   routeStats: '{steps} 步 · 已重用 {uses} 次', retired: '已停用，等待重新學習', forgotten: '已忘記這組步驟',
   open: '開啟與停止', shortcut: '快捷鍵', press: '請按下新的組合鍵…', startWithWindows: '登入 Windows 時在背景啟動',
+  pushToTalk: '按住說話快捷鍵', off: '已停用', pttHint: '按住說話，放開送出。建議用單一功能鍵（預設 F8）。按 Delete 停用。',
   voice: '語音', microphone: '麥克風', systemMic: '系統預設', voiceNote: '語音在這台電腦上辨識，聲音不會上傳。首次使用需下載約 237 MB。',
   diagnostics: '診斷', log: '記錄操作 log', logNote: '只在這台電腦記錄程式名稱、動作與輸入方式、終端讀回狀態、耗時和重問原因，不含輸入文字、視窗標題和截圖。檔案在使用者資料夾的 .skypilot\\logs。',
   notes: '螢幕註記', background: '背景', text: '文字', sample: '看這裡', saved: '已儲存', version: '版本 {version}',
@@ -53,6 +54,7 @@ const en: typeof zh = {
   methodStats: '{successes} verified · {failures} consecutive misses', removedMethod: 'Method history removed',
   routeStats: 'Steps: {steps} · Reuses: {uses}', retired: 'Paused until learned again', forgotten: 'Route removed',
   open: 'Open and stop', shortcut: 'Keyboard shortcut', press: 'Press the new shortcut…', startWithWindows: 'Start in the background when you sign in',
+  pushToTalk: 'Push-to-talk shortcut', off: 'Off', pttHint: 'Hold to talk, release to send. Use a single function key (default: F8). Press Backspace or Delete to turn off.',
   voice: 'Voice', microphone: 'Microphone', systemMic: 'System default', voiceNote: 'Speech is recognized on this computer and never uploaded. The first use downloads about 237 MB.',
   diagnostics: 'Diagnostics', log: 'Keep an action log', logNote: 'Records app names, actions, input methods, terminal checks, timing and retry reasons on this computer only. Typed text, window titles and screenshots are never included. Files are in .skypilot\\logs in your user folder.',
   notes: 'Notes on the screen', background: 'Background', text: 'Text', sample: 'Look here', saved: 'Saved', version: 'Version {version}',
@@ -302,11 +304,12 @@ function accelerator(event: KeyboardEvent) {
   return key && (parts.length || /^F\d/.test(key)) ? [...parts, key].join('+') : undefined;
 }
 
-function shortcutField() {
-  const button = el('button', { type: 'button', class: 'keys' }, state.shortcut);
+function shortcutField(name: 'shortcut' | 'pushToTalk') {
+  const ptt = name === 'pushToTalk';
+  const button = el('button', { id: name, type: 'button', class: 'keys' }, state[name] || t.off);
   const end = () => {
     button.classList.remove('recording');
-    button.textContent = state.shortcut;
+    button.textContent = state[name] || t.off;
   };
   button.addEventListener('click', () => {
     button.classList.add('recording');
@@ -314,13 +317,13 @@ function shortcutField() {
   });
   button.addEventListener('blur', end);
   button.addEventListener('keydown', event => {
-    if (!button.classList.contains('recording')) return;
+    if (!button.classList.contains('recording') || event.key === 'Tab') return;
     event.preventDefault();
     if (event.key === 'Escape') return end();
-    const shortcut = accelerator(event);
-    if (shortcut) void save({ shortcut }).then(end);
+    const key = ptt && (event.key === 'Backspace' || event.key === 'Delete') ? '' : accelerator(event);
+    if (key !== undefined && !event.repeat) void save({ [name]: key }).then(end);
   });
-  return field(t.shortcut, button);
+  return field(t[name], button, ptt ? t.pttHint : '');
 }
 
 async function microphones(select: HTMLSelectElement) {
@@ -429,8 +432,8 @@ function render() {
       el('div', { class: 'field' }, el('label', { class: 'switch' }, t.visualMarks, marks), el('small', { id: 'visual-marks-hint' }, t.visualMarksNote))),
       group(field(t.instructions, instructions))),
     section('memory', memoryField()),
-    section('general', group(el('h2', {}, t.open), shortcutField(), el('label', { class: 'switch' }, t.startWithWindows, start)),
-      group(el('h2', {}, t.voice), field(t.microphone, select, t.voiceNote)), noteSection(),
+    section('general', group(el('h2', {}, t.open), shortcutField('shortcut'), el('label', { class: 'switch' }, t.startWithWindows, start)),
+      group(el('h2', {}, t.voice), field(t.microphone, select, t.voiceNote), shortcutField('pushToTalk')), noteSection(),
       group(el('h2', {}, t.diagnostics), el('label', { class: 'switch' }, t.log, log), el('small', { id: 'keep-log-hint' }, t.logNote))),
   );
   selectPage(current);

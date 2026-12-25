@@ -6,11 +6,18 @@ import type { Phase } from '../world.js';
 export type Look = { background: string; text: string };
 export type BarMode = 'expanded' | 'compact' | 'pill' | 'hidden';
 export type Mood = Exclude<Phase, 'starting' | 'closing'> | 'idle' | 'preparing' | 'typing' | 'pointing' | 'waiting' | 'taken';
-export type Microphone = { state: 'off' } | { state: 'starting' } | { state: 'on' } | { state: 'downloading'; share: number } | { state: 'failed'; reason: 'denied' | 'missing' | 'download' | 'engine' };
+export type VoiceMode = 'open' | 'ptt';
+export type Microphone =
+  | { state: 'off' }
+  | { state: 'starting'; mode: VoiceMode }
+  | { state: 'on'; mode: VoiceMode }
+  | { state: 'flushing' }
+  | { state: 'downloading'; share: number; mode: VoiceMode }
+  | { state: 'failed'; reason: 'denied' | 'missing' | 'download' | 'engine' };
 
 export type ToBar =
   | { type: 'activity'; name: string; returned?: boolean; ms?: number }
-  | { type: 'hello'; locale: string; shortcut: string; look: Look; microphone: string; welcome: boolean; autoHide: boolean; background: boolean }
+  | { type: 'hello'; locale: string; shortcut: string; pushToTalk: string; look: Look; microphone: string; welcome: boolean; autoHide: boolean; background: boolean }
   | { type: 'mood'; mood: Mood; busy: boolean; task?: string; from?: string; foreground?: boolean; location?: { screen: string; app?: string } }
   | { type: 'say'; kind: 'reply' | 'answer' | 'question' | 'problem' | 'notice'; text: string }
   /** Who has the mouse and keyboard, while a task needs the real ones. */
@@ -18,7 +25,7 @@ export type ToBar =
   | { type: 'review'; text: string; ms: number }
   | { type: 'reviewed' }
   | { type: 'words'; text: string; final: boolean }
-  | { type: 'mic'; mic: Microphone }
+  | { type: 'mic'; mic: Microphone; open: boolean }
   | { type: 'marks'; count: number }
   | { type: 'look'; look: Look }
   | { type: 'shown'; focus: boolean; mode: BarMode; corner: Preferences['corner']; generation: number }
@@ -33,6 +40,7 @@ export type FromBar =
   | { type: 'proceed' }
   | { type: 'review'; go: boolean }
   | { type: 'mic'; on: boolean }
+  | { type: 'ptt-flushed' }
   | { type: 'mic-failed'; reason: 'denied' | 'missing' }
   | { type: 'standby'; generation: number }
   | { type: 'pin'; pinned: boolean }

@@ -18,6 +18,7 @@ const schema = z.object({
   fastModel: z.string().max(180).catch(''),
   transport: z.enum(['auto', 'http', 'websocket']).catch('auto'),
   shortcut: z.string().min(1).max(60).catch('Alt+Shift+Space'),
+  pushToTalk: z.string().max(60).catch('F8'),
   corner: z.enum(['left', 'center', 'right']).catch('center'),
   note: z.object({ background: color, text: color }).catch({ background: '#17181c', text: '#ffffff' }),
   microphone: z.string().max(400).catch(''),

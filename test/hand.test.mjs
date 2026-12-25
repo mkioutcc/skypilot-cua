@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { setTimeout as delay } from 'node:timers/promises';
 import { doubleEscape, Hand } from '../dist/hand.js';
+import { Lease } from '../dist/lease.js';
 import { dispatch } from '../dist/desktop.js';
 import { Changed, Taken } from '../dist/world.js';
 import { Computer } from '../dist/computer.js';
@@ -68,6 +69,23 @@ test('CUA background batches run during mouse movement and typing in another win
     assert.deepEqual(pauses,[]);
     assert.ok(modes.every(mode=>mode==='background'));
   } finally { clearInterval(moving); }
+});
+
+test('an ignored PTT press resets Windows idle time without pausing a foreground hold', async () => {
+  const m = machine(), states = [], pauses = [];
+  const hand = new Hand(m.device, paused => pauses.push(paused));
+  const lease = new Lease(hand, { foreground: m.device.focus, pid: () => 42 }, { attended: true, show: state => states.push(state) });
+  const access = { window: m.front, pid: 42, channel: 'keyboard' };
+  await lease.admit(signal(), access);
+  lease.sent();
+  await delay(80);
+  // A standalone PTT key counts as recent input, but device.pressed() filters it out.
+  m.noise();
+  assert.equal(hand.touched, true);
+  await lease.admit(AbortSignal.timeout(500), access);
+  lease.sent();
+  assert.deepEqual(states, ['holding', 'holding']);
+  assert.deepEqual(pauses, []);
 });
 
 test('a foreground keyboard lease ignores motion but never types over the user', async () => {

@@ -79,7 +79,7 @@ textarea {
 }
 .slash { stroke-dasharray: 23; transition: stroke-dashoffset .22s var(--ease); }
 #mic[aria-pressed=true] { color: #101e28; background: var(--mint); box-shadow: 0 0 0 calc(1px + var(--level) * 5px) #80eedb37; .slash { stroke-dashoffset: 23; } }
-#mic[data-state=starting], #mic[data-state=downloading] { color: var(--mint); }
+#mic[data-state=starting], #mic[data-state=downloading], #mic[data-state=flushing] { color: var(--mint); }
 #unfold, #pill-label { display: none; }
 #go {
   background: #dcefff12; color: var(--muted);
@@ -163,6 +163,7 @@ li {
   min-height: 42px; padding: 4px 8px 4px 6px;
   flex-direction: row; align-items: center; gap: 4px;
   #target, #mode, #input, #mic, #feed, #activity, #hold, #review { display: none; }
+  &:is([data-mic=open], [data-mic=ptt], [data-mic=flushing]) #mic { display: grid; }
   #orb, .icon { width: 32px; height: 32px; }
   .wing { width: 26px; height: 26px; }
   #pill-label {
@@ -201,7 +202,7 @@ li {
   #review { grid-row: 4; grid-column: 1/-1; }
   #review.open { margin: 8px 0 1px; }
   ol { padding: 8px 9px 4px; }
-  li:not(:last-child) { display: none; }
+  li:not(:last-child, .live) { display: none; }
   li { cursor: pointer; max-block-size: 4.9lh; overflow: hidden; }
   li.answer { padding-left: 12px; border-inline-start: 2px solid var(--mint); }
 }

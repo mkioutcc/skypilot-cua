@@ -161,8 +161,15 @@ test('planning sends no input, by PID or by app name and title', windows, async 
 test('while a task waits for the model, others are refused; steer and stop reach it', windows, async () => {
   await withPanel(async ({ pid, events }) => {
     const first = Promise.withResolvers();
+    const finishFirst = Promise.withResolvers();
     const second = Promise.withResolvers();
-    await withRouter((_res, n) => (n === 1 ? first : second).resolve(), async (env, requests) => {
+    await withRouter((res, n) => {
+      if (n === 1) {
+        first.resolve();
+        return finishFirst.promise.then(() => json(res, [{ wait: 0 }]));
+      }
+      second.resolve();
+    }, async (env, requests) => {
       const args = ['--pid', String(pid), '--execute', '--timeout', '30'];
       await withMcp(args, env, async (_client, call) => {
         const pending = call('desktop_run', { goal: 'read the test window' });
@@ -174,6 +181,7 @@ test('while a task waits for the model, others are refused; steer and stop reach
         assert.match(duplicate.error + duplicate.output, /busy/);
         assert.equal((await call('desktop_run', { goal: 'again' })).structuredContent.kind, 'busy');
         assert.equal((await call('desktop_steer', { correction: 'look again' })).structuredContent.accepted, true);
+        finishFirst.resolve();
         await Promise.race([second.promise, pending.then(res => assert.fail(res.content[0].text))]);
         assert.match(told(requests[1]), /look again/);
         await invoke(['stop'], env);

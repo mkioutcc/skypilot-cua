@@ -25,7 +25,10 @@ let text = texts(navigator.language);
 let busy = false;
 let mood: Mood = 'idle';
 let microphone = '';
-let sound: { stop(): void } | undefined;
+let pushToTalk = '';
+let openMic = false;
+let sound: Awaited<ReturnType<typeof listen>>;
+let opening: ReturnType<typeof listen> | undefined;
 let live: HTMLLIElement | undefined;
 const compact = () => card.classList.contains('compact');
 const pill = () => card.classList.contains('pill');
@@ -122,7 +125,7 @@ function shape(next: BarMode) {
   const wasCompact = compact();
   card.classList.toggle('compact', next === 'compact');
   card.classList.toggle('pill', next === 'pill');
-  if (!wasCompact || !compact()) peek();
+  if (!wasCompact || !compact()) peek(live ? 'you live' : '');
   if (next === 'expanded') {
     open('feed', lines.childElementCount > 0);
     lines.lastElementChild?.scrollIntoView({ block: 'end' });
@@ -132,8 +135,12 @@ function shape(next: BarMode) {
 
 function showPill() {
   const detail = steps.querySelector('[data-state=pending] code')?.textContent || (activeForeground ? text.front : text.back);
-  const summary = `${text[mood]} · ${detail}`;
+  const summary = live?.textContent || pttStatus() || `${text[mood]} · ${detail}`;
   if (pillLabel.textContent !== summary) pillLabel.textContent = pillLabel.title = summary;
+}
+
+function pttStatus() {
+  return card.dataset.mic === 'ptt' ? text.pttListening : micState === 'flushing' ? text.pttFlushing : '';
 }
 
 function showMood() {
@@ -141,13 +148,13 @@ function showMood() {
   card.dataset.busy = String(busy);
   const origin = caller ? `${fill(text.from, { name: caller })} · ` : '';
   const status = find('mood', HTMLElement);
-  const message = busy ? `${origin}${text[mood]}` : sound ? text.listening : '';
+  const message = pttStatus() || (busy ? `${origin}${text[mood]}` : sound ? text.listening : '');
   if (status.textContent !== message) status.textContent = message;
   find('hint', HTMLElement).textContent = busy ? text.stopHint : '';
-  open('status', mood !== 'reviewing' && (busy || Boolean(sound)));
+  open('status', mood !== 'reviewing' && Boolean(message));
   // The narrow row has space for a few words only.
   const brief = busy ? text[mood].split(/[，.]/)[0] ?? '' : sound ? text.listening : text.idle;
-  input.placeholder = compact() ? (caller && caller.length <= 8 ? caller + ' · ' : '') + brief : busy ? text.placeholderBusy : text.placeholder;
+  input.placeholder = compact() ? pttStatus() || (caller && caller.length <= 8 ? caller + ' · ' : '') + brief : busy ? text.placeholderBusy : text.placeholder;
   showMode();
   if (pill()) showPill();
   arm();
@@ -170,6 +177,7 @@ function hello(message: Extract<ToBar, { type: 'hello' }>) {
   text = texts(message.locale);
   document.documentElement.lang = message.locale;
   microphone = message.microphone;
+  pushToTalk = message.pushToTalk;
   paint(message.look);
   find('input-label', HTMLElement).textContent = text.placeholder;
   autoHide = message.autoHide;
@@ -189,14 +197,14 @@ function hello(message: Extract<ToBar, { type: 'hello' }>) {
   find('review-go', HTMLElement).textContent = text.goNow;
   clear.textContent = text.clear;
   if (message.welcome && !lines.childElementCount) line('reply', fill(text.welcome, { shortcut: message.shortcut }));
-  labelMic(micState === 'on');
+  labelMic();
   showMood();
 }
 
-function labelMic(on: boolean) {
-  micButton.setAttribute('aria-pressed', String(on));
-  micButton.title = on ? text.mute : text.mic;
-  micButton.setAttribute('aria-label', micButton.title);
+function labelMic() {
+  micButton.setAttribute('aria-pressed', String(micState === 'on'));
+  const hint = pushToTalk ? ' · ' + fill(text.pttHint, { shortcut: pushToTalk }) : '';
+  label(micButton, openMic ? text.mute : text.mic + hint);
 }
 
 async function listen() {
@@ -207,7 +215,9 @@ async function listen() {
     const context = new AudioContext({ sampleRate: 16000 });
     await context.audioWorklet.addModule(new URL('worklet.js', import.meta.url));
     const collector = new AudioWorkletNode(context, 'collector', { numberOfOutputs: 0 });
-    collector.port.onmessage = ({ data }: MessageEvent<Float32Array>) => {
+    let flushed: (() => void) | undefined;
+    collector.port.onmessage = ({ data }: MessageEvent<Float32Array | { type: 'flushed' }>) => {
+      if (!(data instanceof Float32Array)) return flushed?.();
       let power = 0;
       for (const value of data) power += value * value;
       document.documentElement.style.setProperty('--level', Math.min(1, Math.sqrt(power / data.length) * 9).toFixed(2));
@@ -217,11 +227,19 @@ async function listen() {
     const [track] = stream.getAudioTracks();
     // Unplugging the headset ends the track.
     track?.addEventListener('ended', () => sky.send({ type: 'mic-failed', reason: 'missing' }));
-    return { stop() {
-      for (const t of stream?.getTracks() ?? []) t.stop();
-      void context.close();
-      document.documentElement.style.setProperty('--level', '0');
-    } };
+    return {
+      flush: () => new Promise<void>(resolve => {
+        const timer = setTimeout(resolve, 150);
+        flushed = () => { clearTimeout(timer); resolve(); };
+        collector.port.postMessage({ type: 'flush' });
+      }),
+      stop() {
+        collector.port.close();
+        for (const t of stream?.getTracks() ?? []) t.stop();
+        void context.close();
+        document.documentElement.style.setProperty('--level', '0');
+      },
+    };
   } catch (error) {
     for (const t of stream?.getTracks() ?? []) t.stop();
     sky.send({ type: 'mic-failed', reason: error instanceof DOMException && error.name === 'NotAllowedError' ? 'denied' : 'missing' });
@@ -230,18 +248,33 @@ async function listen() {
 }
 
 let micState: Microphone['state'] = 'off';
-async function showMic(mic: Microphone) {
+async function showMic(mic: Microphone, keepOpen: boolean) {
   micState = mic.state;
+  openMic = keepOpen;
+  card.dataset.mic = mic.state === 'on' ? mic.mode : mic.state;
   micButton.dataset.state = mic.state;
-  labelMic(mic.state === 'on');
+  labelMic();
+  if (mic.state === 'flushing') {
+    showMood();
+    await sound?.flush();
+    if (micState !== 'flushing') return;
+    if (!openMic) {
+      sound?.stop();
+      sound = undefined;
+    }
+    sky.send({ type: 'ptt-flushed' });
+    return;
+  }
   if (mic.state !== 'on') {
     sound?.stop();
     sound = undefined;
     live?.remove();
     live = undefined;
-  }
-  if (mic.state === 'on' && !sound) {
-    const started = await listen();
+  } else if (!sound && !opening) {
+    showMood();
+    opening = listen();
+    const started = await opening;
+    opening = undefined;
     if (micState === 'on') sound = started;
     else started?.stop();
   }
@@ -295,7 +328,7 @@ sky.on((message: ToBar) => {
         caller = message.from ?? '';
         if (caller && message.task) line('you', message.task);
         else nextForeground = undefined;
-        if (compact()) peek();
+        if (compact()) peek(live ? 'you live' : '');
       }
       ({ mood, busy } = message);
       {
@@ -309,8 +342,15 @@ sky.on((message: ToBar) => {
       return showMood();
     case 'say': line(message.kind, message.kind === 'problem' || message.kind === 'question' ? explain(text, message.text) : message.text); return;
     case 'words':
+      if (!message.text && message.final) {
+        live?.remove();
+        live = undefined;
+        if (pill()) showPill();
+        return;
+      }
       live ??= line('you live', message.text);
       live.textContent = message.text;
+      if (pill()) showPill();
       live.scrollIntoView({ block: 'end' });
       if (message.final) {
         live.classList.remove('live');
@@ -318,7 +358,7 @@ sky.on((message: ToBar) => {
         peek('you');
       }
       return;
-    case 'mic': void showMic(message.mic); return;
+    case 'mic': void showMic(message.mic, message.open); return;
     case 'hold': return showHold(message.hold);
     case 'review': return showReview(message.text, message.ms);
     case 'reviewed': return open('review', false);
@@ -389,7 +429,11 @@ addEventListener('keydown', event => {
     micButton.click();
   }
 });
-micButton.addEventListener('click', () => sky.send({ type: 'mic', on: micState === 'off' || micState === 'failed' }));
+micButton.addEventListener('click', () => {
+  openMic = !openMic;
+  labelMic();
+  sky.send({ type: 'mic', on: openMic });
+});
 find('settings', HTMLElement).addEventListener('click', () => sky.send({ type: 'settings' }));
 newChat.addEventListener('click', () => sky.send({ type: 'new-chat' }));
 find('hide', HTMLElement).addEventListener('click', () => sky.send({ type: 'fold' }));
