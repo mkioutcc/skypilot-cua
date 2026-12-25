@@ -389,12 +389,19 @@ export class Apps {
     const { productNames } = await import('./win32.js');
     const text = routingText(withoutQuotes(goal)).replace(/https?:\/\/\S+/giu,' ');
     const names = new Set<string>();
+    // Hosted windows can share a process but have different app names.
+    const matchesByPid = new Map<number, boolean>();
     for (const w of windows) {
-      if (productNames(w.pid).some(product => {
-        const key = productKey(product);
-        return key.length >= 4 && (position(text, product) >= 0 || position(text, key) >= 0 ||
-          position(text, appName(product).replace(/[()]/gu, '')) >= 0);
-      })) names.add(windowName(w));
+      let matches = matchesByPid.get(w.pid);
+      if (matches === undefined) {
+        matches = productNames(w.pid).some(product => {
+          const key = productKey(product);
+          return key.length >= 4 && (position(text, product) >= 0 || position(text, key) >= 0 ||
+            position(text, appName(product).replace(/[()]/gu, '')) >= 0);
+        });
+        matchesByPid.set(w.pid, matches);
+      }
+      if (matches) names.add(windowName(w));
     }
     return [...names].map(app => ({app}));
   }
