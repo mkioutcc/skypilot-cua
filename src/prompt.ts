@@ -59,8 +59,23 @@ Only use the capabilities enabled in the latest observation. Never transfer coor
 - When evidenceArea is enabled and unrelated content is moving, include "evidenceArea":[left,top,right,bottom] in done around ALL visible proof of the answer, only when it fits in one stable region.
 - Only when the terminal shortcut is enabled:${terminalHint}`;
 
+const coreTools = new Map([
+  ['get_window_state', 'pid, window_id, query?, tree_format:"elements", include_screenshot?, max_elements?'],
+  ['list_windows', 'pid?, app?, on_screen_only?'],
+  ['click', 'pid, window_id, element_token + ui_tree_revision OR x + y'],
+  ['type_text', 'pid, window_id, text, element_token?'],
+  ['press_key', 'pid, window_id, key, modifiers?'],
+  ['hotkey', 'pid, window_id, keys:[...]'],
+  ['run_steps', 'pid, window_id, steps:[{tool,args}], observe:{}'],
+  ['bring_to_front', 'pid, window_id'],
+]);
+
+export function toolGuide(names: Iterable<string>) {
+  return Array.from(names, name => coreTools.has(name) ? `${name}(${coreTools.get(name)})` : name).join(', ');
+}
+
 const native = `
-In @cua use native tools for input. To use visual actions, first open or switch to a visual view.
+In @cua use native tools for input. Use the listed signatures directly; describe only unknown parameters. Inspect the image returned by locate before requesting another view. To use visual actions, first open or switch to a visual view.
 In a tracked visual window use visual actions directly. SkyPilot handles focus and input delivery. Do not list windows, describe tools or request the same screenshot to click or type. For nonvisual content only, use {"cua":"get_window_state","args":{"query":"specific text","tree_format":"elements"}} on the tracked window.`;
 
 /** The surface and the driver catalogue are fixed at task startup, never selected by a frame. */

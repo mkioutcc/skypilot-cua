@@ -4,7 +4,7 @@ import { AgentError, brief, isGuidance, isInput, parseStep, StepError, type Inpu
 import { Computer, computerAction, type ComputerHints } from './computer.js';
 import { modelSocket, think, type Message, type RelayConfig } from './model.js';
 import { parseFlow, parseReadback, readNumber, resolveCondition, selected, type Condition, type Readback } from './flow.js';
-import { describe, fieldPurpose, matchesValue, ground, pixelArea, toggleAt, toggleState, unique, type Control } from './controls.js';
+import { describe, diffControls, fieldPurpose, matchesValue, ground, pixelArea, sanitizeLabel, toggleAt, toggleState, unique, type Control } from './controls.js';
 import { localIntent, pageHint, queryHint, toggleHint, type Intent } from './intent.js';
 import { windowRequest } from './targets.js';
 import { draftRequest, exactTask, fieldChanged, fieldMatches, sameWindow } from './workflow.js';
@@ -33,6 +33,13 @@ type Outcome =
 export type Result = (Outcome | { kind: 'stopped' | 'failed'; reason: string }) & { metrics: ReturnType<Session['status']> };
 
 const silent: Stage = { phase() {}, show() {}, async review() {} };
+
+function isSelfContainedRequest(goal: string): boolean {
+  // Quoted labels and literal field contents (e.g. an "IT" tab) are not pronouns.
+  const text = goal.trim().replace(/^(?:請幫我|請|幫我)\s*/u, '').replace(/「[^「」]*」|"[^"]*"/gu, '…');
+  return !!text && !/^(?:再|繼續|接著|然後|一樣|同樣|改成|換成)|(?:剛才|剛剛|上一個|上面|那個|這個|它|他|她|那裡|這裡)/u.test(text) &&
+    !/\b(?:again|continue|same as before|that one|it|previous|undo that)\b/iu.test(text);
+}
 
 function missingView(text: string) {
   return /(?:看不到|找不到|無法(?:看見|看到|取得|讀取|擷取|找到)|没有看到|无法(?:获取|读取|看到|找到)).{0,16}(?:視窗|窗口|螢幕|屏幕|畫面|画面|截圖|截图)|(?:cannot|can't|could not|unable to|couldn't) (?:see|find|capture|read|locate).{0,36}(?:window|display|screen|screenshot)/iu.test(text);
@@ -314,7 +321,7 @@ export class Session {
       const frame = await surface.observe(signal, settle, preferSnapshot);
       if (frame.controls && !frame.screen && this.active !== '@cua') {
         const { app, title } = frame.controls;
-        this.ledger.anchoredWindow = { app, title };
+        this.ledger.anchoredWindow = { app:sanitizeLabel(app), title:sanitizeLabel(title, 120) };
       }
       this.stage.view?.(surface.target, frame.screen ? this.active : undefined);
       this.trace('look', { turn: this.turns, view: this.active, settle, ms: Math.round(performance.now() - start) });
@@ -340,7 +347,7 @@ export class Session {
     } finally { this.stats.observeMs += Math.round(performance.now() - start); }
   }
 
-  private reply(world: World, frame: Frame, signal: AbortSignal, lifetime: AbortSignal, lens?: Lens) {
+  private reply(world: World, frame: Frame, signal: AbortSignal, lifetime: AbortSignal, uiDiff: string, lens?: Lens) {
     const others = Array.from(world.views.keys()).filter(name => name !== this.active);
     const size = lens ?? frame;
     const image = lens?.image ?? frame;
@@ -368,7 +375,7 @@ export class Session {
       hasMessageField: items.some(i => fieldPurpose(i) === 'message'), terminal: !!terminal,
       evidenceArea: !!frame.grid.columns && !lens && !native,
     });
-    const view = now + displays + destination + pinned + (world.note ? `\n[${world.note}]` : '') +
+    const view = (uiDiff ? uiDiff + '\n' : '') + now + displays + destination + pinned + (world.note ? `\n[${world.note}]` : '') +
       (this.computer?.context ?? '') + schema + '\n' + directives;
     const talk = this.ledger.buildMessages(this.words.final ? this.words.text : '', this.corrections, [], view);
     return think(this.model, { instructions: this.rules, cacheKey: this.ledger.id, talk, image: image.data ? image : undefined }, signal,
@@ -521,12 +528,15 @@ export class Session {
     let recovered = false;
     const plan: Input[] = [];
     const see = (settle = false) => this.look(world, signal, settle);
-    const initial = world.kind === 'window' && this.options.execute && this.words.final && !this.talk.length &&
-      !this.options.instructions.trim() && !this.corrections.length;
+    let uiDiff = '';
+    const independent = world.kind === 'window' && this.options.execute && this.words.final && !this.corrections.length &&
+      (!this.talk.length || isSelfContainedRequest(this.words.text));
+    // A standing instruction can override an exact action. Learned routes are already keyed by instructions.
+    const allowExact = independent && !this.options.instructions.trim();
     const eligible = (goal: string) => world.views.size === 1 || (goal !== this.words.text &&
       Array.from(world.views.values()).filter(v => v.primaryDisplay === undefined).length === 1);
     const focused = world.views.get(this.active);
-    if (initial && focused?.promptVisible && focused.target?.app_name) {
+    if (independent && focused?.promptVisible && focused.target?.app_name) {
       const name = windowRequest(this.words.text, focused.target.app_name, '');
       if (eligible(name) && /^(?:確認|檢查)(?:目前)?(?:終端機|命令列)?(?:是否)?(?:已)?(?:回到|出現)(?:空白)?提示(?:字元|符號)[。？?]?$/u.test(name)) {
         this.enter('looking');
@@ -549,7 +559,7 @@ export class Session {
     }
     // Native UIA state alone is read-only. A page can additionally re-resolve
     // named DOM elements or its own viewport on the execution side.
-    if (initial && focused && (queryHint(this.words.text) || (focused.semanticInput && pageHint(this.words.text)))) {
+    if (allowExact && focused && (queryHint(this.words.text) || (focused.semanticInput && pageHint(this.words.text)))) {
       const state = await this.state(world,signal);
       if (state?.controls && !this.corrections.length && !diagnostics(this.words.text,state.controls.app)) {
         const name = windowRequest(this.words.text,state.controls.app,state.controls.title);
@@ -560,14 +570,13 @@ export class Session {
         }
       }
     }
-    let frame = await this.look(world,signal,false,initial && toggleHint(this.words.text));
-    // No replay on plans, speech, follow-ups, cross-window tasks or a desktop overview.
+    let frame = await this.look(world,signal,false,allowExact && toggleHint(this.words.text));
+    // Never replay across windows, on a desktop overview, or after a correction during observation.
     const goal = frame.controls ? windowRequest(this.words.text, frame.controls.app, frame.controls.title) : this.words.text;
-    if (world.kind === 'window' && eligible(goal) && !frame.screen && this.options.execute &&
-        this.words.final && !this.talk.length && !this.corrections.length) {
+    if (independent && eligible(goal) && !frame.screen && !this.corrections.length) {
       const start = performance.now();
       const terminal = diagnostics(this.words.text, frame.controls?.app ?? this.active);
-      if (!this.options.instructions.trim() && !terminal) {
+      if (allowExact && !terminal) {
         const intent = localIntent(goal, frame);
         if (intent) {
           const result = await this.direct(world, intent, signal);
@@ -613,6 +622,7 @@ export class Session {
     while (true) {
       signal.throwIfAborted();
       if (this.corrections.length !== delivered) {
+        uiDiff = '';
         inspected.clear();
         recovered = false;
         this.navigation?.cancel(false);
@@ -698,7 +708,8 @@ export class Session {
         if (late && !renewed) stale.abort();
       }) : undefined;
       try {
-        const source = reuse ? [reuse] : continuation ? [{}] : this.reply(world, seen, turn, signal, lens);
+        const source = reuse ? [reuse] : continuation ? [{}] : this.reply(world, seen, turn, signal, uiDiff, lens);
+        uiDiff = '';
         for await (let raw of source) {
           if (!written.length) {
             begun.abort();
@@ -729,7 +740,7 @@ export class Session {
             progress.clear();
             this.timing.mark('validStepMs');
             this.enter('acting');
-            written.push(brief('cua' in command ? {cua:command.cua} : command));
+            written.push(brief('cua' in command ? {cua:command.cua} : 'locate' in command ? {locate:'[page]'} : command));
             const started = performance.now();
             turn.throwIfAborted();
             // A correction discards the unsent tail, not the receipt of an action in flight.
@@ -1190,6 +1201,9 @@ export class Session {
         this.tell('user', '[Repeated actions returned to the same visible state. I re-observed it. Check what is already selected or open. Change strategy using another visible target, direct input or a shortcut. Do not replay an uncertain action.]');
         if (repeated >= 4 && steps.some(s => s.kind !== 'switch')) return { kind: 'blocked', reason: 'The same actions and views keep recurring without confirmed progress.' };
       }
+      // Append to the next user observation, not the durable action log, even for verified selections.
+      const changedView = acted > 0 && !identical(seen.grid, frame.grid);
+      if (changedView) uiDiff = diffControls(seen.controls, frame.controls);
       if (finish?.kind === 'done') {
         if (requested && !acted && !requested.stable(seen,frame)) {
           return {kind:'blocked',reason:'目前讀回的狀態與要求不符，無法確認完成。'};
@@ -1220,7 +1234,7 @@ export class Session {
         const input = steps.filter(isInput).at(-1);
         if (input) {
           const at = 'at' in input && input.at;
-          const changed = at ? changedCells(seen.grid, frame.grid, {at, reach: 4}, 3) >= 2 : !identical(seen.grid, frame.grid);
+          const changed = at ? changedCells(seen.grid, frame.grid, {at, reach: 4}, 3) >= 2 : changedView;
           this.surface(world).reacted?.([input], changed);
         }
       }
@@ -1231,7 +1245,7 @@ export class Session {
         this.stats.strategyChanges++;
       } else if (toggle) {
         still = 0;
-      } else if (acted && initialView === this.active && sameView(seen, frame) && identical(seen.grid, frame.grid)) {
+      } else if (acted && initialView === this.active && sameView(seen, frame) && !changedView) {
         if (!reuse) unconfirmed = steps.filter(isInput).filter(s => !assisted || s.kind === 'type' || (s.kind === 'key' && s.chord.key === 'enter'));
         still++;
         if (repeated && world.kind === 'window' && still >= 2 && !this.surface(world).assist) throw new NeedsDesktop('Background input had no visible effect.');

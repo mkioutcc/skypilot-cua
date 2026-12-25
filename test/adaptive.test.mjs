@@ -28,6 +28,38 @@ async function isolated(t) {
   return {home,run,memory};
 }
 
+test('a follow-up reuses a verified route on moved tabs, but not for a continuation',windows,async t => {
+  const {home,run,memory} = await isolated(t);
+  await memory('on');
+  // The session reads SKYPILOT_HOME at module load. Keep this test away from the user's memory.
+  const previous = process.env.SKYPILOT_HOME;
+  process.env.SKYPILOT_HOME = home;
+  t.after(() => {
+    if (previous === undefined) delete process.env.SKYPILOT_HOME;
+    else process.env.SKYPILOT_HOME = previous;
+  });
+  const {Session} = await import('../dist/session.js');
+  const {Driver} = await import('../dist/cua.js');
+  const {Apps,WindowWorld} = await import('../dist/targets.js');
+  const driver = new Driver();
+  t.after(() => driver.close());
+  for (const [goal,standalone] of [['Visit Overview and verify the page.',true],['再確認一次',false]]) {
+    const learned = await run('normal',goal,n => [n===1 ? {click:[196,49]} : {done:'Overview',proof:'Selected'}]);
+    assert.equal(learned.metrics.learnedRoutes,1);
+    await withPanel(async ({events}) => withRouter(res => stream(res,[standalone ? {done:'Overview',proof:'Selected'} : ask]),async (env,requests) => {
+      const model = async () => ({url:env.SKYPILOT_BASE_URL+'/responses',model:'fixture',apiKey:env.SKYPILOT_API_KEY});
+      const talk = [{role:'user',text:'目前是哪個分頁？'},{role:'assistant',text:'Home'}];
+      const job = new Session({model,execute:true,instructions:'',maxTurns:3,timeoutMs:10000},goal,{talk});
+      const result = await job.run(AbortSignal.timeout(15000),signal => WindowWorld.forApps(new Apps(driver),goal,
+        [{app:'SkyPilotFixture'}],{launch:false,auto:false},signal));
+      assert.equal(result.kind,standalone ? 'done' : 'blocked',result.reason);
+      assert.equal(requests.length,1);
+      assert.equal(result.metrics.reusedSteps,Number(standalone));
+      assert.deepEqual(events.slice(1),standalone ? ['tab Overview'] : []);
+    }),'moved');
+  }
+});
+
 test('an ineffective action changes the next background method, even after a move, until forgotten',windows,async t => {
   const {home,run,memory} = await isolated(t);
   const goal = '在 SkyPilotFixture 啟用「Preview」';

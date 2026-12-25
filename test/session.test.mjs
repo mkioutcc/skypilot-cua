@@ -77,6 +77,77 @@ function toolbar(elements) {
     1,2,1,{width:800,height:600,grid:{columns:100}});
 }
 
+test('a standalone follow-up verifies Preview locally, but a continuation still consults the model', async () => {
+  const ledger = new ConversationLedger();
+  const world = new Fake('window');
+  const view = world.views.get('notepad'), observe = view.observe;
+  view.observe = async () => ({...await observe(),window:2,controls:toolbar([{...toggle,selected:!!world.sent.length}])});
+  await play([[{done:'找到 Preview',proof:'可見'}]],world,{ledger,goal:'有哪些開關？'});
+  assert.ok(ledger.turns.length);
+  const second = await play([[{click:[30,30]}],[{done:'已啟用',proof:'已勾選'}]],world,{ledger,goal:'啟用「Preview」'});
+  assert.equal(second.result.kind,'done',second.result.reason);
+  assert.deepEqual(sent(world),['click']);
+  assert.equal(second.requests.length,0);
+  assert.equal(second.result.metrics.localCompletions,1);
+  for (const goal of ['再確認一次','繼續','Enable it again']) {
+    const next = await play([[{done:'已確認',proof:'已勾選'}]],world,{ledger,goal});
+    assert.equal(next.requests.length,1);
+    assert.match(JSON.stringify(next.requests[0].input),/啟用「Preview」/);
+  }
+  assert.deepEqual(sent(world),['click']);
+});
+
+test('a quoted tab name on a follow-up is literal, but standing instructions still govern input', async () => {
+  for (const instructions of ['', 'Do not switch tabs.']) {
+    const world = new Fake('window');
+    const view = world.views.get('notepad'), observe = view.observe;
+    view.observe = async () => ({...await observe(),window:2,controls:toolbar(['Start','IT'].map((label,i) => ({
+      role:'TabItem',label,enabled:true,actions:['select'],selected:i===world.sent.length,frame:{x:i*80,y:0,w:80,h:30},
+    })))});
+    const {result,requests} = await play([[{ask:'Stay on Start?'}]],world,{goal:'切換到「IT」分頁',
+      talk:[{role:'assistant',text:'Start'}],options:{instructions}});
+    assert.equal(requests.length,instructions ? 1 : 0);
+    assert.deepEqual(sent(world),instructions ? [] : ['click']);
+    assert.equal(result.metrics.localCompletions,instructions ? 0 : 1);
+  }
+});
+
+test('post-action changes accompany the next image but not the durable conversation', async () => {
+  const world = new Fake('window');
+  const view = world.views.get('notepad'), observe = view.observe;
+  view.observe = async () => ({...await observe(),controls:toolbar([{...toggle,selected:!!world.sent.length}])});
+  const {requests,session} = await play([[{click:[30,30]}],[{done:'Checked',proof:'On'}]],world);
+  assert.match(told(requests[1]),/verified: now selected[\s\S]*UI diff.*selected: "Preview"/);
+  assert.doesNotMatch(JSON.stringify(session.talk),/UI diff/);
+});
+
+test('locate supplies the verified URL and the exact window image in one observation', async t => {
+  const world = new Fake('window');
+  const target = {pid:10,window_id:20};
+  const url = 'https://example.org/dashboard?view=one&auth=PRIVATE';
+  const data = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+  const calls = [];
+  t.mock.method(Driver.prototype,'windows',async () => [{...target,app_name:'Browser',title:'Dashboard'}]);
+  t.mock.method(Driver.prototype,'tools',async () => [{name:'get_window_state',annotations:{readOnlyHint:true},inputSchema:{type:'object'}}]);
+  t.mock.method(Driver.prototype,'call',async (name,args) => {
+    if (name === 'get_browser_state') return {structuredContent:{status:'ok',binding_quality:'exact',target_id:'one',tabs:[{tab_id:'1',active:true,url}]}};
+    calls.push([name,args]);
+    return {content:[{type:'image',mimeType:'image/png',data}],structuredContent:{...target,app_name:'Browser',window_title:'Dashboard',
+      elements_complete:true,truncated:false,window_bounds:{x:0,y:0,width:800,height:600},elements:[toggle,{role:'Edit',value:'PRIVATE DRAFT'}]}};
+  });
+  const {requests,result} = await play([[{locate:url}],[{done:'Found',proof:'Dashboard'}]],world,{options:{computer:{}}});
+  assert.equal(result.kind,'done',result.reason);
+  assert.equal(requests.length,2);
+  assert.deepEqual(calls,[['get_window_state',{...target,include_screenshot:true,tree_format:'elements',max_elements:100}]]);
+  assert.equal(requests[1].input.at(-1).content[1].image_url,'data:image/png;base64,'+data);
+  assert.ok(told(requests[1]).includes('https://example.org/dashboard?view=one'));
+  assert.doesNotMatch(JSON.stringify(requests[1].input),/PRIVATE/);
+  assert.match(told(requests[1]),/"verified":true/);
+  assert.match(told(requests[1]),/Preview/);
+  assert.match(requests[0].instructions,/get_window_state\(pid, window_id/);
+  assert.doesNotMatch(requests[0].instructions,/press_key\(/);
+});
+
 test('only a centered plain toggle inside its own scroll pane is inferred, never a neighboring or covered action', () => {
   const map = toolbar([pane,toggle]);
   assert.equal(toggleAt(map,[29,31]).selectable,false);

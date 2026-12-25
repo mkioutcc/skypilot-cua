@@ -8,6 +8,19 @@ export const pageUrl = z.url({ protocol: /^https?$/ }).max(8000).refine(value =>
   return !u.username && !u.password;
 }, 'Do not include credentials in the page address.');
 
+// For display only. Matching must still use the complete address, including its fragment.
+export function summaryUrl(value: unknown) {
+  if (typeof value !== 'string' || !URL.canParse(value)) return;
+  const url = new URL(value);
+  if (url.protocol !== 'https:' && url.protocol !== 'http:') return;
+  const query = new URLSearchParams();
+  for (const [key, part] of url.searchParams) {
+    if (!/token|key|secret|auth|sig|pass|code|session|jwt|cookie|pwd|credential/i.test(key)) query.append(key, part);
+  }
+  const address = url.origin + url.pathname + (query.size ? '?' + query : '');
+  return address.length <= 160 ? address : address.slice(0, 159).replace(/%[0-9a-f]?$/i, '') + '…';
+}
+
 const binding = z.object({
   status:z.literal('ok'), binding_quality:z.literal('exact'), target_id:z.string().min(1),
   tabs:z.array(z.object({tab_id:z.string(), active:z.boolean().nullish(), url:z.string().nullish()})),
@@ -15,7 +28,7 @@ const binding = z.object({
 const snapshot = z.object({
   pid:z.number(), window_id:z.number(), elements:z.array(z.object({
     role:z.string(), value:z.unknown().optional(), offscreen:z.boolean().optional(),
-    depth:z.number().optional(),
+    depth:z.number().optional(), password:z.boolean().optional(), is_password:z.boolean().optional(),
   })),
 });
 
@@ -23,11 +36,15 @@ const snapshot = z.object({
 export function activeDocument(raw: unknown, pid: number, window: number) {
   const tree = snapshot.safeParse(raw).data;
   if (!tree || tree.pid !== pid || tree.window_id !== window) return;
-  const documents = tree.elements.filter(e => e.role === 'Document' && !e.offscreen);
+  return documentValue(tree.elements);
+}
+
+export function documentValue(elements: z.infer<typeof snapshot>['elements']) {
+  const documents = elements.filter(e => e.role === 'Document' && !e.offscreen);
   const depth = Math.min(...documents.map(e => e.depth ?? 0));
   const roots = documents.filter(e => (e.depth ?? 0) === depth);
-  const value = roots.length === 1 ? roots[0]?.value : undefined;
-  return typeof value === 'string' ? value : undefined;
+  const root = roots.length === 1 ? roots[0] : undefined;
+  if (root && !root.password && !root.is_password && typeof root.value === 'string') return root.value;
 }
 
 export const samePage = (value: string | undefined, url: string) => !!value && URL.canParse(value) && new URL(value).href === new URL(url).href;
