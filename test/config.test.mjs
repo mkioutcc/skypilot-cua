@@ -6,6 +6,43 @@ import { join } from 'node:path';
 import { loadModel } from '../dist/config.js';
 import { invoke } from './client.mjs';
 
+test('doctor checks the saved desktop model offline and respects explicit CLI settings', { skip: process.platform !== 'win32' }, async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'skypilot-doctor-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const env = {
+    SKYPILOT_HOME: dir, SKYPILOT_CHANNEL: 'doctor-' + process.pid, SKYPILOT_HEADLESS: '',
+    SKYPILOT_CONFIG: '', SKYPILOT_PROVIDER: '', SKYPILOT_MODEL: 'cli-model',
+    SKYPILOT_API_KEY: 'cli-secret', SKYPILOT_BASE_URL: 'https://provider.invalid/v1',
+  };
+  const save = model => writeFile(join(dir, 'settings.json'), JSON.stringify({ model }));
+  const check = async (args, overrides = {}) => {
+    const result = await invoke(['doctor', ...args], { ...env, ...overrides });
+    assert.doesNotMatch(result.output + result.error, /cli-secret|opaque-secret|provider\.invalid/);
+    return result;
+  };
+  // Deliberately not decryptable. A settings check must not require a working credential.
+  await save({ name: 'desktop-model', key: 'opaque-secret', baseUrl: 'https://provider.invalid/v1' });
+  const desktop = await check([]);
+  assert.equal(desktop.code, 0, desktop.error);
+  const report = JSON.parse(desktop.output);
+  assert.equal(report.model, 'desktop-model');
+  assert.equal(report.modelSource, 'desktop');
+  assert.equal(report.credentials, 'present');
+  assert.equal(report.inference, 'not called');
+  assert.notEqual(report.app, 'running');
+  const explicit = await check(['--model', 'override']);
+  assert.equal(JSON.parse(explicit.output).model, 'override');
+  const standalone = await check([], { SKYPILOT_HEADLESS: '1' });
+  assert.equal(JSON.parse(standalone.output).model, 'cli-model');
+  await save({ name: 'desktop-model', key: 'opaque-secret', baseUrl: 'https://provider.invalid/?key=opaque-secret' });
+  assert.equal((await check([])).code, 1);
+  await save({ name: 'desktop-model' });
+  assert.match((await check([], { SKYPILOT_API_KEY: '' })).error, /SKYPILOT_API_KEY/);
+  assert.equal(JSON.parse((await check([])).output).model, 'desktop-model');
+  await save({});
+  assert.equal(JSON.parse((await check([])).output).modelSource, 'cli');
+});
+
 test('CLI asks for a model first, then the key once a model is selected', async () => {
   const env = {
     SKYPILOT_CONFIG: '', SKYPILOT_PROVIDER: '', SKYPILOT_MODEL: '', SKYPILOT_API_KEY: '',

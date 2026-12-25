@@ -11,7 +11,7 @@ const help = `SkyPilot ${version} • talk to your computer, watch it work
   skypilot app                         Open the desktop app (Windows)
   skypilot setup --harness pi          Add the MCP server and Skill to Pi
   skypilot uninstall --harness pi      Remove Pi’s integration, not the app
-  skypilot doctor                      Check driver, model and app without capturing a screen
+  skypilot doctor                      Check driver, model settings and app without capturing a screen
   skypilot run "Read the result in Excel"
   skypilot run --app Notepad "Type Hello"
   skypilot run --app ego-lite --title "space:Research/p1" "往下捲動"
@@ -116,27 +116,28 @@ async function main() {
   }
   if (command === 'app') return await app(values);
   if (!['run', 'mcp', 'doctor'].includes(command)) throw new AgentError('Unknown command. Run skypilot --help.');
-  const { loadModel } = await import('./config.js');
+  const { loadModel, doctorModel } = await import('./config.js');
   const { appSchema, goalSchema } = await import('./contract.js');
   const shutdown = new AbortController();
   process.once('SIGINT', () => shutdown.abort());
   process.once('SIGTERM', () => shutdown.abort());
+  const targets = values.pid !== undefined || values.target ? await parseTargets(values.pid, values.target) : undefined;
+  const ownModel = Boolean(values.model ?? values.config ?? values.provider ?? values.effort);
   if (command === 'doctor') {
     const { LiveWindow } = await import('./cua.js');
-    const { installedApp } = await import('./host.js');
+    const { canDelegate, installedApp } = await import('./host.js');
     const { reachable } = await import('./control.js');
     const driver = new LiveWindow({ pid: process.pid });
     try {
       const version = await driver.connect(shutdown.signal);
-      const { model } = await loadModel(values);
+      const { model, modelSource } = await doctorModel(values, canDelegate({ targets, ownModel }) && values['key-env'] === undefined);
       const app = process.platform !== 'win32' ? 'windows only' : await reachable() ? 'running' : installedApp() ? 'installed' : 'not downloaded, run skypilot app';
-      console.log(JSON.stringify({ driver: version, model, credentials: 'present', app, inference: 'not called' }));
+      console.log(JSON.stringify({ driver: version, model, modelSource, credentials: 'present', app, inference: 'not called' }));
     } finally {
       await driver.close();
     }
     return;
   }
-  const targets = values.pid !== undefined || values.target ? await parseTargets(values.pid, values.target) : undefined;
   if (values.execute && values.plan) throw new AgentError('Use either --plan or --execute.');
   if ((values.app || values.title) && (targets || command === 'mcp' || !values.app)) {
     throw new AgentError('Use --app and optional --title only with an unpinned run.');
@@ -147,7 +148,7 @@ async function main() {
   const settings: Settings = {
     backgroundOnly: values.background,
     targets, model: () => loadModel(values), foreground: values.foreground ?? false, execute: !values.plan && (!targets || Boolean(values.execute)),
-    ownModel: Boolean(values.model ?? values.config ?? values.provider ?? values.effort),
+    ownModel,
     maxTurns: values['max-turns'] === undefined ? undefined : limit(values['max-turns'], 2, 200),
     timeoutMs: values.timeout === undefined ? undefined : 1000 * limit(values.timeout, 5, 3600),
   };

@@ -94,6 +94,19 @@ export async function loadModel(options: ModelOptions): Promise<ModelConfig> {
   return { ...credentials(), model };
 }
 
+/** Mirror desktopModel's saved vs inherited settings without loading Electron or decrypting a key. */
+export async function doctorModel(options: ModelOptions, desktop: boolean) {
+  const saved = desktop ? (await import('./preferences.js')).loadPreferences().model : undefined;
+  if (saved?.key) {
+    if (!saved.name.trim()) throw new AgentError('Choose a model in SkyPilot desktop settings.');
+    if (saved.baseUrl) responsesUrl(saved.baseUrl);
+    return { model: saved.name, modelSource: 'desktop' };
+  }
+  // A desktop model name alone still needs credentials from the configured provider.
+  const { model } = await loadModel(saved?.name ? { model: saved.name } : options);
+  return { model, modelSource: saved?.name ? 'desktop' : 'cli' };
+}
+
 export function responsesUrl(baseUrl: string) {
   if (!URL.canParse(baseUrl)) throw new AgentError('Invalid baseUrl.');
   const endpoint = new URL(baseUrl);
