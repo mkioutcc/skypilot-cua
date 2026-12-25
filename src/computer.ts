@@ -146,9 +146,11 @@ Use {"cua":"tool_name","args":{...}}. Use list_windows only to find a different 
       if (!original || original.minimized) return false;
       let current = original;
       if (process.platform === 'win32' && rows.length > 1) {
-        const { ownedBy, nonActivating } = await import('./win32.js');
+        const { foreground, nonActivating, ownedBy, standaloneWindow, toolWindow } = await import('./win32.js');
+        const ownerStandalone = standaloneWindow(window_id, pid);
         const dialogs = rows.filter(w => w.pid === pid && w.window_id !== window_id && !w.minimized &&
-          ownedBy(w.window_id, window_id, pid) && !nonActivating(w.window_id));
+          ownedBy(w.window_id, window_id, pid) && !nonActivating(w.window_id) &&
+          !(ownerStandalone && toolWindow(w.window_id) && foreground() !== w.window_id));
         if (dialogs.length > 1) return false;
         current = dialogs[0] ?? original;
       }

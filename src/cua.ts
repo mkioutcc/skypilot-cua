@@ -524,7 +524,7 @@ export class LiveWindow implements Surface {
     if (!tooltip && !bubble) return false;
     try {
       const result = await driver.call('get_window_state', {
-        pid, window_id: window, include_screenshot: false, tree_format: 'elements', max_elements: 12, timeout_ms: 160,
+        pid, window_id: window, include_screenshot: false, tree_format: 'elements', max_elements: 32, timeout_ms: 160,
       }, signal, 350);
       return !result.isError && isPassivePopupTree(tooltip, result.structuredContent, pid, window);
     } catch { signal.throwIfAborted(); return false; }
