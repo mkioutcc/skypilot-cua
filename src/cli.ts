@@ -1,12 +1,9 @@
 #!/usr/bin/env node
 import { parseArgs } from 'node:util';
 import { createInterface } from 'node:readline';
-import { loadModel } from './config.js';
-import { AgentError, aliasSchema, appSchema, goalSchema, pidSchema, type Targets } from './contract.js';
-import { ask, reachable } from './control.js';
-import { LiveWindow } from './cua.js';
-import { ensureApp, installedApp, perform, startApp, type Running, type Settings } from './host.js';
-import { serve } from './mcp.js';
+import { AgentError } from './agent-error.js';
+import type { Targets } from './contract.js';
+import type { Running, Settings } from './host.js';
 import { version } from './version.js';
 
 const help = `SkyPilot ${version} • talk to your computer, watch it work
@@ -39,7 +36,8 @@ focus for typing or pixel-only input. Use --background to forbid focus changes, 
 Stop a task with Ctrl+C, skypilot stop, or Esc twice while the desktop app runs.
 While a task runs, type a correction and press Enter to steer.`;
 
-function parseTargets(pid?: string, targets?: string[]): Targets {
+async function parseTargets(pid?: string, targets?: string[]): Promise<Targets> {
+  const { aliasSchema, pidSchema } = await import('./contract.js');
   if ((pid !== undefined) === (targets !== undefined)) throw new AgentError('Specify either --pid or --target name=PID.');
   const entries = targets ?? [`app=${pid}`];
   if (entries.length > 4) throw new AgentError('Use at most four explicit targets.');
@@ -80,12 +78,14 @@ function argumentsFromHost() {
 }
 
 async function app(options: { background?: boolean; quit?: boolean }) {
+  const { ask, reachable } = await import('./control.js');
   if (options.quit) return console.log(await ask({ op: 'quit' }) ? 'SkyPilot closed.' : 'SkyPilot is not running.');
   if (process.platform !== 'win32') throw new AgentError('The desktop app supports Windows only for now. skypilot run and skypilot mcp work here.');
   if (await reachable()) {
     if (!options.background) await ask({ op: 'show' });
     return;
   }
+  const { ensureApp, startApp } = await import('./host.js');
   const executable = await ensureApp();
   if (!executable || !await startApp(executable, options.background ? ['--background'] : [])) throw new AgentError('The desktop app did not start. Run skypilot doctor.');
 }
@@ -104,16 +104,27 @@ async function main() {
     await setup(command, values);
     if (command === 'uninstall') return;
     // Tasks from agents then start at once instead of waiting for a download.
-    if (process.platform === 'win32' && !values['dry-run'] && !values['skill-only'] && process.env.SKYPILOT_HEADLESS !== '1') await ensureApp();
+    if (process.platform === 'win32' && !values['dry-run'] && !values['skill-only'] && process.env.SKYPILOT_HEADLESS !== '1') {
+      const { ensureApp } = await import('./host.js');
+      await ensureApp();
+    }
     return;
   }
-  if (command === 'status' || command === 'stop') return console.log(JSON.stringify(await ask({ op: command }) ?? { phase: 'idle' }));
+  if (command === 'status' || command === 'stop') {
+    const { ask } = await import('./control.js');
+    return console.log(JSON.stringify(await ask({ op: command }) ?? { phase: 'idle' }));
+  }
   if (command === 'app') return await app(values);
   if (!['run', 'mcp', 'doctor'].includes(command)) throw new AgentError('Unknown command. Run skypilot --help.');
+  const { loadModel } = await import('./config.js');
+  const { appSchema, goalSchema } = await import('./contract.js');
   const shutdown = new AbortController();
   process.once('SIGINT', () => shutdown.abort());
   process.once('SIGTERM', () => shutdown.abort());
   if (command === 'doctor') {
+    const { LiveWindow } = await import('./cua.js');
+    const { installedApp } = await import('./host.js');
+    const { reachable } = await import('./control.js');
     const driver = new LiveWindow({ pid: process.pid });
     try {
       const version = await driver.connect(shutdown.signal);
@@ -125,7 +136,7 @@ async function main() {
     }
     return;
   }
-  const targets = values.pid !== undefined || values.target ? parseTargets(values.pid, values.target) : undefined;
+  const targets = values.pid !== undefined || values.target ? await parseTargets(values.pid, values.target) : undefined;
   if (values.execute && values.plan) throw new AgentError('Use either --plan or --execute.');
   if ((values.app || values.title) && (targets || command === 'mcp' || !values.app)) {
     throw new AgentError('Use --app and optional --title only with an unpinned run.');
@@ -140,9 +151,15 @@ async function main() {
     maxTurns: values['max-turns'] === undefined ? undefined : limit(values['max-turns'], 2, 200),
     timeoutMs: values.timeout === undefined ? undefined : 1000 * limit(values.timeout, 5, 3600),
   };
-  if (command === 'mcp') return serve(settings, shutdown.signal, 1000 * limit(values.patience, 1, 3600));
+  if (command === 'mcp') {
+    const { serve } = await import('./mcp.js');
+    return serve(settings, shutdown.signal, 1000 * limit(values.patience, 1, 3600));
+  }
   const goal = goalSchema.safeParse(args.join(' '));
   if (!goal.success) throw new AgentError('Provide a task (1–8000 characters).');
+  const { prepare } = await import('./host.js');
+  const perform = await prepare(settings);
+  shutdown.signal.throwIfAborted();
   let running: Running | undefined;
   const input = process.stdin.isTTY ? createInterface({ input: process.stdin, output: process.stderr }) : undefined;
   input?.on('SIGINT', () => shutdown.abort());
@@ -154,7 +171,7 @@ async function main() {
     }
   });
   try {
-    const result = await perform(settings, { goal: goal.data, apps: wanted ? [wanted.data] : undefined, foreground: settings.foreground, from: 'CLI' }, shutdown.signal, r => { running = r; });
+    const result = await perform({ goal: goal.data, apps: wanted ? [wanted.data] : undefined, foreground: settings.foreground, from: 'CLI' }, shutdown.signal, r => { running = r; });
     console.log(JSON.stringify(result));
     if (result.kind !== 'done' && result.kind !== 'planned') process.exitCode = 1;
   } finally {

@@ -1,7 +1,6 @@
 import { z } from 'zod';
 
-/** An expected problem whose message is safe and useful to show to the user. */
-export class AgentError extends Error {}
+export { AgentError } from './agent-error.js';
 
 /** The model wrote a step that cannot run. It gets the message back and another try. */
 export class StepError extends Error {}
