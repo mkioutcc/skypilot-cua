@@ -1,5 +1,5 @@
 import type { Controls } from './controls.js';
-import { inflateSync } from 'node:zlib';
+import { pngPixels } from './png.js';
 import type { Point, Rect, Size } from './contract.js';
 
 /** Average brightness per 8×8 pixel cell. Enough to tell whether part of a view changed. */
@@ -105,42 +105,26 @@ export function pngGrid(file: Buffer): Grid & { size: Size } {
     else if (type === 'IEND') break;
     at += length + 12;
   }
-  const raw = inflateSync(Buffer.concat(parts));
-  const stride = width * channels;
-  const columns = Math.ceil(width / cell);
-  const rows = Math.ceil(height / cell);
-  const sums = new Float64Array(columns * rows);
-  const counts = new Uint32Array(columns * rows);
-  let previous = new Uint8Array(stride);
-  let line = new Uint8Array(stride);
-  for (let y = 0, source = 0; y < height; y++) {
-    const filter = raw[source++] ?? 0;
-    for (let i = 0; i < stride; i++) {
-      const left = i >= channels ? line[i - channels] ?? 0 : 0;
-      const up = previous[i] ?? 0;
-      let guess = 0;
-      if (filter === 1) guess = left;
-      else if (filter === 2) guess = up;
-      else if (filter === 3) guess = (left + up) >> 1;
-      else if (filter === 4) {
-        const corner = i >= channels ? previous[i - channels] ?? 0 : 0;
-        const base = left + up - corner;
-        const a = Math.abs(base - left);
-        const b = Math.abs(base - up);
-        const c = Math.abs(base - corner);
-        guess = a <= b && a <= c ? left : b <= c ? up : corner;
+  const pixels = pngPixels(parts, width, height, channels, 'grid');
+  const columns = Math.ceil(width / cell), rows = Math.ceil(height / cell);
+  const available = width ? pixels.length / (width * channels) : 0;
+  if (available < height && columns * rows > 64 * 1024 * 1024) throw new Error('Unsupported PNG layout.');
+  const light = new Uint8Array(columns * rows);
+  // Reduce one clipped cell at a time. Round each pixel before averaging
+  // so the thresholds used for verification stay exact, including edges.
+  for (let top = 0, index = 0; top < available; top += cell) {
+    const bottom = Math.min(top + cell, height), endRow = Math.min(bottom, available);
+    for (let left = 0; left < width; left += cell) {
+      const right = Math.min(left + cell, width);
+      let sum = 0;
+      for (let y = top; y < endRow; y++) {
+        const end = (y * width + right) * channels;
+        for (let i = (y * width + left) * channels; i < end; i += channels) {
+          sum += channels < 3 ? pixels[i]! : (pixels[i]! * 77 + pixels[i + 1]! * 150 + pixels[i + 2]! * 29) >> 8;
+        }
       }
-      line[i] = (raw[source++] ?? 0) + guess;
+      light[index++] = sum / ((right - left) * (bottom - top));
     }
-    const start = (y >> 3) * columns;
-    for (let x = 0; x < width; x++) {
-      const i = x * channels;
-      const light = channels < 3 ? line[i] ?? 0 : ((line[i] ?? 0) * 77 + (line[i + 1] ?? 0) * 150 + (line[i + 2] ?? 0) * 29) >> 8;
-      const index = start + (x >> 3);
-      sums[index] = (sums[index] ?? 0) + light;
-      counts[index] = (counts[index] ?? 0) + 1;
-    }
-    [previous, line] = [line, previous];
   }
-  return { size: { width, height }, columns, rows, light: Uint8Array.from(sums, (sum, i) => sum / (counts[i] || 1)) };
+  return { size: { width, height }, columns, rows, light };
 }
