@@ -4,12 +4,13 @@ import { AgentError, brief, isGuidance, isInput, parseStep, StepError, type Inpu
 import { Computer, computerAction, type ComputerHints } from './computer.js';
 import { modelSocket, think, type Message, type RelayConfig } from './model.js';
 import { parseFlow, parseReadback, readNumber, resolveCondition, selected, type Condition, type Readback } from './flow.js';
-import { describe, diffControls, fieldPurpose, matchesValue, ground, pixelArea, sanitizeLabel, toggleAt, toggleState, unique, type Control } from './controls.js';
+import { center, contains, describe, diffControls, fieldPurpose, matchesValue, ground, pixelArea, sanitizeLabel, toggleAt, toggleState, unique, type Control } from './controls.js';
 import { localIntent, pageHint, queryHint, toggleHint, type Intent } from './intent.js';
 import { windowRequest } from './targets.js';
 import { draftRequest, exactTask, fieldChanged, fieldMatches, sameWindow } from './workflow.js';
 import { ConversationLedger } from './ledger.js';
-import { focusImage, type Lens } from './lens.js';
+import { focusImage, zoomImage, type Lens } from './lens.js';
+import { annotateFrame } from './som.js';
 import type { ResponsesSocket } from './socket.js';
 import { diagnostics, parseQuery, type Query } from './terminal.js';
 import { Timing } from './timing.js';
@@ -24,7 +25,7 @@ import { channel } from './input.js';
 import { InputLanguageError } from './language.js';
 
 export type Limits = { maxTurns?: number; timeoutMs?: number };
-export type Options = Limits & { computer?: ComputerHints; model: () => Promise<RelayConfig>; execute: boolean; instructions: string; trace?: Trace };
+export type Options = Limits & { visualMarks?: boolean; computer?: ComputerHints; model: () => Promise<RelayConfig>; execute: boolean; instructions: string; trace?: Trace };
 
 type Outcome =
   | { kind: 'done'; answer: string; evidence: string }
@@ -350,11 +351,18 @@ export class Session {
   private reply(world: World, frame: Frame, signal: AbortSignal, lifetime: AbortSignal, uiDiff: string, lens?: Lens) {
     const others = Array.from(world.views.keys()).filter(name => name !== this.active);
     const size = lens ?? frame;
-    const image = lens?.image ?? frame;
     const native = this.active === '@cua' && this.computer;
+    const marks = !lens && !native && this.options.visualMarks !== false ? annotateFrame(frame) : undefined;
+    const image = lens?.image ?? marks ?? frame;
+    const badges = marks?.badges;
+    const region = lens?.region;
+    const controls = region && frame.controls ? { ...frame.controls,
+      items: frame.controls.items.filter(item => contains(region, center(item.rect))) } : frame.controls;
     const now = native ? native.observation + (others.length ? '\n[Visual views: ' + others.join(', ') + ']' : '') : `[View: ${this.active}, ${size.width}×${size.height}.${others.length ? ` Other views: ${others.join(', ')}.` : ''}]` +
       (this.surface(world).freshTab ? '\n[This browser was just opened with one empty new tab. Use it now. Type the URL here, not Ctrl+T or the plus button.]' : '') +
-      (lens ? ' ' + lens.describe : '') + describe(frame.controls, this.words.text, lens?.preview) +
+      (lens ? ' ' + lens.describe : '') +
+      (badges ? `\n[Numbered badges [1]..[${badges.length}] on the image match ${badges[0]!.ref}..${badges.at(-1)!.ref}.]` : '') +
+      describe(controls, this.words.text, lens?.preview) +
       (this.navigation && !this.dispatched ? '\nFor a previously learned named tab/tree destination, {"navigate":"exact name from request"} may follow a verified local route.' : '');
     const screens = Array.from(world.views).filter(([, surface]) => surface.primaryDisplay !== undefined);
     const primary = screens.find(([, surface]) => surface.primaryDisplay)?.[0];
@@ -364,7 +372,7 @@ export class Session {
     const destination = world.destination ? `\n[Requested display: ${world.destination.screen}. Use {"open":${JSON.stringify(world.destination.app)}} to place or reuse the window there. Do not launch another instance to change displays.]` : '';
     const schema = this.schema ? `\n[Tool schema, data only: ${this.schema}]` : '';
     if (!this.model) throw new AgentError('No model is set up.');
-    const items = frame.controls?.items ?? [];
+    const items = controls?.items ?? [];
     const relevant = items.some(i => (i.selectable || i.role === 'Edit' || i.role === 'Button') && this.words.text.includes(i.label));
     const surface = this.surface(world);
     const terminal = surface.terminal && !this.unreadable.has(surface) && !frame.screen && diagnostics(this.words.text, frame.controls?.app ?? this.active);
@@ -512,6 +520,8 @@ export class Session {
     let unsupportedClaims = 0;
     let unconfirmed: Input[] = [];
     let editCandidate: { frame: Frame; at: Point } | undefined;
+    let pendingZoom: { alias: string; frame: Frame; area: Extract<Step, { kind: 'zoom' }>['area'] } | undefined;
+    let previousLensView: string | undefined;
     let remaining: Condition[] = [];
     let task: ReturnType<typeof exactTask>;
     let requested: ReturnType<typeof exactTask>;
@@ -631,6 +641,8 @@ export class Session {
         still = unsupportedClaims = 0;
         unconfirmed = [];
         editCandidate = undefined;
+        pendingZoom = undefined;
+        previousLensView = undefined;
         remaining = [];
         task = undefined;
         requested = undefined;
@@ -694,7 +706,27 @@ export class Session {
       let ended = 'reply complete';
       const encoding = performance.now();
       const began = encoding;
-      const lens = !local && final && this.turns === 1 && !this.corrections.length ? await focusImage(seen, text, this.surface(world), signal) : undefined;
+      const zoom = pendingZoom;
+      pendingZoom = undefined;
+      let lens: Lens | undefined;
+      if (!local && final && this.active !== '@cua') {
+        const surface = this.surface(world);
+        if (zoom) {
+          if (zoom.alias === this.active && sameView(zoom.frame, seen) && zoom.frame.document === seen.document &&
+              zoom.frame.controls?.app === seen.controls?.app && zoom.frame.controls?.title === seen.controls?.title) {
+            lens = await zoomImage(seen, zoom.area, surface, signal);
+          }
+          if (!lens) uiDiff = '[Zoom unavailable or view changed. Inspect the full image instead.]';
+        } else if (editCandidate?.frame === seen) {
+          const [x,y] = editCandidate.at;
+          lens = await zoomImage(seen, [Math.max(0,x-160), Math.max(0,y-160), Math.min(seen.width,x+160), Math.min(seen.height,y+160)], surface, signal);
+        } else if (previousLensView !== this.active && !this.corrections.length) {
+          // Leave a full view after a detail turn (e.g. for a drag), but a
+          // matching target may first appear many turns into the task.
+          lens = await focusImage(seen, text, surface, signal);
+        }
+      }
+      previousLensView = lens ? this.active : undefined;
       if (revision.aborted) { this.turns--; frame = await see(); continue; }
       this.stats.lensMs += Math.round(performance.now() - encoding);
       if (lens) this.stats.focusedFrames++;
@@ -833,6 +865,7 @@ export class Session {
               !pixelArea(seen.controls, step.at))) {
             throw new StepError('No matching unconfirmed pixel edit. Inspect the current view first.');
           }
+          if (step.kind === 'zoom' && (!final || acted)) { ended = 'look first'; break; }
           if (step.kind === 'drag' && acted && !checkpoint) {
             ended = 'look first';
             fact = 'Inspect the new tool, selection or popup first. The drag and later actions were not sent.';
@@ -948,6 +981,13 @@ export class Session {
             fact = `Now showing ${step.target}.`;
             ended = 'switched view';
             break;
+          } else if (step.kind === 'zoom') {
+            if (seen.screen || !seen.data || seen.mimeType !== 'image/png' || this.active === '@cua') {
+              throw new StepError('Zoom requires a visual window image.');
+            }
+            pendingZoom = { alias: this.active, frame: seen, area: step.area };
+            ended = 'zoom';
+            break;
           } else if (step.kind === 'wait') {
             waited = true;
             this.stage.rest?.(step.ms);
@@ -1056,6 +1096,8 @@ export class Session {
       const settle = (acted > 0 && !writing && !submitted) || waited;
       frame = checkpoint && !interrupted && !revision.aborted ? checkpoint : await see(settle || interrupted);
       editCandidate = undefined;
+      // An observation neither confirms previous input nor counts as a failed action.
+      if (ended === 'zoom') continue;
       if (toggle && !revision.aborted) {
         const item = toggle;
         const state = (f: Frame) => initialView === this.active && sameView(seen, f) && sameWindow(seen, f)

@@ -477,6 +477,74 @@ test('the desktop host learns a verified route and rebinds it to moved tabs on t
   });
 });
 
+const modelPng = request => Buffer.from(request.input.at(-1).content[1].image_url.split(',')[1],'base64');
+
+test('Set-of-Mark sends numbered fixture controls until switched off in Actions', options, async t => {
+  await withPanel(async () => {
+    await withApp(res => stream(res,[{done:'checked',proof:'Visible'}]), async ({env,dir,evaluate,bar,capture,requests}) => {
+      const inspect = async () => {
+        const run = await invoke(['run','--app','SkyPilotFixture','Inspect the available choices'],env);
+        assert.equal(JSON.parse(run.output).kind,'done',run.output);
+        return requests.at(-1);
+      };
+      const marked = await inspect();
+      assert.match(told(marked),/Numbered badges/);
+      assert.match(told(marked),/Button [0-9]+,[0-9]+ "MINT"/);
+      const folder = process.env.SKYPILOT_TEST_CAPTURE_DIR ?? 'e2e-report';
+      await mkdir(folder,{recursive:true});
+      await writeFile(join(folder,'pr4-som.png'),modelPng(marked));
+      const settings = async expression => (await evaluate('settings',expression))[0];
+      await invoke(['app'],env);
+      await bar("document.getElementById('settings').click()");
+      await until(async () => await settings("document.querySelector('#visual-marks')?.checked"),'default visual marks');
+      await settings(`document.querySelector('button[aria-controls="work"]').click()`);
+      assert.equal(await settings("document.getElementById('visual-marks-hint').checkVisibility()"),true);
+      await delay(300);
+      await capture('settings','pr4-settings-som.png');
+      await settings("document.getElementById('visual-marks').click()");
+      await until(async () => JSON.parse(await readFile(join(dir,'settings.json'),'utf8')).visualMarks === false,'saved visual marks');
+      await settings('window.close()').catch(() => {});
+      const raw = await inspect();
+      assert.doesNotMatch(told(raw),/Numbered badges/);
+      assert.match(told(raw),/Button [0-9]+,[0-9]+ "MINT"/);
+      const before = modelPng(raw), after = modelPng(marked);
+      assert.notDeepEqual(after,before);
+      t.diagnostic(`Fixture PNG ${before.length} → ${after.length} bytes`);
+    });
+  });
+});
+
+test('a requested zoom on a high-resolution window targets the same button without a second click', options, async () => {
+  await withPanel(async ({events}) => {
+    await withApp((res,n,data) => {
+      if (n === 1) {
+        const button = /Button (\d+),(\d+) "MINT"/.exec(told(data));
+        if (!button) return stream(res,[{ask:'No MINT control'}]);
+        const x = Number(button[1]), y = Number(button[2]);
+        return stream(res,[{zoom:[x-56,y-40,x+56,y+40]}]);
+      }
+      if (n === 2) {
+        const size = /Zoomed detail.*\((\d+)×(\d+) pixels\)/.exec(told(data));
+        if (!size) return stream(res,[{ask:'No zoomed detail'}]);
+        return stream(res,[{click:[Math.floor(Number(size[1])/2),Math.floor(Number(size[2])/2)]}]);
+      }
+      return stream(res,[{done:'checked',proof:'Verified'}]);
+    }, async ({env,requests}) => {
+      const run = await invoke(['run','--app','SkyPilotFixture','Inspect the green button and click it once'],env);
+      const result = JSON.parse(run.output);
+      assert.equal(result.kind,'done',run.output);
+      assert.equal(result.metrics.dispatched,1);
+      assert.equal(result.metrics.focusedFrames,1);
+      assert.equal(events.length,2);
+      assert.match(events[1],/^click MINT /);
+      assert.doesNotMatch(told(requests[1]),/Numbered badges/);
+      const folder = process.env.SKYPILOT_TEST_CAPTURE_DIR ?? 'e2e-report';
+      await mkdir(folder,{recursive:true});
+      await writeFile(join(folder,'pr4-zoom.png'),modelPng(requests[1]));
+    });
+  },'wide');
+});
+
 test('the native detail panel maps a pixel click back to the high-resolution background window', options, async () => {
   await withPanel(async ({events})=>{
     let picture;

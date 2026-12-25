@@ -1,15 +1,73 @@
 import { createRequire } from 'node:module';
 import { center } from './controls.js';
-import { StepError, type Point, type Rect } from './contract.js';
+import { parseStep, StepError, type Point, type Rect, type Size } from './contract.js';
+import { decodePng, encodePng } from './som.js';
 import { mostlySame, pngGrid, targetMoved, type Frame } from './view.js';
 import type { Surface } from './world.js';
 
 /** A single image works even with gateways that reject multiple input_image parts.
  * The driver, UIA and postconditions always use the original window, never this atlas. */
 export type Lens = {
-  image: { data: string; mimeType: string }; width: number; height: number; detail: Rect;
+  image: { data: string; mimeType: string }; width: number; height: number; detail: Rect; region?: Rect;
   describe: string; preview: (point: Point) => Point; restore: (raw: unknown) => unknown;
 };
+
+/** Map model pixels before grounding; control references and non-coordinate
+ * fields pass through untouched. A second zoom must stay in a single panel. */
+function restoreActions(size: Size, toFrame: (point: Point) => Point, split?: number) {
+  return (raw: unknown) => {
+    if (!raw || typeof raw !== 'object') return raw;
+    if ('drag' in raw) throw new StepError('Use the original view for drawing or dragging.');
+    if ('zoom' in raw) {
+      const step = parseStep(raw, size);
+      if (step.kind !== 'zoom') return raw;
+      const [l,t,r,b] = step.area;
+      if (split && l < split && r > split) throw new StepError('Zoom in one panel only.');
+      const [x,y] = toFrame([r-1,b-1]);
+      return {zoom: [...toFrame([l,t]), x+1, y+1]};
+    }
+    return Object.fromEntries(Object.entries(raw).map(([k,v]) => {
+      if (!['click','double_click','right_click','hover','scroll','at'].includes(k) ||
+          !Array.isArray(v) || v.length !== 2 || !v.every(Number.isFinite)) return [k,v];
+      return [k,toFrame([v[0],v[1]])];
+    }));
+  };
+}
+
+/** A crop is its own coordinate system for one reply. Sample pixel centres
+ * directly from the native bitmap; never resize the full window to zoom in. */
+export async function zoomImage(frame: Frame, area: [number, number, number, number], surface: Surface, signal: AbortSignal): Promise<Lens | undefined> {
+  if (frame.screen || frame.mimeType !== 'image/png' || !frame.data) return;
+  const [left, top, right, bottom] = area;
+  const region = {x:left, y:top, width:right-left, height:bottom-top};
+  if (left < 0 || top < 0 || right > frame.width || bottom > frame.height || region.width < 24 || region.height < 24) return;
+  const native = frame.controls && frame.controls.width > frame.width * 1.05 ? await surface.native?.(frame,signal) : undefined;
+  signal.throwIfAborted();
+  const source = decodePng(native ?? frame.data);
+  if (!source) return;
+  const sx = source.width / frame.width, sy = source.height / frame.height;
+  if (Math.abs(sx / sy - 1) > 0.01 || (!native && (sx !== 1 || sy !== 1))) return;
+  const detail = { x: Math.round(left*sx), y: Math.round(top*sy), width: Math.round(region.width*sx), height: Math.round(region.height*sy) };
+  const scale = Math.max(1, 768 / Math.max(detail.width, detail.height));
+  const width = Math.round(detail.width * scale), height = Math.round(detail.height * scale);
+  const { channels } = source;
+  const pixels = Buffer.allocUnsafe(width * height * channels);
+  for (let y = 0, dest = 0; y < height; y++) {
+    const row = Math.floor((top + (y+0.5) * region.height / height) * sy) * source.width;
+    for (let x = 0; x < width; x++) {
+      const at = (row + Math.floor((left + (x+0.5) * region.width / width) * sx)) * channels;
+      for (let c = 0; c < channels; c++) pixels[dest++] = source.pixels[at+c]!;
+    }
+  }
+  const data = encodePng({ width, height, channels, pixels });
+  const preview = ([x,y]: Point): Point => [Math.floor((x-left+0.5)*width/region.width), Math.floor((y-top+0.5)*height/region.height)];
+  const restore = restoreActions({width,height}, ([x,y]) => {
+    if (x < 0 || y < 0 || x >= width || y >= height) throw new StepError('Point outside the zoomed image.');
+    return [left + Math.floor((Math.floor(x)+0.5)*region.width/width), top + Math.floor((Math.floor(y)+0.5)*region.height/height)];
+  });
+  return { image:{ data, mimeType:'image/png' }, width, height, detail, region, preview, restore,
+    describe: `Zoomed detail of [${left},${top},${right},${bottom}] in the SAME window (${width}×${height} pixels). Coordinates map directly back to this region.` };
+}
 
 export async function focusImage(frame: Frame, goal: string, surface: Surface, signal: AbortSignal): Promise<Lens | undefined> {
   if (!process.versions.electron || frame.screen || !frame.controls || frame.width * frame.height < 480_000 || frame.controls.width * frame.controls.height < 1_200_000 ||
@@ -51,19 +109,11 @@ export async function focusImage(frame: Frame, goal: string, surface: Surface, s
     // Don't pay a bandwidth penalty for flat windows that already compress well.
     if (data.length >= frame.data.length) return;
     const preview = ([x,y]: Point): Point => [Math.floor(x*w/frame.width),Math.floor(y*height/frame.height)];
-    const restorePoint = (p: unknown) => {
-      if (!Array.isArray(p) || p.length !== 2 || !p.every(Number.isFinite)) return p;
-      const [x,y] = p;
+    const restore = restoreActions({width,height}, ([x,y]) => {
       if (x >= 0 && x < w && y >= 0 && y < height) return [Math.floor((x+0.5)*frame.width/w),Math.floor((y+0.5)*frame.height/height)];
       if (x >= left && x < width && y >= top && y < top+side) return [Math.floor((x-left+crop.x)/sx),Math.floor((y-top+crop.y)/sy)];
       throw new StepError('Point outside the image panels. Use the original view.');
-    };
-    function restore(raw: unknown) {
-      if (!raw || typeof raw !== 'object') return raw;
-      if ('drag' in raw) throw new StepError('Use the original view for drawing or dragging.');
-      return Object.fromEntries(Object.entries(raw).map(([k,v]) => [k,
-        ['click','double_click','right_click','hover','scroll','at'].includes(k) ? restorePoint(v) : v]));
-    }
+    }, left);
     return { image:{ data, mimeType:'image/png' }, width, height, detail:crop, preview, restore,
       describe: `Left ${w}×${height}: overview. Right inset (${left},${top}) ${side}×${side}: native detail of the SAME window. Click either panel in attached-image pixels. No clicks in padding.` };
   } catch { return; } // Unavailable codec: deliver the original lossless frame.

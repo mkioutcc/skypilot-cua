@@ -47,6 +47,7 @@ export type Step = Input | Guidance
   | ({ kind: 'open'; app: string; fresh: boolean } & WindowMatch)
   | { kind: 'switch'; target: string }
   | { kind: 'wait'; ms: number }
+  | { kind: 'zoom'; area: [number, number, number, number] }
   | { kind: 'review'; text: string }
   | { kind: 'done'; answer: string; proof: string; evidenceArea?: [number, number, number, number] }
   | { kind: 'ask'; text: string };
@@ -158,6 +159,7 @@ const verbs = {
     title: appSchema.shape.title, existing: z.boolean().optional(), elevated: z.boolean().optional(),
   }).transform(({ open, new: fresh, ...match }) => ({ kind: 'open' as const, app: open, fresh, ...match })),
   switch: z.object({ switch: aliasSchema }).transform(v => ({ kind: 'switch' as const, target: v.switch })),
+  zoom: z.object({ zoom: area }).transform(({ zoom }) => ({ kind: 'zoom' as const, area: zoom })),
   wait: z.object({ wait: z.number().min(0) }).transform(v => ({ kind: 'wait' as const, ms: Math.min(5000, v.wait) })),
   point: z.object({ point, label }).transform(v => ({ kind: 'point' as const, at: v.point, label: v.label })),
   circle: z.object({ circle: area, label }).transform(v => ({ kind: 'circle' as const, ...corners(v.circle), label: v.label })),
@@ -196,6 +198,12 @@ export function parseStep(raw: unknown, view: Size): Step {
   const parsed = verbs[verb].safeParse(raw);
   if (!parsed.success) throw new StepError(`Invalid "${verb}": ${parsed.error.issues[0]?.message ?? 'wrong format'}.`);
   const step: Step = parsed.data;
+  if (step.kind === 'zoom') {
+    const [left, top, right, bottom] = step.area;
+    if (right - left < 24 || bottom - top < 24 || right > view.width || bottom > view.height) {
+      throw new StepError('Zoom needs a visible [left,top,right,bottom] region at least 24×24 pixels.');
+    }
+  }
   if (step.kind === 'done' && step.evidenceArea) {
     const [left, top, right, bottom] = step.evidenceArea;
     if (!step.proof || left >= right || top >= bottom || right > view.width || bottom > view.height) {

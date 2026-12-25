@@ -297,7 +297,7 @@ export class Conductor {
   private async run(request: Request, ledger: ConversationLedger, gone: AbortSignal): Promise<Result> {
     const conversation = this.conversation;
     const page = request.speaking ? undefined : egoRequest(request.goal,request.apps);
-    const { instructions, pace, log } = this.setup.preferences();
+    const { instructions, pace, log, visualMarks } = this.setup.preferences();
     const trace = this.trace = log ? openTrace() : undefined;
     trace?.('start', { from: request.from === undefined ? 'bar' : 'agent', foreground: request.foreground,
       backgroundOnly: !!request.backgroundOnly, followUp: ledger.turns.length > 0 });
@@ -308,7 +308,7 @@ export class Conductor {
     const lease = this.lease = new Lease(this.hand, desk, { attended: true, show: hold => this.show(hold),
       own: window => this.ours(window), user: () => this.lastUserWindow() });
     const session = new Session(
-      { trace, model: this.setup.model, execute: !request.plan, instructions, maxTurns: request.maxTurns, timeoutMs: request.timeoutMs,
+      { trace, model: this.setup.model, execute: !request.plan, instructions, visualMarks, maxTurns: request.maxTurns, timeoutMs: request.timeoutMs,
         computer: page || request.plan || request.backgroundOnly ? undefined : {apps:request.apps, foreground:request.foreground, lease} }, page?.goal ?? request.goal,
       { stage: this.stage(conversation), ledger, speaking: request.speaking });
     this.session = session;

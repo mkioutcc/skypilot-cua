@@ -1,0 +1,102 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { annotateFrame, decodePng, encodePng } from '../dist/som.js';
+import { zoomImage } from '../dist/lens.js';
+import { isGuidance, isInput, parseStep, StepError } from '../dist/contract.js';
+import { pngGrid } from '../dist/view.js';
+
+function screenshot(width, height, channels = 4) {
+  const pixels = Buffer.alloc(width * height * channels, 255);
+  // Alternating rows with small, antialiased text-like strokes and flat margins.
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const i = (y * width + x) * channels;
+      const ink = y % 32 >= 10 && y % 32 < 22 && x % 160 < 83 && x % 7 < 4;
+      const light = ink ? (x * 37 ^ y * 13 ^ x * y) % 180 : 248 - (y % 64 < 32 ? 8 : 0);
+      pixels[i] = light;
+      pixels[i+1] = light+3;
+      pixels[i+2] = light+7;
+    }
+  }
+  return encodePng({width,height,pixels,channels});
+}
+
+const data = screenshot(1024,768);
+const grid = pngGrid(Buffer.from(data, 'base64'));
+const frame = {width:1024,height:768,mimeType:'image/png',data,grid};
+
+test('60 toolbar and window marks stay legible, bounded and independent of verification pixels', t => {
+  const items = Array.from({length:60}, (_,i) => ({ ref:`v17.${i+1}`, rect: i < 30 ?
+    {x:i*20,y:0,width:20,height:24} : {x:(i%6)*176,y:128+Math.floor((i-30)/6)*148,width:144,height:48} }));
+  const seen = {...frame,controls:{items}};
+  const original = structuredClone(seen);
+  for (let i=0;i<4;i++) annotateFrame(seen);
+  const times = [];
+  let output;
+  for (let i=0;i<11;i++) {
+    const start = performance.now();
+    output = annotateFrame(seen);
+    times.push(performance.now()-start);
+  }
+  const median = times.sort((a,b)=>a-b)[5];
+  const ratio = output.data.length/data.length;
+  t.diagnostic(`warm median ${median.toFixed(2)} ms; PNG ${Buffer.byteLength(data,'base64')} → ${Buffer.byteLength(output.data,'base64')} bytes (${((ratio-1)*100).toFixed(1)}%)`);
+  assert.deepEqual(seen,original);
+  assert.equal(output.badges.length,60);
+  const marked = pngGrid(Buffer.from(output.data,'base64'));
+  assert.deepEqual(marked.size, grid.size);
+  assert.notDeepEqual(marked.light, grid.light);
+  for (const [i,a] of output.badges.entries()) {
+    assert.equal(a.index,i+1);
+    assert.equal(a.ref,items[i].ref);
+    assert.ok(a.x>=0 && a.y>=0 && a.x+a.width<=1024 && a.y+a.height<=768);
+    for (const b of output.badges.slice(0,i)) {
+      assert.ok(a.x>=b.x+b.width || b.x>=a.x+a.width || a.y>=b.y+b.height || b.y>=a.y+a.height, `overlap: ${a.index}/${b.index}`);
+    }
+    for (const {rect:r} of items) {
+      const x = r.x+r.width/2, y = r.y+r.height/2;
+      assert.ok(x<a.x || x>=a.x+a.width || y<a.y || y>=a.y+a.height, `centre hidden by ${a.index}`);
+    }
+  }
+  assert.ok(median<25, `warm median: ${median} ms`);
+  assert.ok(ratio<1.25, `PNG size ratio: ${ratio}`);
+});
+
+test('zoom is read-only, requires visible ordered corners, and allows the bottom and right edges', () => {
+  const step = parseStep({zoom:[1000,744,1024,768]},frame);
+  assert.deepEqual(step,{kind:'zoom',area:[1000,744,1024,768]});
+  assert.equal(isInput(step) || isGuidance(step),false);
+  for (const zoom of [[-1,0,24,24],[0,0,23,24],[0,0,24,23],[30,0,20,24],[0,40,24,30],[0,0,1025,24],[0,0,24,769]]) {
+    assert.throws(()=>parseStep({zoom},frame),StepError);
+  }
+});
+
+test('zoom crops the requested pixels and maps every point action back across native and enlarged regions',async()=>{
+  const signal = new AbortController().signal;
+  for (const [scale,area] of [[1,[0,0,24,24]],[1,[880,601,1024,768]],[1.5,[77,123,548,447]],[2,[50,50,914,664]]]) {
+    const [left,top,right,bottom] = area;
+    const native = scale===1 ? data : screenshot(frame.width*scale,frame.height*scale,3);
+    const seen = {...frame,controls:{width:1024*scale,height:768*scale,items:[]}};
+    let reads=0;
+    const lens = await zoomImage(seen,area,{native:async(f,s)=>{
+      assert.equal(f,seen); assert.equal(s,signal); reads++; return native;
+    }},signal);
+    assert.equal(reads,scale===1?0:1);
+    assert.ok(Math.max(lens.width,lens.height)>=768);
+    const image = decodePng(lens.image.data), source = decodePng(native);
+    assert.equal(image.width,lens.width);
+    assert.equal(image.height,lens.height);
+    for(const [x,y] of [[0,0],[lens.width-1,lens.height-1],[Math.floor(lens.width*0.37),Math.floor(lens.height*0.73)]]) {
+      const u=left+(x+0.5)*(right-left)/lens.width, v=top+(y+0.5)*(bottom-top)/lens.height;
+      const pixel = (img,x,y) => img.pixels.subarray((y*img.width+x)*img.channels,(y*img.width+x+1)*img.channels);
+      assert.deepEqual(pixel(image,x,y),pixel(source,Math.floor(u*scale),Math.floor(v*scale)));
+      for(const verb of ['click','double_click','right_click','hover','scroll','at']) {
+        const [a,b]=lens.restore({[verb]:[x,y],...(verb==='at'?{type:'text'}:{})})[verb];
+        assert.ok(Math.abs(a-u)<=1 && Math.abs(b-v)<=1 && a<right && b<bottom);
+        assert.deepEqual(lens.restore({click:lens.preview([a,b])}).click,[a,b]);
+      }
+    }
+    assert.throws(()=>lens.restore({click:[lens.width,0]}),StepError);
+    assert.deepEqual(lens.restore({click:{ref:'v1.4'}}),{click:{ref:'v1.4'}});
+  }
+});

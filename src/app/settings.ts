@@ -16,6 +16,7 @@ const zh = {
   reload: '重新載入', loading: '正在讀取模型清單…', manual: '手動輸入…', customModel: '自訂模型 ID', useDefault: '沿用環境變數 · {name}',
   loadHint: '填好 API 網址和金鑰後，按「重新載入」取得清單。', chooseModel: '請選擇模型或輸入模型 ID。',
   emptyList: '服務沒有列出模型，請手動輸入。', listError: '無法取得模型清單（{reason}）。可手動輸入模型 ID。',
+  visualMarks: '截圖顯示控制項編號（Set-of-Mark）', visualMarksNote: '在送給模型的視窗截圖上標出控制項編號，提高小按鈕點擊準確度。使用原生像素定位模型時可關閉。',
   work: '操作', actionSpeed: '動作速度', deliberate: '從容', balanced: '平衡', fast: '快速', quiet: '自動選擇視窗操作方式', quietNote: '打字或點擊遠端畫面時直接使用前景，直到任務結束。可辨識的按鈕能在背景操作。關閉後，手動任務改用整個桌面。', instructions: '自訂指示', instructionsHint: '例如：寄信一律用 Outlook。',
   learning: '記住導覽路徑與操作方式', routes: '導覽路徑（{count}）', removeRoute: '忘記',
   learnHint: '依各程式的驗證結果選擇操作方式，並重用已確認的路徑。記錄只存在本機，不含畫面、輸入內容或指令原文。',
@@ -40,6 +41,7 @@ const en: typeof zh = {
   reload: 'Reload', loading: 'Loading models…', manual: 'Enter manually…', customModel: 'Custom model ID', useDefault: 'Environment · {name}',
   loadHint: 'Enter the API address and key, then select Reload.', chooseModel: 'Select a model or enter its ID.',
   emptyList: 'No models listed. Enter a model ID manually.', listError: 'Could not load models ({reason}). You can enter a model ID manually.',
+  visualMarks: 'Show control numbers on screenshots (Set-of-Mark)', visualMarksNote: 'Overlays numbered badges on window screenshots to improve small-target click accuracy. Turn off for native pixel-grounding models.',
   work: 'Actions', actionSpeed: 'Action speed', deliberate: 'Deliberate', balanced: 'Balanced', fast: 'Fast', quiet: 'Choose how to operate each window automatically', quietNote: 'Typing and remote clicks use the foreground until the task ends. Recognized buttons can work in the background. Turn off to use the whole desktop for manual tasks.', instructions: 'Custom instructions', instructionsHint: 'For example: Always use Outlook for email.',
   learning: 'Remember routes and action methods', routes: 'Saved routes ({count})', removeRoute: 'Forget',
   learnHint: 'Choose methods by their results in each app and reuse verified routes. Records stay on this computer without screenshots, typed values or request text.',
@@ -377,12 +379,15 @@ function render() {
   start.addEventListener('change', () => void save({ startWithWindows: start.checked }));
   const background = el('input', { id: 'window-input', type: 'checkbox', checked: state.background, 'aria-describedby': 'window-input-hint' });
   background.addEventListener('change', () => void save({ background: background.checked }));
+  const marks = el('input', { id: 'visual-marks', type: 'checkbox', role: 'switch', checked: state.visualMarks, 'aria-describedby': 'visual-marks-hint' });
+  marks.addEventListener('change', () => void save({ visualMarks: marks.checked }));
   const log = el('input', { id: 'keep-log', type: 'checkbox', checked: state.log, 'aria-describedby': 'keep-log-hint' });
   log.addEventListener('change', () => void save({ log: log.checked }));
   find('form', HTMLElement).replaceChildren(
     modelSection(),
     section('work', group(choices(t.actionSpeed, 'pace', [['deliberate', t.deliberate], ['balanced', t.balanced], ['fast', t.fast]], state.pace, pace => void save({ pace })),
-      el('div', { class: 'field' }, el('label', { class: 'switch' }, t.quiet, background), el('small', { id: 'window-input-hint' }, t.quietNote))),
+      el('div', { class: 'field' }, el('label', { class: 'switch' }, t.quiet, background), el('small', { id: 'window-input-hint' }, t.quietNote)),
+      el('div', { class: 'field' }, el('label', { class: 'switch' }, t.visualMarks, marks), el('small', { id: 'visual-marks-hint' }, t.visualMarksNote))),
       group(field(t.instructions, instructions))),
     section('memory', memoryField()),
     section('general', group(el('h2', {}, t.open), shortcutField(), el('label', { class: 'switch' }, t.startWithWindows, start)),

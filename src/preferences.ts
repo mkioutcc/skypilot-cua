@@ -23,6 +23,7 @@ const schema = z.object({
   startWithWindows: z.boolean().catch(false),
   welcomed: z.boolean().catch(false),
   autoHide: z.boolean().catch(true),
+  visualMarks: z.boolean().catch(true),
   /** Explicitly dismissed via the tray. */
   hidden: z.boolean().catch(false),
   /** Default for manual requests. Delegated requests carry their own mode. */

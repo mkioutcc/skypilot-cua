@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { setTimeout as delay } from 'node:timers/promises';
 import { Session } from '../dist/session.js';
+import { encodePng } from '../dist/som.js';
+import { pngGrid } from '../dist/view.js';
 import { ConversationLedger } from '../dist/ledger.js';
 import { InputLanguageError } from '../dist/language.js';
 import { Driver, LiveWindow } from '../dist/cua.js';
@@ -76,6 +78,70 @@ function toolbar(elements) {
     window_bounds:{x:0,y:0,width:800,height:600},snapshot_id:'s12345678',ui_tree_revision:8,elements},
     1,2,1,{width:800,height:600,grid:{columns:100}});
 }
+
+function visualWindow() {
+  const world = new Fake('window'), view = world.views.get('notepad');
+  const data = encodePng({width:800,height:600,channels:4,pixels:Buffer.alloc(800*600*4,255)});
+  const frame = {width:800,height:600,window:2,controls:toolbar([pane,toggle]),data,mimeType:'image/png',grid:pngGrid(Buffer.from(data,'base64'))};
+  view.observe = async () => frame;
+  view.peek = async () => frame.grid;
+  return {world,view,frame};
+}
+const picture = request => request.input.at(-1).content[1].image_url.split(',')[1];
+
+test('zoom ends a turn without input, maps a crop click once and then restores the full view', async () => {
+  const {world} = visualWindow();
+  let beforeClick;
+  const {result,requests} = await play([[{zoom:[100,100,300,260]},{click:[0,0]}],(res,session)=>{
+    beforeClick = session.status().dispatched;
+    return stream(res,[{click:[384,307]}]);
+  },[{done:'checked',proof:'Visible'}]],world);
+  assert.equal(result.kind,'done',result.reason);
+  assert.equal(beforeClick,0);
+  assert.deepEqual(world.sent,[{kind:'click',at:[200,180],hold:[]}]);
+  assert.equal(result.metrics.dispatched,1);
+  assert.equal(result.metrics.focusedFrames,1);
+  assert.match(told(requests[1]),/Zoomed detail of \[100,100,300,260\]/);
+  assert.doesNotMatch(told(requests[1]),/Numbered badges|v1\.1 Button/);
+  assert.deepEqual(pngGrid(Buffer.from(picture(requests[1]),'base64')).size,{width:768,height:614});
+  assert.equal(picture(requests[2]),picture(requests[0]));
+});
+
+test('a requested zoom is discarded when a different window replaces the view', async () => {
+  const {world,view,frame} = visualWindow();
+  const {result,requests} = await play([res => {
+    view.observe = async () => ({...frame,window:3});
+    return stream(res,[{zoom:[100,100,300,260]}]);
+  },[{done:'checked',proof:'Visible'}]],world);
+  assert.equal(result.kind,'done',result.reason);
+  assert.equal(result.metrics.dispatched,0);
+  assert.equal(result.metrics.focusedFrames,0);
+  assert.match(told(requests[1]),/Zoom unavailable or view changed/);
+  assert.equal(picture(requests[1]),picture(requests[0]));
+});
+
+test('an unchanged pixel click on a later turn offers detail without replaying the click', async () => {
+  const {world,view} = visualWindow();
+  view.assist = async () => assert.fail('No automatic pointer transfer');
+  const {result,requests} = await play([[{wait:0}],[{click:[300,250]}],[{ask:'Inspect'}]],world);
+  assert.deepEqual(sent(world),['click']);
+  assert.equal(result.metrics.focusedFrames,1);
+  assert.match(told(requests[2]),/Zoomed detail of \[140,90,460,410\]/);
+  assert.match(told(requests[2]),/No local pixel change/);
+});
+
+test('numbered marks default on, can be disabled, and never affect the verification grid', async () => {
+  for (const visualMarks of [undefined,true,false]) {
+    const {world,frame} = visualWindow();
+    const original = structuredClone(frame.grid), raw = frame.data;
+    const {requests,result} = await play([[{done:'checked',proof:'Visible'}]],world,{options:{visualMarks}});
+    assert.equal(result.kind,'done',result.reason);
+    assert.deepEqual(frame.grid,original);
+    assert.equal(frame.data,raw);
+    assert.equal(picture(requests[0])===raw,visualMarks===false);
+    assert.equal(told(requests[0]).includes('Numbered badges [1]..[1] on the image match v1.1..v1.1'),visualMarks!==false);
+  }
+});
 
 test('a standalone follow-up verifies Preview locally, but a continuation still consults the model', async () => {
   const ledger = new ConversationLedger();
