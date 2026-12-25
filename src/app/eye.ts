@@ -98,6 +98,12 @@ export class LiveEye implements Eye {
     return await this.call('grid', target.name);
   }
 
+  async lossless(target: Screen) {
+    this.validate(target);
+    const bytes = await this.call('lossless', target.name);
+    return bytes && Buffer.from(bytes).toString('base64');
+  }
+
   /** End all display streams before the next task can start. */
   async release() {
     const window = await this.window?.catch(() => undefined);

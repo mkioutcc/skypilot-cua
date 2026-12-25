@@ -77,7 +77,7 @@ export class Lease {
     if (!first) {
       const rested = this.waited >= restAfter;
       this.waited = 0;
-      const back = () => new Taken('The user used the computer and has handed it back. No input was sent.');
+      const back = () => new Taken('The user used the computer and has handed it back. No input was sent.', 'user input', 'not sent');
       if (this.paused || (rested ? this.elsewhere : this.lost)) {
         await this.pause(this.paused || !rested ? 'taken' : 'waited', signal);
         throw back();
@@ -101,7 +101,7 @@ export class Lease {
     try {
       await hand.yield(signal, access, true);
       signal.throwIfAborted();
-      if (desk.pid(window) !== pid) throw new Taken('The target window changed before activation. No input was sent.');
+      if (desk.pid(window) !== pid) throw new Taken('The target window changed before activation. No input was sent.', 'window changed', 'not sent');
       if (window !== this.window) hand.restoreLanguage();
       front = desk.foreground();
       const cursor = hand.cursor;

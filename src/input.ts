@@ -30,6 +30,24 @@ export function batchName(step: unknown) {
   return typeof step.tool === 'string' ? step.tool : names.length === 1 ? names[0] : undefined;
 }
 
+/** A raw coordinate is only grounded in the image that supplied it. Named
+ * controls can still be batched. Read-only observations may follow a gesture. */
+export function pixelSequence(tool: string, args: Args) {
+  const pixel = (name: string, options: Args) => name === 'drag' ||
+    (['click','double_click','right_click'].includes(name) && !options.element_token &&
+      typeof options.x === 'number' && typeof options.y === 'number');
+  if (tool !== 'run_steps' || !Array.isArray(args.steps)) return pixel(tool,args) ? 'single' : 'none';
+  let inputs = 0, hasPixel = false;
+  for (const step of args.steps) {
+    const name = batchName(step);
+    if (!name || !nativeInput(name) || !object(step)) continue;
+    const options = step.tool ? step.args ?? step : step[name];
+    inputs++;
+    if (object(options) && pixel(name,options)) hasPixel = true;
+  }
+  return !hasPixel ? 'none' : inputs === 1 ? 'single' : 'mixed';
+}
+
 /** Change delivery only for a batch already bound to one exact window by access().
  * Per-step overrides take precedence over the run_steps default. */
 export function foregroundArgs(tool: string, args: Args): Args {

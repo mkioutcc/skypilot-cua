@@ -145,10 +145,67 @@ try {
       await writeFile(join(dir,'background-only.json'),JSON.stringify({result,events:[]},null,2));
       console.log('Strict background: no split strokes, no activation');
     });
+    // This other application draws lines but has no flood fill. A real click
+    // and a stable image must not accidentally verify the requested edit.
+    const start = a.events.length, trace = [];
+    await withRouter((res,n)=>stream(res,n===1 ?
+      [{drag:[[120,295],[250,295],[250,338],[120,338],[120,295]],effect:'stroke'}] : n===2 ?
+      [{click:[180,316],effect:'fill',within:[108,283,262,350]},{click:[90,69]}] :
+      [{done:'Filled',proof:'Fixture claims the interior changed'}]),async env=>{
+      const model = async () => ({url:env.SKYPILOT_BASE_URL+'/responses',model:'fixture',apiKey:env.SKYPILOT_API_KEY});
+      const session = new Session({model,execute:true,instructions:'',maxTurns:5,timeoutMs:20000,
+        trace:(event,detail)=>trace.push({event,...detail})},'Draw and fill a rectangle');
+      const result = await session.run(signal,async inner=>{
+        const world=await WindowWorld.forApps(new Apps(driver),'',[{app,title:name(a)}],{launch:false,auto:true},inner);
+        const surface=world.views.values().next().value;
+        const observe=surface.observe.bind(surface);
+        let i=0;
+        surface.observe=async (...args)=>{
+          const frame=await observe(...args);
+          assert.equal(frame.window,first.window_id);
+          await writeFile(join(dir,`box-${i++}.png`),Buffer.from(frame.data,'base64'));
+          return frame;
+        };
+        return world;
+      });
+      const events=a.events.slice(start).filter(e=>['down','up','toggle'].includes(e));
+      await writeFile(join(dir,'unapplied-fill.json'),JSON.stringify({result,events,trace},null,2));
+      assert.deepEqual(events,['down','up','down','up']);
+      assert.equal(result.kind,'blocked');
+      assert.equal(result.metrics.unconfirmedFills,1);
+      assert.ok(trace.some(e=>e.kind==='fill'&&e.phase==='after'&&e.result==='unchanged'));
+      console.log('Unapplied fill rejected, no repeated click or tail',events);
+    });
   },'stroke');
   await count(0);
   await writeFile(join(dir,'windows.json'),JSON.stringify(rows,null,2));
   console.log('Window counts',rows.map(r=>r.length));
+  await withPanel(async pad=>{
+    ids.add(pad.pid);
+    const trace=[];
+    await withRouter((res,n)=>stream(res,n===1 ?
+      [{drag:[[60,240],[580,240]],effect:'stroke'},{drag:[[60,280],[580,280]],effect:'stroke'}] :
+      [{ask:'Inspect the interrupted drawing'}]),async env=>{
+      const model=async()=>({url:env.SKYPILOT_BASE_URL+'/responses',model:'fixture',apiKey:env.SKYPILOT_API_KEY});
+      const session=new Session({model,execute:true,instructions:'',maxTurns:4,timeoutMs:16000,
+        trace:(event,detail)=>trace.push({event,...detail})},'Draw two horizontal lines');
+      const result=await session.run(signal,inner=>WindowWorld.forApps(new Apps(driver),'',[{app,title:name(pad)}],
+        {launch:false,auto:true},inner));
+      const events=pad.events.filter(e=>['down','up','dialog active'].includes(e));
+      await writeFile(join(dir,'focus-loss.json'),JSON.stringify({result,events,trace},null,2));
+      assert.equal(result.kind,'blocked');
+      assert.equal(events.filter(e=>e==='down').length,1);
+      assert.ok(events.includes('dialog active'));
+      assert.equal(result.metrics.unconfirmedDrags,1);
+      const inputs=trace.filter(e=>e.event==='step');
+      assert.equal(inputs.length,1);
+      assert.equal(inputs[0].cause,'focus lost');
+      assert.equal(inputs[0].delivery,'possibly partial');
+      assert.equal(inputs[0].returned,false);
+      assert.ok(!device.held?.(),'Button must be released after the interruption');
+      console.log('Real focus loss stopped a partial drag and cancelled its tail',events);
+    });
+  },'strokeFocus');
   await withPanel(async panel=>{
     driver.windows = async (...args) => (await list(...args)).filter(w=>w.pid===panel.pid);
     driver.call = async (tool,...args) => {

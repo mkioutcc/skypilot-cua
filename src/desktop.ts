@@ -40,6 +40,7 @@ export interface Eye {
   screens(): [Screen, ...Screen[]];
   shoot(screen: Screen, settle: boolean, signal: AbortSignal): Promise<Frame>;
   grid(screen: Screen): Promise<Grid>;
+  lossless?(screen: Screen): Promise<string | undefined>;
 }
 
 /** What the operating system knows about windows. */
@@ -80,13 +81,21 @@ class ScreenView implements Surface {
     return this.body.eye.grid(this.screen);
   }
 
+  async native(frame: Frame, signal: AbortSignal) {
+    const valid = () => this.seen === frame && this.body.shell.reachable() && this.body.shell.foreground() === this.front;
+    if (!valid()) return;
+    const image = await this.body.eye.lossless?.(this.screen);
+    signal.throwIfAborted();
+    if (valid()) return image;
+  }
+
   async perform(step: Input, signal: AbortSignal) {
     const { seen, screen: { area }, body: { eye, hand, shell } } = this;
     if (!seen) throw new Changed('No view yet.');
     if (!shell.reachable()) throw new AgentError('The screen was locked or shows an administrator prompt.');
     await hand.yield(signal, { channel: channel(step), window: this.front });
     // Moving the mouse changes nothing. Keys must not end up in a window the user switched to.
-    if (hand.touched && shell.foreground() !== this.front) throw new Taken('The user switched to another window.');
+    if (hand.touched && shell.foreground() !== this.front) throw new Taken('Focus switched to another window before input.', 'focus lost', 'not sent');
     const place = ([x, y]: Point): Point => [
       Math.min(area.x + area.width - 1, Math.round(area.x + (x + 0.5) * area.width / seen.width - 0.5)),
       Math.min(area.y + area.height - 1, Math.round(area.y + (y + 0.5) * area.height / seen.height - 0.5)),
@@ -94,12 +103,13 @@ class ScreenView implements Surface {
     const target = step.kind === 'drag' ? step.path[0] : 'at' in step ? step.at : undefined;
     // Also tells the eye what the screen looked like before this step.
     const now = await eye.grid(this.screen);
-    if (target && targetMoved(seen.grid, now, target)) throw new Changed('The screen changed at the target.');
+    if (target && targetMoved(seen.grid, now, target)) throw new Changed('The screen changed at the target.', 'target pixels changed');
     await shell.shield(async () => {
       const front = shell.foreground();
       if (this.world.follow(this.screen.name) !== this.screen.name) throw new Changed('The target moved to another screen. Inspect its new position.');
-      if (!target && !this.world.hasKeyboard(this.screen, front)) throw new Taken('The target no longer has keyboard focus.');
-      if (front !== this.front || hand.interrupted) throw new Taken('The user switched to another window or took over before input.');
+      if (!target && !this.world.hasKeyboard(this.screen, front)) throw new Taken('The target no longer has keyboard focus.', 'focus lost', 'not sent');
+      if (front !== this.front) throw new Taken('Focus switched to another window before input.', 'focus lost', 'not sent');
+      if (hand.interrupted) throw new Taken('The user took over before input.', 'user input', 'not sent');
       const aim = target ? shell.windowAt(place(target)) : front;
       if (aim !== front && shell.refusesInput(front)) shell.raise(aim);
       if (shell.refusesInput(aim)) {
@@ -115,10 +125,21 @@ class ScreenView implements Surface {
 
 export async function dispatch(hand: Hand, step: Input, place: (at: Point) => Point, signal: AbortSignal, physical = false,
   guard?: (point: Point) => void) {
+  const before = hand.inputs;
+  try {
+    await gesture(hand, step, place, signal, physical, guard);
+  } catch (error) {
+    if (error instanceof Changed) error.delivery = hand.inputs === before ? 'not sent' : 'possibly partial';
+    throw error;
+  }
+}
+
+async function gesture(hand: Hand, step: Input, place: (at: Point) => Point, signal: AbortSignal, physical: boolean,
+  guard?: (point: Point) => void) {
   switch (step.kind) {
-    case 'click': return await hand.click(place(step.at), signal, { hold: step.hold });
-    case 'double_click': return await hand.click(place(step.at), signal, { hold: step.hold, count: 2 });
-    case 'right_click': return await hand.click(place(step.at), signal, { hold: step.hold, button: 'right' });
+    case 'click': return await hand.click(place(step.at), signal, { hold: step.hold, check: guard });
+    case 'double_click': return await hand.click(place(step.at), signal, { hold: step.hold, count: 2, check: guard });
+    case 'right_click': return await hand.click(place(step.at), signal, { hold: step.hold, button: 'right', check: guard });
     case 'hover': return await hand.hover(place(step.at), signal, step.hold);
     case 'scroll': return await hand.scroll(place(step.at), step.direction, step.amount, signal);
     case 'key': {
@@ -127,15 +148,15 @@ export async function dispatch(hand: Hand, step: Input, place: (at: Point) => Po
       const front = hand.focus();
       for (const chord of [step.chord, ...step.following]) {
         signal.throwIfAborted();
-        if (hand.focus() !== front || performance.now() - start > 2400 || hand.interrupted) {
-          throw new Changed('Focus lease ended. Inspect the selection before continuing.');
-        }
+        if (hand.focus() !== front) throw new Changed('Focus lease ended. The foreground window changed.', 'focus lost');
+        if (performance.now() - start > 2400) throw new Changed('Focus lease expired. Inspect the selection before continuing.', 'lease expired');
+        if (hand.interrupted) throw new Changed('Keyboard activity interrupted the sequence.', 'user input');
         await hand.key(chord, signal);
       }
       return;
     }
     case 'type':
-      if (step.at) await hand.click(place(step.at), signal);
+      if (step.at) await hand.click(place(step.at), signal, { check: guard });
       return await hand.type(step.text, signal, physical);
     case 'drag': {
       const [first, ...rest] = step.path;
@@ -201,7 +222,7 @@ export class DesktopWorld implements World {
     const { shell, apps, hand } = this.body;
     const before = shell.foreground();
     await hand.yield(signal, { channel: 'pointer' });
-    if (shell.foreground() !== before) throw new Taken('The user switched windows before opening the app.');
+    if (shell.foreground() !== before) throw new Taken('The foreground window changed before opening the app.', 'focus lost', 'not sent');
     if (isAddress(app) || isFile(app)) {
       if (match.existing || match.title || match.elevated !== undefined) throw new StepError('Use a program name to find an existing window.');
       await shell.external(app);

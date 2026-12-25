@@ -39,34 +39,41 @@ export const identical = (a: Grid, b: Grid) => !changedCells(a, b, undefined, 3)
 /** Clock, caret and small animations stay below this share of the view. */
 export const mostlySame = (a: Grid, b: Grid) => changedCells(a, b) <= a.columns * a.rows * 0.02;
 
-/** Only useful for a visual answer, never for authorizing input. A flat patch
- * (including an unavailable grid) cannot establish that the evidence stayed put. */
-export function sameEvidence(a: Grid, b: Grid, [left, top, right, bottom]: [number, number, number, number]) {
-  if (!a.columns || a.columns !== b.columns || a.rows !== b.rows) return false;
+/** Contrast inside an unchanged region. A mismatch or missing data is never evidence. */
+function stableRange(a: Grid, b: Grid, [left, top, right, bottom]: [number, number, number, number]) {
+  if (!a.columns || !a.rows || a.columns !== b.columns || a.rows !== b.rows) return;
   let min = 255, max = 0;
   for (let y = Math.floor(top / cell); y < Math.ceil(bottom / cell); y++) {
     for (let x = Math.floor(left / cell); x < Math.ceil(right / cell); x++) {
       const i = y * a.columns + x;
       const v = a.light[i]!;
-      if (Math.abs(v - b.light[i]!) > 3) return false;
+      if (v === undefined || b.light[i] === undefined || Math.abs(v - b.light[i]!) > 3) return;
       min = Math.min(v, min);
       max = Math.max(v, max);
     }
   }
-  return max - min > visible;
+  return max - min;
 }
 
+/** A flat patch cannot establish that a visual answer stayed put. */
+export const sameEvidence = (a: Grid, b: Grid, area: [number, number, number, number]) => (stableRange(a,b,area) ?? 0) > visible;
+/** Veto a stale region before checking its actual pixels. */
+export const regionChanged = (a: Grid, b: Grid, area: [number, number, number, number]) => stableRange(a,b,area) === undefined;
+
 /** Only compare pixels that refer to the same surface and coordinate system. */
-export const sameView = (a: Frame, b: Frame) => a.window === b.window && a.width === b.width && a.height === b.height &&
+export const sameView = (a: Observation, b: Observation) => a.window === b.window && a.width === b.width && a.height === b.height &&
   a.screen?.x === b.screen?.x && a.screen?.y === b.screen?.y && a.screen?.width === b.screen?.width && a.screen?.height === b.screen?.height;
 
-/** Sample along the polyline, not its bounding box. Ignore isolated specks
- * on long paths (e.g. a brush cursor). Endpoints also matter for drag/drop.
- * This reports local change only, never what the change means. */
-export function dragEffect(before: Frame, after: Frame, path: Point[]) {
-  if (!sameView(before, after)) return 'different view';
+export type DragEvidence = { effect: 'path' | 'endpoints' | 'partial' | 'unchanged' | 'different view' | 'unavailable';
+  samples: number; changed: number; longestGap: number; start: boolean; end: boolean };
+
+/** A stroke needs sustained changes along its length. A move can instead
+ * change both endpoints. Never count a short prefix as a complete gesture. */
+export function dragEvidence(before: Observation & {grid: Grid}, after: Frame, path: Point[], intent?: 'stroke' | 'drop'): DragEvidence {
+  const empty = { samples:0, changed:0, longestGap:0, start:false, end:false };
+  if (!sameView(before, after) || before.document !== after.document) return { ...empty, effect:'different view' };
   const a = before.grid, b = after.grid;
-  if (!a.columns || a.columns !== b.columns || a.rows !== b.rows) return 'unavailable';
+  if (!a.columns || !a.rows || a.columns !== b.columns || a.rows !== b.rows) return { ...empty, effect:'unavailable' };
   const track = new Set<number>();
   for (let i = 1; i < path.length; i++) {
     const [x, y] = path[i - 1]!, [u, v] = path[i]!;
@@ -77,12 +84,23 @@ export function dragEffect(before: Frame, after: Frame, path: Point[]) {
       track.add(row * a.columns + col);
     }
   }
-  let changed = 0;
-  for (const i of track) if (Math.abs(a.light[i]! - b.light[i]!) > 3) changed++;
-  if (changed >= Math.max(1, Math.ceil(track.size / 8))) return 'path';
+  let changed = 0, gap = 0, longestGap = 0;
+  for (const i of track) {
+    if (Math.abs(a.light[i]! - b.light[i]!) > 3) { changed++; gap = 0; }
+    else longestGap = Math.max(longestGap, ++gap);
+  }
   const near = (at: Point) => changedCells(a, b, { at, reach: 1 }, 4);
-  if (near(path[0]!) >= 2 && near(path.at(-1)!) >= 2) return 'endpoints';
-  return 'unchanged';
+  const first = near(path[0]!), last = near(path.at(-1)!);
+  const start = first > 0, end = last > 0;
+  const continuous = changed >= Math.ceil(track.size * 0.75) && longestGap <= 2 && start && end;
+  const moved = first >= 2 && last >= 2 && !path[0]!.every((v,i) => v === path.at(-1)![i]);
+  const effect = intent !== 'drop' && continuous ? 'path' : intent !== 'stroke' && moved ? 'endpoints' :
+    changed || start || end ? 'partial' : 'unchanged';
+  return { effect, samples: track.size, changed, longestGap, start, end };
+}
+
+export function dragEffect(before: Frame, after: Frame, path: Point[]) {
+  return dragEvidence(before, after, path).effect;
 }
 
 /** Reads an 8-bit PNG into brightness cells without keeping its pixels. */

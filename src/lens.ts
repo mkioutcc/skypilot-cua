@@ -18,6 +18,7 @@ function restoreActions(size: Size, toFrame: (point: Point) => Point, split?: nu
   return (raw: unknown) => {
     if (!raw || typeof raw !== 'object') return raw;
     if ('drag' in raw) throw new StepError('Use the original view for drawing or dragging.');
+    if ('within' in raw) throw new StepError('Use the full view for a bounded change so the entire boundary is visible.');
     if ('zoom' in raw) {
       const step = parseStep(raw, size);
       if (step.kind !== 'zoom') return raw;

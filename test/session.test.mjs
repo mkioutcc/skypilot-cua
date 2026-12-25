@@ -124,6 +124,16 @@ test('one model request fills two independent refs and verifies both values and 
   assert.equal(result.metrics.verifiedActions,1);
 });
 
+test('a truncated field cannot hide behind another successful edit and toggle',async()=>{
+  const {world}=profile((elements,n)=>{
+    if(n===2) elements[1].value='Bei';
+  });
+  const {result}=await play([fillProfile,[verified]],world);
+  assert.equal(result.kind,'blocked');
+  assert.equal(result.metrics.verifiedFields,1);
+  assert.deepEqual(sent(world),['type','type','click']);
+});
+
 test('a changed, ambiguous or unreadable form stops before the second ref without a model error',async () => {
   for (const fault of ['title','tab','move','duplicate','occupied','password','missing','failed']) {
     const {world,view} = profile(items => {
@@ -207,6 +217,175 @@ function visualWindow() {
   return {world,view,frame};
 }
 const picture = request => request.input.at(-1).content[1].image_url.split(',')[1];
+
+// Scripted model with real PNG observations. The claimed success is deliberately
+// identical even when the app ignores a gesture, repaints late or leaks a fill.
+function canvasFrame({outline=false,gap=false,fill=false,leak=false,line=0,ends=false,shift=0}={}) {
+  const width=160, height=112, pixels=Buffer.alloc(width*height*3,255);
+  function dot(x,y,color=0) {
+    const i=(y*width+x)*3;
+    pixels.fill(color,i,i+3);
+  }
+  if (outline) {
+    for (let x=30;x<=129;x++) {
+      if (gap==='wide' ? x<72 || x>=88 : !gap || x!==80) dot(x,20);
+      dot(x,90);
+    }
+    for (let y=20;y<=90;y++) { dot(30,y); dot(129,y); }
+  }
+  if (fill) for(let y=21;y<90;y++) for(let x=31;x<129;x++) dot(x,y,80);
+  if (leak) for(let y=12;y<22;y++) dot(80,y,80);
+  for(let x=16;x<16+line;x++) for(let y=54;y<57;y++) dot(x,y);
+  for (const cx of (ends?[16,136]:[])) for(let y=49;y<62;y++) for(let x=cx-6;x<=cx+6;x++) dot(x,y);
+  const data=encodePng({width,height,channels:3,pixels});
+  return {width,height,window:21+shift,data,mimeType:'image/png',grid:pngGrid(Buffer.from(data,'base64'))};
+}
+
+async function visualTrial(initial, after, replies) {
+  const world=new Fake('window'), view=world.views.get('notepad'), log=[];
+  let reads=0, observed=initial;
+  view.observe=async()=>observed=after(world.sent,++reads) ?? initial;
+  view.peek=async()=>observed.grid;
+  const {result}=await play([...replies,[verified]],world,{goal:'Complete the visible edit',options:{
+    trace:(event,detail)=>log.push({event,...detail})
+  }});
+  return {result,log,inputs:sent(world)};
+}
+
+const bounded={click:[80,56],effect:'fill',within:[20,10,140,100]};
+const boxPath=[[30,20],[129,20],[129,90],[30,90],[30,20]];
+
+test('a one-pixel gap stops the fill and a confident completion, including legacy clicks inside a loop',async()=>{
+  const broken=canvasFrame({outline:true,gap:true});
+  const legacy=await visualTrial(canvasFrame(),sent=>sent.length?broken:undefined,
+    [[{drag:boxPath}],[{click:bounded.click}]]);
+  assert.deepEqual(legacy.inputs,['drag']);
+  assert.equal(legacy.result.kind,'blocked');
+  const fresh=await visualTrial(canvasFrame({outline:true}),(_steps,n)=>n>=2?broken:undefined,[[bounded]]);
+  assert.deepEqual(fresh.inputs,[],'the boundary opened after the planner saw it');
+  assert.equal(fresh.result.kind,'blocked');
+  const open=await visualTrial(canvasFrame(),sent=>sent.length?broken:undefined,
+    [[{drag:boxPath.slice(0,-1),effect:'stroke'}],[{click:bounded.click}]]);
+  assert.deepEqual(open.inputs,['drag']);
+  assert.equal(open.result.kind,'blocked');
+});
+
+test('invalid bounds cannot authorize a fill or completion, and corrected bounds can recover',async()=>{
+  const initial=canvasFrame({outline:true}), painted=canvasFrame({outline:true,fill:true});
+  for (const bad of [{...bounded,within:[80,56,999,999]},{click:bounded.click,effect:'fill'}]) {
+    const failed=await visualTrial(initial,()=>undefined,[[bad]]);
+    assert.deepEqual(failed.inputs,[]);
+    assert.equal(failed.result.kind,'blocked');
+    const corrected=await visualTrial(initial,sent=>sent.length?painted:undefined,[[bad],[bounded]]);
+    assert.deepEqual(corrected.inputs,['click']);
+    assert.equal(corrected.result.kind,'done',corrected.result.reason);
+  }
+});
+
+test('a temporary loss of the original image gets one read-only retry and never revives a discarded batch',async()=>{
+  const initial=canvasFrame(), closed=canvasFrame({outline:true});
+  for (const missing of [1,2]) {
+    const world=new Fake('window'), view=world.views.get('notepad');
+    let reads=0;
+    view.observe=async()=>world.sent.length?closed:initial;
+    view.peek=async()=>(await view.observe()).grid;
+    view.native=async()=>++reads<=missing ? undefined : closed.data;
+    const {result}=await play([[{drag:boxPath}],[verified]],world);
+    assert.deepEqual(sent(world),['drag']);
+    assert.equal(result.kind,missing===1?'done':'blocked');
+    assert.equal(reads,2);
+  }
+});
+
+test('a corrective stroke can close the original gap after a fresh look',async()=>{
+  const broken=canvasFrame({outline:true,gap:'wide'}), fixed=canvasFrame({outline:true});
+  const {inputs,result}=await visualTrial(canvasFrame(),sent=>sent.length===1?broken:sent.length===2?fixed:undefined,
+    [[{drag:boxPath,effect:'stroke'}],[{drag:[[72,20],[87,20]],effect:'stroke'}]]);
+  assert.deepEqual(inputs,['drag','drag']);
+  assert.equal(result.kind,'done',result.reason);
+});
+
+test('bounded changes need the right region, stable interior and unchanged exterior',async()=>{
+  const before=canvasFrame({outline:true}), painted=canvasFrame({outline:true,fill:true});
+  const spill=canvasFrame({outline:true,fill:true,leak:true});
+  for (const scenario of ['good','late','spill','late spill','ignored','other window']) {
+    let reads=0;
+    const {result,inputs,log}=await visualTrial(before,sent=>{
+      if(!sent.length)return;
+      reads++;
+      if(scenario==='ignored'||(scenario==='late'&&reads===1))return before;
+      if(scenario==='spill'||(scenario==='late spill'&&reads>=3))return spill;
+      if(scenario==='other window')return {...painted,window:22};
+      return painted;
+    },[[bounded,{click:[30,20]}]]);
+    assert.deepEqual(inputs,['click'],scenario);
+    assert.equal(result.kind,['good','late'].includes(scenario)?'done':'blocked',scenario);
+    assert.doesNotMatch(JSON.stringify(log),/\[80,56\]|base64|Complete the visible edit/);
+  }
+});
+
+test('a stroke must reach its destination, while a drop may move only its endpoints',async()=>{
+  const before=canvasFrame(), path=[[16,55],[136,55]];
+  for(const [effect,output,expected] of [
+    ['stroke',{line:120},'done'],['stroke',{line:44},'blocked'],['stroke',{ends:true},'blocked'],
+    ['drop',{ends:true},'done'],['drop',{line:35},'blocked']
+  ]) {
+    const view=canvasFrame(output);
+    const {result,inputs}=await visualTrial(before,sent=>sent.length?view:undefined,[[{drag:path,effect}]]);
+    assert.deepEqual(inputs,['drag']);
+    assert.equal(result.kind,expected,effect+' '+JSON.stringify(output));
+  }
+});
+
+test('a drop that snaps back or a temporary mark cannot pass the completion check',async()=>{
+  const blank=canvasFrame(), painted=canvasFrame({ends:true});
+  for (const step of [{drag:[[16,55],[136,55]],effect:'drop'},{click:[16,55],effect:'change'}]) {
+    let reads=0;
+    const {result,inputs}=await visualTrial(blank,sent=>sent.length && ++reads===1 ? painted : blank,[[step]]);
+    assert.equal(result.kind,'blocked');
+    assert.equal(inputs.length,1);
+  }
+});
+
+test('a fresh image separates pixel actions, including a tool change and an unmarked click',async()=>{
+  const before=canvasFrame(), after=canvasFrame({outline:true});
+  for (const first of [{click:[10,10]},{click:[10,10],effect:'tool'}]) {
+    const {inputs}=await visualTrial(before,sent=>sent.length?after:undefined,
+      [[first,{click:[80,50]}],[{ask:'Inspect the current tool'}]]);
+    assert.deepEqual(inputs,['click']);
+  }
+});
+
+test('an unrelated mark cannot verify an earlier incomplete stroke or failed local edit',async()=>{
+  const before=canvasFrame(), short=canvasFrame({line:40}), extra=canvasFrame({line:40,outline:true});
+  for(const failed of [{drag:[[16,55],[136,55]],effect:'stroke'},{click:[100,80],effect:'change'}]) {
+    const {result}=await visualTrial(before,sent=>sent.length===1?short:sent.length===2?extra:undefined,
+      [[failed],[{drag:boxPath,effect:'stroke'}]]);
+    assert.equal(result.kind,'blocked');
+  }
+});
+
+test('a click with a lost receipt cannot be repeated or reported as complete',async()=>{
+  const world=new Fake('window'), events=[];
+  let attempts=0;
+  const surface=world.views.get('notepad');
+  surface.preferFocus=()=>true;
+  surface.assist=async()=>{ attempts++; throw new NeedsDesktop('missing receipt'); };
+  const click={click:[60,50]};
+  const {result}=await play([[click],[click],[verified]],world,{options:{trace:(event,detail)=>events.push({event,...detail})}});
+  assert.equal(attempts,1);
+  assert.equal(result.kind,'blocked');
+  assert.equal(events.find(e=>e.event==='step').cause,'receipt missing');
+});
+
+test('a control that ignored its toggle cannot pass on a stable screenshot alone',async()=>{
+  const world=new Fake('window');
+  const view=world.views.get('notepad'), observe=view.observe;
+  view.observe=async()=>({...await observe(),window:2,controls:toolbar([pane,toggle])});
+  const {result}=await play([[{click:[30,30]}],[verified]],world);
+  assert.equal(result.kind,'blocked');
+  assert.deepEqual(sent(world),['click']);
+});
 
 test('zoom ends a turn without input, maps a crop click once and then restores the full view', async () => {
   const {world} = visualWindow();

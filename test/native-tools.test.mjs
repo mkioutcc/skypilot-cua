@@ -91,6 +91,29 @@ test('uncertain typing re-observes the exact window once without a second model 
   });
 });
 
+test('raw native coordinates require a fresh observation and cannot hide in a batch',async()=>{
+  const target={pid:12,window_id:34}, signal=AbortSignal.timeout(3000), calls=[];
+  const driver={
+    tools:async()=>[...windowTools,{name:'click'},{name:'drag'}],
+    call:async name=>{calls.push(name);return {content:[],structuredContent:{ok:true,...target}};}
+  };
+  const computer=new Computer({},driver);
+  await computer.start(signal);
+  const run=(cua,args={})=>computer.execute({cua,args:{...target,...args},more:true},signal,signal);
+  await run('get_window_state');
+  const point={x:120,y:45};
+  for(const first of [{click:point},{tool:'click',args:point},{tool:'click',...point},{drag:{}}]) {
+    await assert.rejects(run('run_steps',{steps:[first,{click:{x:52,y:90}}]}),/No batch input/);
+  }
+  assert.deepEqual(calls,['get_window_state']);
+  assert.equal((await run('click',point)).more,false);
+  assert.equal(computer.observed,false);
+  await assert.rejects(run('click',{x:52,y:90}),/unconfirmed/);
+  await computer.checkInput(signal);
+  assert.deepEqual(calls,['get_window_state','click','get_window_state']);
+  assert.equal(computer.observed,true);
+});
+
 test('native click receipts need a post-action observation, including clicks inside a batch',async()=>{
   const signal=AbortSignal.timeout(2000), calls=[];
   let reply={ok:true,executed:1};
