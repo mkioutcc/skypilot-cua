@@ -183,7 +183,7 @@ Use {"cua":"tool_name","args":{...}}. Use list_windows only to find a different 
       if (!map) return;
       this.frame.controls = map;
       // @cua accepts native tokens, not the visual view's vN.M references.
-      const items = map.items.slice(0, 60).map(item => {
+      const items = map.items.map(item => {
         const handle = clickHandle(item);
         return {role:item.role, label:sanitizeLabel(item.label), selected:item.selected,
           element_token:handle?.token, ui_tree_revision:handle?.revision};

@@ -283,9 +283,9 @@ export class LiveWindow implements Surface {
   }
   private pixels(step: Input) {
     const at = 'at' in step ? step.at : undefined;
-    // Chromium exposes a full-page Document with set_value even over a canvas.
-    // Only a concrete control at the point is evidence for background delivery.
-    return !!this.seen && !!at && !this.seen.controls?.items.some(item => contains(item.rect, at));
+    // A list row can accept its UIA token yet ignore a background pointer
+    // message. Keep literal coordinates on their original pixel route.
+    return !!this.seen && !!at && !this.seen.controls?.items.some(item => item.role !== 'ListItem' && contains(item.rect, at));
   }
   private physical(step?: Input, control?: Control) {
     if (this.input) return this.input === 'physical';

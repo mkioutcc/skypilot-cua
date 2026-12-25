@@ -2,6 +2,7 @@ import { crc32, deflateSync } from 'node:zlib';
 import { pngPixels } from './png.js';
 import type { Point, Rect, Size } from './contract.js';
 import type { Frame } from './view.js';
+import { center } from './controls.js';
 
 export type SomBadge = Rect & { index: number; ref: string };
 type Bitmap = Size & { pixels: Buffer; channels: 3 | 4 };
@@ -65,8 +66,7 @@ export function annotateFrame(frame: Frame, { maxItems = 60, project = p => p }:
   const image = decodePng(frame.data);
   if (!image || image.width !== frame.width || image.height !== frame.height) return;
   const { width, height, pixels, channels } = image;
-  const scale = width >= 900 ? 2 : 1, h = 7 * scale + 6;
-  if (width < (items.length >= 10 ? 11 : 5) * scale + 8 || height < h) return;
+  if (width < (items.length >= 10 ? 15 : 9) || height < 11) return;
   const paint = (x: number, y: number, color: number) => {
     const at = (y * width + x) * channels;
     pixels[at] = color >> 16;
@@ -78,36 +78,34 @@ export function annotateFrame(frame: Frame, { maxItems = 60, project = p => p }:
     const [x, y] = project([r.x, r.y]), [right, bottom] = project([r.x + r.width, r.y + r.height]);
     return { l: clamp(x, width-1), t: clamp(y, height-1), r: clamp(right-1, width-1), b: clamp(bottom-1, height-1) };
   });
+  // Text-only refs beyond the badge budget still need visible click centres.
+  const centres = frame.controls.items.map(item => project(center(item.rect)));
   const badges: SomBadge[] = [];
   for (const [i, { l, t, r, b }] of boxes.entries()) {
     for (let x = l; x <= r; x++) { paint(x, t, 0x5498b3); paint(x, b, 0x5498b3); }
     for (let y = t; y <= b; y++) { paint(l, y, 0x5498b3); paint(r, y, 0x5498b3); }
-    const index = i + 1, w = (index < 10 ? 5 : 11) * scale + 8;
-    // Prefer a corner just outside the control. Score all corners against
-    // previous badges and neighbouring button centres. For a toolbar flush
-    // against the image edge, stagger into a second row as a last resort.
-    let best = Infinity, x = 0, y = 0;
-    for (const top of [t - h + 1, t + 1, b, b - h, t - 2*h + 1, b + h]) {
-      for (const left of [l, r - w + 1]) {
-        const u = clamp(left, width - w), v = clamp(top, height - h);
-        let cost = 0;
-        for (const a of badges) {
-          const dx = Math.min(u+w, a.x+a.width) - Math.max(u,a.x);
-          const dy = Math.min(v+h, a.y+a.height) - Math.max(v,a.y);
-          if (dx > 0 && dy > 0) cost += dx * dy;
+    const index = i + 1;
+    // Prefer the large digits for roomy targets. Small tools can share a
+    // staggered strip above or below their row without hiding one another.
+    const large = width >= 900 && height >= 20 && (r-l+1 >= 30 || b-t+1 >= 20);
+    place: for (let scale = large ? 2 : 1; scale >= 1; scale--) {
+      const h = scale === 2 ? 20 : 11, w = (index < 10 ? 9 : 15) * scale;
+      for (const top of [t-h+1, b, t+1, b-h, t-2*h+1, b+h, t-3*h+1, b+2*h, t-4*h+1, b+3*h]) {
+        const y = clamp(top, height-h);
+        for (const left of [l, r-w+1]) {
+          const x = clamp(left, width-w);
+          if (badges.some(a => x < a.x+a.width && a.x < x+w && y < a.y+a.height && a.y < y+h) ||
+              centres.some(([cx,cy]) => cx >= x && cx < x+w && cy >= y && cy < y+h)) continue;
+          badges.push({ index, ref: items[i]!.ref, x, y, width:w, height:h });
+          break place;
         }
-        for (const a of boxes) {
-          const cx = (a.l+a.r)/2, cy = (a.t+a.b)/2;
-          if (cx >= u && cx < u+w && cy >= v && cy < v+h) cost += w*h;
-        }
-        if (cost < best) { best = cost; x = u; y = v; }
       }
-      if (!best) break;
     }
-    badges.push({ index, ref: items[i]!.ref, x, y, width: w, height: h });
   }
+  if (!badges.length) return;
   // Draw after all outlines so nested controls cannot cross out a number.
-  for (const { index, x, y, width: w } of badges) {
+  for (const { index, x, y, width: w, height: h } of badges) {
+    const scale = h === 20 ? 2 : 1;
     for (let j = 0; j < h; j++) {
       const edge = Math.min(j, h - j - 1), inset = edge === 0 ? 3 : edge === 1 ? 1 : 0;
       for (let k = inset; k < w-inset; k++) {
@@ -115,11 +113,11 @@ export function annotateFrame(frame: Frame, { maxItems = 60, project = p => p }:
         paint(x+k, y+j, border ? 0x48d6ff : 0x102037);
       }
     }
-    let left = x + 4;
+    let left = x + 2 * scale;
     for (const digit of String(index)) {
       const rows = digits[Number(digit)]!;
       for (let j = 0; j < 7 * scale; j++) for (let k = 0; k < 5 * scale; k++) {
-        if (rows[Math.floor(j / scale)]! & (16 >> Math.floor(k / scale))) paint(left+k, y+3+j, 0xffffff);
+        if (rows[Math.floor(j / scale)]! & (16 >> Math.floor(k / scale))) paint(left+k, y+scale+1+j, 0xffffff);
       }
       left += 6 * scale;
     }

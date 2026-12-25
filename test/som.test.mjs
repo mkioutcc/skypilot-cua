@@ -88,6 +88,23 @@ test('60 toolbar and window marks stay legible, bounded and independent of verif
   assert.ok(ratio<1.25, `PNG size ratio: ${ratio}`);
 });
 
+test('dense tool palettes keep the original ref numbers and leave even unmarked targets visible', () => {
+  const items = Array.from({length:72}, (_,i) => ({ref:`v8.${i+1}`,
+    rect:{x:80+i%18*12, y:24+Math.floor(i/18)*12, width:11, height:11}}));
+  const {badges} = annotateFrame({...frame,controls:{items}});
+  assert.ok(badges.length);
+  for (const [i,b] of badges.entries()) {
+    assert.equal(b.ref,items[b.index-1].ref);
+    for (const a of badges.slice(0,i)) {
+      assert.ok(a.x+a.width<=b.x || b.x+b.width<=a.x || a.y+a.height<=b.y || b.y+b.height<=a.y);
+    }
+    for (const {rect} of items) {
+      const x=rect.x+5, y=rect.y+5;
+      assert.ok(x<b.x || x>=b.x+b.width || y<b.y || y>=b.y+b.height);
+    }
+  }
+});
+
 test('zoom is read-only, requires visible ordered corners, and allows the bottom and right edges', () => {
   const step = parseStep({zoom:[1000,744,1024,768]},frame);
   assert.deepEqual(step,{kind:'zoom',area:[1000,744,1024,768]});

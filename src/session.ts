@@ -413,14 +413,14 @@ export class Session {
     const native = this.active === '@cua' && this.computer;
     const marks = !lens && !native && this.options.visualMarks !== false ? annotateFrame(frame) : undefined;
     const image = lens?.image ?? marks ?? frame;
-    const badges = marks?.badges;
+    const badge = marks?.badges[0];
     const region = lens?.region;
     const controls = region && frame.controls ? { ...frame.controls,
       items: frame.controls.items.filter(item => contains(region, center(item.rect))) } : frame.controls;
     const now = native ? native.observation + (others.length ? '\n[Visual views: ' + others.join(', ') + ']' : '') : `[View: ${this.active}, ${size.width}×${size.height}.${others.length ? ` Other views: ${others.join(', ')}.` : ''}]` +
       (this.surface(world).freshTab ? '\n[This browser was just opened with one empty new tab. Use it now. Type the URL here, not Ctrl+T or the plus button.]' : '') +
       (lens ? ' ' + lens.describe : '') +
-      (badges ? `\n[Numbered badges [1]..[${badges.length}] on the image match ${badges[0]!.ref}..${badges.at(-1)!.ref}.]` : '') +
+      (badge ? `\n[Numbered badges match refs by suffix, e.g. [${badge.index}] = ${badge.ref}. Controls without a badge still have usable refs.]` : '') +
       describe(controls, this.words.text, lens?.preview) +
       (this.navigation && !this.dispatched ? '\nFor a previously learned named tab/tree destination, {"navigate":"exact name from request"} may follow a verified local route.' : '');
     const screens = Array.from(world.views).filter(([, surface]) => surface.primaryDisplay !== undefined);
