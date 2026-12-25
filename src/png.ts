@@ -1,0 +1,39 @@
+import { inflateSync } from 'node:zlib';
+
+/** Undo PNG row filters in the inflated buffer. The grid and visual marks
+ * share pixel reconstruction, but accept different screenshot layouts. */
+export function pngPixels(parts: Buffer[], width: number, height: number, channels: number) {
+  const stride = width * channels, length = (stride + 1) * height;
+  if (!width || !height || !channels || !Number.isSafeInteger(length)) throw new Error('Unsupported PNG layout.');
+  // One spare byte lets zlib finish in a single output buffer.
+  // For unusually large headers, let zlib grow the output incrementally.
+  const chunkSize = length < 64 * 1024 * 1024 ? Math.max(64, length + 1) : undefined;
+  const raw = inflateSync(parts.length === 1 ? parts[0]! : Buffer.concat(parts), { maxOutputLength: length, chunkSize });
+  if (raw.length !== length) throw new Error('Incomplete PNG pixels.');
+  // Unfilter in place, compacting out the leading filter bytes as we go.
+  for (let y = 0, start = 0; y < height; y++, start += stride) {
+    const filter = raw[start + y]!, end = start + stride;
+    if (filter > 4) throw new Error('Unsupported PNG filter.');
+    raw.copyWithin(start, start + y + 1, end + y + 1);
+    if (!filter) continue;
+    if (filter === 1) {
+      for (let i = start + channels; i < end; i++) raw[i] = raw[i]! + raw[i - channels]!;
+    } else if (filter === 2) {
+      if (y) for (let i = start; i < end; i++) raw[i] = raw[i]! + raw[i - stride]!;
+    } else {
+      for (let i = start; i < end; i++) {
+        const left = i >= start + channels ? raw[i - channels]! : 0, up = y ? raw[i - stride]! : 0;
+        if (filter === 3) raw[i] = raw[i]! + ((left + up) >> 1);
+        else {
+          const corner = y && i >= start + channels ? raw[i - stride - channels]! : 0;
+          // Flat areas in UI screenshots have an exact Paeth prediction.
+          if (up === corner) { raw[i] = raw[i]! + left; continue; }
+          if (left === corner) { raw[i] = raw[i]! + up; continue; }
+          const a = Math.abs(up - corner), b = Math.abs(left - corner), c = Math.abs(left + up - 2 * corner);
+          raw[i] = raw[i]! + (a <= b && a <= c ? left : b <= c ? up : corner);
+        }
+      }
+    }
+  }
+  return raw.subarray(0, stride * height);
+}

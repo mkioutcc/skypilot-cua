@@ -1,4 +1,5 @@
-import { crc32, deflateSync, inflateSync } from 'node:zlib';
+import { crc32, deflateSync } from 'node:zlib';
+import { pngPixels } from './png.js';
 import type { Point, Rect, Size } from './contract.js';
 import type { Frame } from './view.js';
 
@@ -22,34 +23,8 @@ export function decodePng(data: string): Bitmap | undefined {
     if (type === 'IEND') break;
     at += 12 + length;
   }
-  const stride = width * channels, length = (stride + 1) * height;
-  let raw: Buffer;
-  try { raw = inflateSync(Buffer.concat(chunks), { maxOutputLength: length, chunkSize: Math.max(64, length + 1) }); }
+  try { return { width, height, channels, pixels: pngPixels(chunks, width, height, channels) }; }
   catch { return; }
-  if (raw.length !== length) return;
-  // Unfilter in place, compacting out the leading filter bytes as we go.
-  for (let y = 0, start = 0; y < height; y++, start += stride) {
-    const filter = raw[start + y]!, end = start + stride;
-    if (filter > 4) return;
-    raw.copyWithin(start, start + y + 1, end + y + 1);
-    if (!filter) continue;
-    if (filter === 1) {
-      for (let i = start + channels; i < end; i++) raw[i] = raw[i]! + raw[i - channels]!;
-    } else if (filter === 2) {
-      if (y) for (let i = start; i < end; i++) raw[i] = raw[i]! + raw[i - stride]!;
-    } else {
-      for (let i = start; i < end; i++) {
-        const left = i >= start + channels ? raw[i - channels]! : 0, up = y ? raw[i - stride]! : 0;
-        if (filter === 3) raw[i] = raw[i]! + ((left + up) >> 1);
-        else {
-          const corner = y && i >= start + channels ? raw[i - stride - channels]! : 0;
-          const a = Math.abs(up - corner), b = Math.abs(left - corner), c = Math.abs(left + up - 2 * corner);
-          raw[i] = raw[i]! + (a <= b && a <= c ? left : b <= c ? up : corner);
-        }
-      }
-    }
-  }
-  return { width, height, channels, pixels: raw.subarray(0, stride * height) };
 }
 
 function chunk(type: string, body: Buffer) {

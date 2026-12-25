@@ -21,6 +21,20 @@ function screenshot(width, height, channels = 4) {
   return encodePng({width,height,pixels,channels});
 }
 
+test('verification averages clipped cells after filtering and ignores alpha', () => {
+  // 9×9 grayscale + alpha, gray = 2x + 16y, alternating transparent columns.
+  // The five PNG filters are mixed across rows and IDAT is split three ways.
+  const file = Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAkAAAAJCAQAAABKmM6bAAAABElEQVR4Xo2MSKlFwwAAAEpJREFUwQmAMBTF0t8iVkQ6gmM4hiNV' +
+    'ERERcePnVetFQo4JYApUqmnU0inhEiZzLxMlvifmOD0NCStw4+flhz8hmVkLqzZ2HZy6uAFmAR+goz3sAAAAAUlEQVRb1IH1lAAAAABJRU5ErkJggg==', 'base64');
+  const grid = pngGrid(file);
+  assert.deepEqual([grid.columns, grid.rows], [2, 2]);
+  assert.deepEqual([...grid.light], [63, 72, 135, 144]);
+  // A missing row cannot establish that the bottom edge stayed unchanged.
+  file.writeUInt32BE(10, 20);
+  assert.throws(() => pngGrid(file));
+});
+
 const data = screenshot(1024,768);
 const grid = pngGrid(Buffer.from(data, 'base64'));
 const frame = {width:1024,height:768,mimeType:'image/png',data,grid};
