@@ -463,6 +463,16 @@ export class LiveWindow implements Surface {
     if (tree && frame.window === this.options.window) return controls(tree, this.options.pid, frame.window, ++snapshotSerial, frame);
   }
 
+  private matchLiveControl(seen: WindowFrame, now: WindowFrame, tree: unknown, bound: Control) {
+    const map = this.project(now, tree);
+    if (!map || !seen.controls || map.title !== seen.controls.title || map.app !== seen.controls.app) return;
+    const candidates = map.items.filter(c => sameControl(c, bound));
+    const match = candidates[0];
+    if (!match || candidates.length !== 1 || (bound.selectable && !match.selectable) ||
+        center(match.rect).some((v, axis) => v !== center(bound.rect)[axis])) return;
+    return { map, match };
+  }
+
   /** A bounded HWND read can return pixels and UIA before a live stream starts.
    * Never pass its capture id as a packed view, or reuse it for a later input. */
   private async snapshot(signal: AbortSignal) {
@@ -806,21 +816,22 @@ export class LiveWindow implements Surface {
         !checkRoute && !bound && this.current && !this.dirty ? this.current : this.capture({}, signal),
         bound ? this.tree(signal, seen.view === undefined) : undefined,
       ]);
-      // A timed-out UIA walk is not evidence that a tab moved. On an unchanged
-      // view, renew both reads once before any input. All matching guards still apply.
-      if (bound && bound.selectable && interruptedWalk(tree) && sameView(seen, now) && identical(seen.grid, now.grid)) {
-        await this.admit(seen.window, signal, step);
-        [now, tree] = await Promise.all([this.capture({}, signal), this.tree(signal, seen.view === undefined)]);
-      }
       let handle;
       if (bound) {
-        const map = this.project(now, tree);
-        const candidates = map?.items.filter(c => sameControl(c, bound));
-        const match = candidates?.[0];
-        if (!match || candidates?.length !== 1 || (bound.selectable && !match.selectable) || map?.title !== seen.controls?.title ||
-            center(match.rect).some((v, axis) => v !== center(bound.rect)[axis])) {
-          throw new Changed('The control moved or changed. No input went to it.');
+        let binding = this.matchLiveControl(seen, now, tree, bound);
+        // During a repaint pixels and UIA may arrive separately. If one still
+        // matches, renew both reads once. Never retry input or accept a moved control.
+        if (bound.selectable && sameView(seen, now)) {
+          const lostTree = !binding && interruptedWalk(tree) && identical(seen.grid, now.grid);
+          const repaint = binding && checkRoute && !identical(seen.grid, now.grid);
+          if (lostTree || repaint) {
+            await this.admit(seen.window, signal, step);
+            [now, tree] = await Promise.all([this.capture({}, signal), this.tree(signal, seen.view === undefined)]);
+            binding = this.matchLiveControl(seen, now, tree, bound);
+          }
         }
+        if (!binding) throw new Changed('The control moved or changed. No input went to it.');
+        const { map, match } = binding;
         if (step.kind === 'click' && !step.hold.length) {
           if (bound.toggle && (toggleAt(map, step.at) !== match || this.useElement(match) !== this.useElement(bound))) {
             throw new Changed('The toggle target or its available action changed.');
