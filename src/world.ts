@@ -54,8 +54,8 @@ export interface Surface {
   waitForChange?(ms: number, signal: AbortSignal): Promise<boolean>;
   /** A single guarded background write. Never fallback to typing after a partial receipt. */
   fill?(target: Control, value: string, signal: AbortSignal, receipt: AbortSignal): Promise<void>;
-  /** Throws Changed if the target no longer looks like it did in that frame. */
-  perform(step: Input, signal: AbortSignal, learned?: boolean, target?: Control, receipt?: AbortSignal): Promise<void>;
+  /** Throws Changed on a stale target. Recheck learned route permission after the final read. */
+  perform(step: Input, signal: AbortSignal, checkRoute?: () => void, target?: Control, receipt?: AbortSignal): Promise<void>;
   /** Optional, scoped to the already selected window. No step means re-observe only. */
   assist?: (signal: AbortSignal, step?: Input, acquired?: (first?: boolean) => void, target?: Control) => Promise<Frame | undefined>;
   /** Whether the last background action showed a response near its target. */

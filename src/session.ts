@@ -268,7 +268,10 @@ export class Session {
       if (alternative) reason = surface.holding ? 'held' : channel(step) === 'keyboard' ? 'keyboard' : 'pointer';
       if (!alternative) {
         try {
-          await surface.perform(step, signal, learned, target, receipt);
+          const checkRoute = learned ? () => {
+            if (!this.navigation?.current) throw new Changed('The saved route is no longer active.');
+          } : undefined;
+          await surface.perform(step, signal, checkRoute, target, receipt);
           delivered = true;
           return false;
         } catch (error) {
@@ -535,7 +538,7 @@ export class Session {
         const start = performance.now();
         this.stats.firstActionMs ??= Math.round(start - this.start);
         try {
-          await followAction(this.stage, input.kind, () => surface.perform(input, turn, false, target, signal));
+          await followAction(this.stage, input.kind, () => surface.perform(input, turn, undefined, target, signal));
         } finally { this.stats.inputMs += Math.round(performance.now() - start); }
         this.dispatched++;
         this.stats.directSteps++;
@@ -598,6 +601,7 @@ export class Session {
     let direct = false;
     let fromMemory = false;
     let selectedPage: Control | undefined;
+    let pendingDestination: ((frame: Frame) => boolean) | undefined;
     const filled: Extract<Condition, { field: string }>[] = [];
     let confused = 0;
     let unsettled = 0;
@@ -720,6 +724,7 @@ export class Session {
         draftOnly = false;
         fromMemory = false;
         selectedPage = undefined;
+        pendingDestination = undefined;
         filled.length = 0;
       }
       const { text, final } = this.words;
@@ -910,6 +915,7 @@ export class Session {
             reuse = this.navigation.routeTo(raw.navigate);
             if (!reuse) throw new StepError('Route is no longer valid. Inspect the image.');
           }
+          if (reuse) pendingDestination ??= this.navigation?.destination(seen);
           const flow = parseFlow(raw, text);
           if (flow) {
             if (written.length || !seen.controls || !final) throw new StepError('Start a flow only on a fresh view with controls.');
@@ -1008,6 +1014,7 @@ export class Session {
             if (step.kind === 'key' && step.following) this.stats.batchedKeys += step.following.length + 1;
             if (target) this.stats.grounded++;
             if (reuse) this.stats.reusedSteps++;
+            else if (pendingDestination?.(seen)) pendingDestination = undefined; // Continued from the verified destination.
             this.dispatched++;
             acted++;
             if (step.kind === 'drag') {
@@ -1239,6 +1246,10 @@ export class Session {
           this.tell('user', '[A later observation shows local changes at the previous drag. Inspect the result.]');
         }
       }
+      // A repaint can precede its accessibility tree. Give a missing selection
+      // readback or final confirmation one fresh observation, never another click.
+      const confirming = expected || (pendingDestination && finish?.kind === 'done');
+      if (confirming && !revision.aborted && !frame.controls && sameView(seen, frame)) frame = await see();
       if (revision.aborted || assisted || !final || (condition && !sameWindow(seen, frame))) {
         remaining = [];
         task = undefined;
@@ -1359,6 +1370,10 @@ export class Session {
       const changedView = acted > 0 && !identical(seen.grid, frame.grid);
       if (changedView || ended === 'layout changed') uiDiff = diffControls(seen.controls, frame.controls);
       if (finish?.kind === 'done') {
+        // A stable intermediate page cannot substantiate completion of a named route.
+        if (!acted && pendingDestination && (!pendingDestination(seen) || !pendingDestination(frame))) {
+          return { kind: 'blocked', reason: '無法確認已到達指定的導覽目標，已停止。' };
+        }
         if (requested && !acted && !requested.stable(seen,frame)) {
           return {kind:'blocked',reason:'目前讀回的狀態與要求不符，無法確認完成。'};
         }

@@ -142,6 +142,12 @@ const live = z.object({
 const imageBlock = z.object({ type: z.literal('image'), data: z.string().min(1), mimeType: z.enum(['image/png', 'image/jpeg', 'image/webp']) });
 // Match the packed Windows preview's long edge. A size change still invalidates input.
 const previewLimit = 1024;
+const treeLimit = 250;
+// A timed-out walk can return a few elements. An oversized tree at the cap
+// will stay truncated, so don't repeat it. Never use a partial list to select a tab.
+const interruptedWalk = (tree: unknown) => tree == null || (typeof tree === 'object' &&
+  'elements_complete' in tree && tree.elements_complete === false &&
+  'elements' in tree && Array.isArray(tree.elements) && tree.elements.length < treeLimit);
 const windowSnapshot = z.object({
   pid: pidSchema, window_id: z.int(), coordinate_frame: z.literal('window'), screenshot_frame_valid: z.literal(true),
   capture_id: z.string().min(1), screenshot_width: z.int().positive(), screenshot_height: z.int().positive(),
@@ -438,7 +444,7 @@ export class LiveWindow implements Surface {
     try {
       const result = await driver.call('get_window_state', {
         pid, window_id: window, include_screenshot: pixels, ...(pixels && { max_image_dimension: previewLimit }),
-        tree_format: 'elements', max_elements: 250, timeout_ms: 180,
+        tree_format: 'elements', max_elements: treeLimit, timeout_ms: 180,
       }, signal, 320);
       if (!result.isError) return result;
     } catch { signal.throwIfAborted(); }
@@ -596,13 +602,16 @@ export class LiveWindow implements Surface {
     // Don't pair a pre-update tree with a frame we are still waiting for.
     const parallel = !settle || answered;
     // A snapshot and a tree share the driver's token namespace. Finish the
-    // outstanding read before asking for fresh tokens, with no third attempt.
+    // outstanding read before asking for fresh tokens.
     const walk = pending ? pending.then(() => this.tree(signal)) : parallel ? this.tree(signal) : undefined;
     const [pixels, state] = await Promise.allSettled([read(), walk]);
     if (pixels.status === 'rejected') throw pixels.reason;
     if (state.status === 'rejected') throw state.reason;
     let frame = pixels.value, tree = state.value;
-    if (!parallel || (answered && !identical(current.grid, frame.grid)) || (!pending && !current && !tree && this.totals.accessibilityMs >= 300)) {
+    // A slow initial snapshot and its parallel fallback can both time out before
+    // the first live pixels arrive. Give an interrupted walk one fresh read.
+    if (!parallel || (answered && !identical(current.grid, frame.grid)) ||
+        (!current && this.totals.accessibilityMs >= 300 && interruptedWalk(tree))) {
       tree = await this.tree(signal);
     }
     frame.controls = this.project(frame, tree);
@@ -746,11 +755,11 @@ export class LiveWindow implements Surface {
     }
   }
 
-  async perform(step: Input, signal: AbortSignal, learned = false, target?: Control, receipt = signal) {
+  async perform(step: Input, signal: AbortSignal, checkRoute?: () => void, target?: Control, receipt = signal) {
     const actions = translate(step);
     // Only a zero-attempt refusal teaches a capability, scoped to this window's lifetime.
     const route = target?.toggle && step.kind === 'click' ? 'click:' + toggleKey(target) : capability(step, target);
-    if (!learned && this.assist && this.refused.has(route)) throw new Unsent('This window already refused this input kind.');
+    if (!checkRoute && this.assist && this.refused.has(route)) throw new Unsent('This window already refused this input kind.');
     const seen = this.seen;
     if (!seen) throw new Changed('No view yet.');
     for (let i = 0; i < actions.length; i += 12) {
@@ -767,7 +776,7 @@ export class LiveWindow implements Surface {
         const match = unique(fresh?.frame.controls, bound.label);
         if (!fresh || !match || !sameView(seen, fresh.frame) || !sameControl(match, bound) ||
             fresh.frame.controls?.title !== seen.controls?.title || center(match.rect).some((v, axis) => v !== step.at[axis]) ||
-            targetMoved(seen.grid, fresh.frame.grid, step.at) || (learned && !identical(seen.grid, fresh.frame.grid))) {
+            targetMoved(seen.grid, fresh.frame.grid, step.at) || (checkRoute && !identical(seen.grid, fresh.frame.grid))) {
           throw new Changed('The control changed before input. Inspect the new view.');
         }
         if (method === 'element') {
@@ -779,6 +788,7 @@ export class LiveWindow implements Surface {
           return;
         }
         if (!match.selectable) throw new Changed('The tab cannot be selected.');
+        checkRoute?.();
         // SelectionPattern alone may miss an app event. Use the exact capture once;
         // Session requires a changed image AND the named tab selected before continuing.
         signal.throwIfAborted();
@@ -792,16 +802,22 @@ export class LiveWindow implements Surface {
         this.methods.sent(bound);
         return;
       }
-      const [now, tree] = await Promise.all([
-        !learned && !bound && this.current && !this.dirty ? this.current : this.capture({}, signal),
+      let [now, tree] = await Promise.all([
+        !checkRoute && !bound && this.current && !this.dirty ? this.current : this.capture({}, signal),
         bound ? this.tree(signal, seen.view === undefined) : undefined,
       ]);
+      // A timed-out UIA walk is not evidence that a tab moved. On an unchanged
+      // view, renew both reads once before any input. All matching guards still apply.
+      if (bound && bound.selectable && interruptedWalk(tree) && sameView(seen, now) && identical(seen.grid, now.grid)) {
+        await this.admit(seen.window, signal, step);
+        [now, tree] = await Promise.all([this.capture({}, signal), this.tree(signal, seen.view === undefined)]);
+      }
       let handle;
       if (bound) {
         const map = this.project(now, tree);
         const candidates = map?.items.filter(c => sameControl(c, bound));
         const match = candidates?.[0];
-        if (!match || candidates?.length !== 1 || map?.title !== seen.controls?.title ||
+        if (!match || candidates?.length !== 1 || (bound.selectable && !match.selectable) || map?.title !== seen.controls?.title ||
             center(match.rect).some((v, axis) => v !== center(bound.rect)[axis])) {
           throw new Changed('The control moved or changed. No input went to it.');
         }
@@ -812,7 +828,8 @@ export class LiveWindow implements Surface {
           if (!bound.toggle || (method !== 'point' && this.useElement(match))) handle = clickHandle(match);
         }
       }
-      if (learned && (!now.grid.columns || !identical(now.grid, seen.grid))) throw new Changed('The learned view changed before input.');
+      checkRoute?.();
+      if (checkRoute && (!now.grid.columns || !identical(now.grid, seen.grid))) throw new Changed('The learned view changed before input.');
       if (!sameView(seen, now)) throw new Changed('A different window or layout appeared.');
       const at = step.kind === 'drag' ? step.path[0] : 'at' in step ? step.at : undefined;
       if (at && i === 0 && now.view !== seen.view && targetMoved(seen.grid, now.grid, at)) throw new Changed('The screen changed at the target.');
@@ -834,10 +851,10 @@ export class LiveWindow implements Surface {
         this.responseMs = identical(now.grid, this.current.grid) ? Math.min(180, this.responseMs + 40) : Math.max(48, this.responseMs - 16);
       } catch (error) {
         if (i && (error instanceof Unsent || error instanceof Changed)) throw new NeedsDesktop('Part of the input was sent. Check the result before continuing.');
-        if (error instanceof Unsent && this.assist && !learned) this.refused.add(route);
+        if (error instanceof Unsent && this.assist && !checkRoute) this.refused.add(route);
         // Never retry this action. If the model chooses a new action after
         // seeing the result, avoid the unreliable channel on this window.
-        else if (error instanceof NeedsDesktop && this.assist && !learned) {
+        else if (error instanceof NeedsDesktop && this.assist && !checkRoute) {
           this.unreliable.add(route);
           this.lease?.uncertain(seen.window, this.options.pid);
         }

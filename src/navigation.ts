@@ -51,8 +51,22 @@ export class Navigation {
   private state(map: NavigationMap) { return this.memory.key(map.state, this.instructions); }
   private id(item: Landmark) { return this.memory.key(item.id); }
 
+  get current() { return !this.retired && this.memory.current(); }
+
+  /** Check the learned endpoint, including its role and window, even if a later step fails. */
+  destination({ window, document }: Frame) {
+    const target = this.known?.at(-1)?.target;
+    if (!target || this.form) return;
+    const { scope } = this.map;
+    return (frame: Frame) => {
+      if (frame.window !== window || frame.document !== document || frame.screen) return false;
+      const map = navigationMap(frame.controls);
+      return map?.scope === scope && map.items.some(item => item.selected && this.id(item) === target);
+    };
+  }
+
   /** The only learned part of a form is its navigation prefix, never the values. */
-  get atForm() { return !!this.form && !this.retired && this.known?.length === this.path.length && this.memory.current(); }
+  get atForm() { return !!this.form && this.known?.length === this.path.length && this.current; }
 
   /** A different request never auto-plays. The model must explicitly request
    * an endpoint named by the user. Prefer fewer hops, then more proven routes. */
