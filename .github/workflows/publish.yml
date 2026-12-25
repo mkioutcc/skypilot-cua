@@ -1,0 +1,84 @@
+name: Publish to npm
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Build, test, and run npm pack without publishing'
+        type: boolean
+        default: true
+
+concurrency:
+  group: publish-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    env:
+      ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Ensure npm supports Trusted Publishing
+        run: |
+          node -v
+          npm -v
+          node -e '
+            const [major, minor, patch] = process.argv[1].split(".").slice(0, 3).map(s => Number.parseInt(s, 10) || 0);
+            const ok = major > 11 || (major === 11 && (minor > 5 || (minor === 5 && patch >= 1)));
+            process.exit(ok ? 0 : 1);
+          ' "$(npm -v)" || npm install -g npm@latest
+          npm -v
+
+      - name: Verify tag matches package.json version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          TAG_VERSION="${GITHUB_REF_NAME#v}"
+          PKG_VERSION="$(node -p "require('./package.json').version")"
+          if [ "$TAG_VERSION" != "$PKG_VERSION" ]; then
+            echo "Tag v$TAG_VERSION does not match package.json version $PKG_VERSION" >&2
+            exit 1
+          fi
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build and test
+        run: npm test
+
+      - name: Check package tarball
+        run: npm pack --dry-run
+
+      - name: Publish to npm
+        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.dry_run == false)
+        run: |
+          PKG_VERSION="$(node -p "require('./package.json').version")"
+          DIST_TAG=""
+          if [[ "$PKG_VERSION" == *-* ]]; then
+            PRERELEASE="${PKG_VERSION#*-}"
+            FIRST_ID="${PRERELEASE%%.*}"
+            if [[ "$FIRST_ID" =~ ^[A-Za-z][A-Za-z0-9-]*$ ]]; then
+              DIST_TAG="$FIRST_ID"
+            else
+              DIST_TAG="next"
+            fi
+          fi
+          if [ -n "$DIST_TAG" ]; then
+            npm publish --provenance --access public --tag "$DIST_TAG"
+          else
+            npm publish --provenance --access public
+          fi
