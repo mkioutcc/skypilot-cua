@@ -143,6 +143,8 @@ const imageBlock = z.object({ type: z.literal('image'), data: z.string().min(1),
 // Match the packed Windows preview's long edge. A size change still invalidates input.
 const previewLimit = 1024;
 const treeLimit = 250;
+const normalWalk = { treeMs: 180, requestMs: 320 };
+const recoveryWalk = { treeMs: 700, requestMs: 1000 };
 // A timed-out walk can return a few elements. An oversized tree at the cap
 // will stay truncated, so don't repeat it. Never use a partial list to select a tab.
 const interruptedWalk = (tree: unknown) => tree == null || (typeof tree === 'object' &&
@@ -436,7 +438,7 @@ export class LiveWindow implements Surface {
   }
 
   /** An unavailable accessibility tree must leave the live image path usable. */
-  private async windowState(signal: AbortSignal, pixels: boolean) {
+  private async windowState(signal: AbortSignal, pixels: boolean, budget = normalWalk) {
     const { pid, window, foreground, driver } = this.options;
     if (foreground || !driver || !window || process.platform !== 'win32') return;
     const start = performance.now();
@@ -444,17 +446,17 @@ export class LiveWindow implements Surface {
     try {
       const result = await driver.call('get_window_state', {
         pid, window_id: window, include_screenshot: pixels, ...(pixels && { max_image_dimension: previewLimit }),
-        tree_format: 'elements', max_elements: treeLimit, timeout_ms: 180,
-      }, signal, 320);
+        tree_format: 'elements', max_elements: treeLimit, timeout_ms: budget.treeMs,
+      }, signal, budget.requestMs);
       if (!result.isError) return result;
     } catch { signal.throwIfAborted(); }
     finally { this.totals.accessibilityMs += Math.round(performance.now() - start); }
   }
 
-  private async tree(signal: AbortSignal, matchSnapshot = false) {
+  private async tree(signal: AbortSignal, matchSnapshot = false, budget = normalWalk) {
     // Windows reports the DWM border on a tree-only read, but the cropped
     // rectangle with pixels. Repeat the same projection for a snapshot ref.
-    const result = await this.windowState(signal, matchSnapshot);
+    const result = await this.windowState(signal, matchSnapshot, budget);
     if (matchSnapshot && !windowSnapshot.safeParse(result?.structuredContent).success) return;
     return result?.structuredContent;
   }
@@ -826,7 +828,9 @@ export class LiveWindow implements Surface {
           const repaint = binding && checkRoute && !identical(seen.grid, now.grid);
           if (lostTree || repaint) {
             await this.admit(seen.window, signal, step);
-            [now, tree] = await Promise.all([this.capture({}, signal), this.tree(signal, seen.view === undefined)]);
+            // Only a stalled accessibility read gets extra time on the second pass.
+            const budget = lostTree ? recoveryWalk : normalWalk;
+            [now, tree] = await Promise.all([this.capture({}, signal), this.tree(signal, seen.view === undefined, budget)]);
             binding = this.matchLiveControl(seen, now, tree, bound);
           }
         }
