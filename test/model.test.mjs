@@ -158,6 +158,23 @@ test('a connection lost after the first step does not replay that step', async (
   });
 });
 
+test('HTTP 401 and 403 stop an unfinished error body without retrying or exposing it', async () => {
+  for (const status of [401, 403]) {
+    let response;
+    await withRouter(res => {
+      response = res;
+      res.writeHead(status).write('{"error":{"message":"fixture-only secret"}}');
+    }, async (env, requests) => {
+      const signal = AbortSignal.timeout(5000);
+      await assert.rejects(ask(env, { transport: 'http', signal }), {
+        message: `Model service returned HTTP ${status}. Check the API key and model access.`,
+      });
+      if (!response.destroyed) await once(response, 'close', { signal });
+      assert.equal(requests.length, 1);
+    });
+  }
+});
+
 test('a rejected key fails at once without repeating what the service said', async () => {
   await withRouter(res => res.writeHead(401).end('{"error":{"message":"fixture-only secret"}}'), async (env, requests) => {
     await assert.rejects(ask(env), err => err.message.includes('401') && !err.message.includes('secret'));
