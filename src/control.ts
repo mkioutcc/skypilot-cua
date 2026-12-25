@@ -102,19 +102,28 @@ export async function reachable(path = controlPath()) {
 export async function ask(message: ControlRequest, signal?: AbortSignal): Promise<Record<string, unknown> | undefined> {
   signal?.throwIfAborted();
   const socket = await open();
-  if (!socket) return undefined;
-  const cancel = () => socket.destroy();
+  const cancel = () => socket?.destroy();
   signal?.addEventListener('abort', cancel, { once: true });
   try {
+    signal?.throwIfAborted(); // Cancellation may have raced the connection.
+    if (!socket) return undefined;
     socket.write(JSON.stringify(message) + '\n');
     let data = '';
-    for await (const part of socket) data += String(part);
+    // One reply per connection. Windows can delay EOF well past the final newline.
+    for await (const part of socket.setEncoding('utf8')) {
+      const end = part.indexOf('\n');
+      if (end !== -1) {
+        data += part.slice(0, end);
+        break;
+      }
+      data += part;
+    }
     return z.record(z.string(), z.unknown()).parse(JSON.parse(data));
   } catch {
     signal?.throwIfAborted();
     throw new AgentError('The running SkyPilot closed before it answered.');
   } finally {
     signal?.removeEventListener('abort', cancel);
-    socket.destroy();
+    socket?.destroy();
   }
 }
