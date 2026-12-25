@@ -1,6 +1,6 @@
 {
   "name": "skypilot-cua",
-  "version": "0.7.1",
+  "version": "0.8.0",
   "description": "An open-source desktop agent for Windows: talk or type, and watch it work on your screen. Also available to coding agents over MCP.",
   "type": "module",
   "repository": {
