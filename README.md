@@ -120,7 +120,7 @@ flowchart LR
 | --- | --- |
 | `skypilot app` | 開啟 Windows 桌面懸浮列（`--background` 常駐系統匣，`--quit` 關閉） |
 | `skypilot run "<任務>"` | 直接執行單次桌面任務（可用 `--app`、`--title`、`--plan`、`--background`、`--foreground`） |
-| `skypilot doctor` | 檢查 Cua Driver、模型設定與桌面程式狀態，不會擷取螢幕 |
+| `skypilot doctor` | 檢查 Cua Driver、模型設定與桌面程式狀態。Windows 預設優先檢查已儲存的桌面模型，`modelSource` 顯示 `desktop` 或 `cli`。不擷取畫面、不呼叫模型，也不解密或輸出金鑰。 |
 | `skypilot status` / `skypilot stop` | 查看目前任務狀態，或立即停止執行中的任務 |
 | `skypilot memory <動作>` | 管理本機操作記憶（預設關閉；支援 `on`、`off`、`list`、`forget ID`、`clear`） |
 | `skypilot mcp` | 以 stdio 模式啟動 MCP 伺服器 |

@@ -60,7 +60,7 @@ export async function startApp(executable: string, args: string[] = []) {
   return false;
 }
 
-function canDelegate(settings: Settings) {
+export function canDelegate(settings: Pick<Settings, 'targets' | 'ownModel'>) {
   return process.platform === 'win32' && !settings.targets && !settings.ownModel && process.env.SKYPILOT_HEADLESS !== '1';
 }
 
