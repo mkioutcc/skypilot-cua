@@ -150,6 +150,19 @@ function speedSettings() {
   return { element: group(el('div', { class: 'model-speed' }, mode, field(t.effort, select)), note), update };
 }
 
+function modelOptions(select: HTMLSelectElement, manual: HTMLOptionElement) {
+  let previous: readonly string[] = [];
+  let previousDefault: string | undefined;
+  return (ids: readonly string[], defaultLabel: string) => {
+    if (defaultLabel === previousDefault && ids.length === previous.length && ids.every((id, i) => id === previous[i])) return;
+    const options = ids.map(id => new Option(id, id));
+    if (defaultLabel) options.unshift(new Option(defaultLabel, ''));
+    select.replaceChildren(...options, manual);
+    previous = ids;
+    previousDefault = defaultLabel;
+  };
+}
+
 function modelSection() {
   const { model } = state;
   const speed = speedSettings();
@@ -184,11 +197,12 @@ function modelSection() {
   const fastField = field(t.fastId, fastInput);
   fastField.hidden = true;
   let fastModel = state.fastModel.trim();
-  let available: string[] = [];
+  const updateMain = modelOptions(picker, manual);
+  const updateFast = modelOptions(fast, fastManual);
+  let available: readonly string[] = [];
   const populateFast = () => {
-    const ids = new Set(available);
-    if (fastModel) ids.add(fastModel);
-    fast.replaceChildren(el('option', { value: '' }, t.sameModel), ...Array.from(ids, value => el('option', { value }, value)), fastManual);
+    const ids = fastModel && !available.includes(fastModel) ? [...available, fastModel] : available;
+    updateFast(ids, t.sameModel);
     if (fastField.hidden) fast.value = fastModel;
     else fastManual.selected = true;
   };
@@ -213,13 +227,10 @@ function modelSection() {
   });
   const populate = (ids: string[], name: string, editing: boolean) => {
     const inherited = !state.model.hasKey && !key.value && state.model.inherited?.name;
-    picker.replaceChildren();
-    if (inherited) picker.append(el('option', { value: '' }, fill(t.useDefault, { name: inherited })));
-    available = ids.slice();
+    available = ids;
     populateFast();
-    if (name && !ids.includes(name)) ids.unshift(name);
-    for (const id of ids) picker.append(el('option', { value: id }, id));
-    picker.append(manual);
+    const choices = name && !ids.includes(name) ? [name, ...ids] : ids;
+    updateMain(choices, inherited ? fill(t.useDefault, { name: inherited }) : '');
     picker.value = name;
     if (editing || (!name && !inherited)) manual.selected = true;
     customField.hidden = !manual.selected;
