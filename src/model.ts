@@ -152,6 +152,10 @@ async function open(config: ModelConfig, request: Request, signal: AbortSignal, 
     if (cacheKey) caps.promptCacheKey = 'supported';
     return response;
   }
+  if (response.status === 401 || response.status === 403) {
+    await response.body?.cancel().catch(() => {});
+    throw new AgentError(`Model service returned HTTP ${response.status}. Check the API key and model access.`);
+  }
   const body = await response.text().catch(() => '');
   // Only retry a rejected request, never a partially consumed stream.
   if (cacheKey && (response.status === 400 || response.status === 422) &&
@@ -159,7 +163,6 @@ async function open(config: ModelConfig, request: Request, signal: AbortSignal, 
     caps.promptCacheKey = 'unsupported';
     return open(config, { ...request, cacheKey: undefined }, signal);
   }
-  if (response.status === 401 || response.status === 403) throw new AgentError(`Model service returned HTTP ${response.status}. Check the API key and model access.`);
   const reason = `Model service returned HTTP ${response.status}.${explain(body)}`;
   if ([408, 409, 425, 429].includes(response.status) || response.status >= 500) {
     throw new Transient(reason, Math.min(15, Number(response.headers.get('retry-after')) || 0) * 1000);
