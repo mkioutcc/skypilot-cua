@@ -14,8 +14,10 @@ export async function desktopModel(preferences: Preferences, missing: string): P
   const own: ModelConfig = key ? { url: endpoint(baseUrl), model: name, apiKey: await decrypt(key) } : await loadModel(name ? { model: name } : {});
   if (!own.model) throw new AgentError(missing);
   const { speed, transport, effort } = preferences;
-  if (speed === 'fastest') return { ...own, transport, priority: true, effort: 'low' };
-  return { ...own, transport, effort: effort || own.effort };
+  const fast = preferences.fastModel.trim();
+  const relay = { ...own, transport, fastModel: fast && fast !== own.model ? fast : undefined };
+  if (speed === 'fastest') return { ...relay, priority: true, effort: 'low' };
+  return { ...relay, effort: effort || own.effort };
 }
 
 /** Never reuse a stored or inherited key at an edited address. */

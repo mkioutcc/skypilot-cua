@@ -8,8 +8,12 @@ import type { Preferences } from './preferences.js';
 import { AgentError, groupKeys, StepError } from './contract.js';
 
 export type Message = { role: 'user' | 'assistant'; text: string };
-export type Request = { instructions: string; talk: Message[]; image?: { data: string; mimeType: string }; cacheKey?: string };
-export type RelayConfig = ModelConfig & { transport?: Preferences['transport'] };
+export type Request = { instructions: string; talk: Message[]; image?: { data: string; mimeType: string }; cacheKey?: string; singleAttempt?: boolean };
+export type RelayConfig = ModelConfig & { transport?: Preferences['transport']; fastModel?: string };
+
+export class RelayError extends AgentError {
+  constructor(readonly status: number, reason: string) { super(reason); }
+}
 
 type CapabilityState = 'unknown' | 'supported' | 'unsupported';
 type EndpointCapabilities = { promptCacheKey: CapabilityState; websocket: CapabilityState };
@@ -160,7 +164,7 @@ async function open(config: ModelConfig, request: Request, signal: AbortSignal, 
   if ([408, 409, 425, 429].includes(response.status) || response.status >= 500) {
     throw new Transient(reason, Math.min(15, Number(response.headers.get('retry-after')) || 0) * 1000);
   }
-  throw new AgentError(reason);
+  throw new RelayError(response.status, reason);
 }
 
 async function* texts(response: Response) {
@@ -233,7 +237,7 @@ async function* streamSteps(config: RelayConfig, request: Request, signal: Abort
       const reason = error instanceof Transient ? error.message : deadline.aborted ? 'The model took too long to answer.' : 'The model connection was interrupted.';
       // Steps already sent must not run twice. The caller observes again instead.
       if (count) throw new StepError(reason);
-      if (attempt === 3) throw new AgentError(reason);
+      if (request.singleAttempt || attempt === 3) throw new AgentError(reason);
       await delay(Math.max(error instanceof Transient ? error.after : 0, 400 * 2 ** attempt), undefined, { signal });
     }
   }

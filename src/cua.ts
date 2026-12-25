@@ -504,9 +504,15 @@ export class LiveWindow implements Surface {
     if (!driver || !window || foreground || launched || input || process.platform !== 'win32') return;
     const { standaloneWindow } = await import('./win32.js');
     if (!standaloneWindow(window, pid)) return;
-    const map = controls(await this.tree(signal), pid, window, ++snapshotSerial);
+    // A mid-turn read must use the same crop and scale as the model's refs.
+    const seen = this.seen;
+    const map = controls(await this.tree(signal, !!seen && seen.view === undefined), pid, window, ++snapshotSerial, seen);
     if (!map || (title && map.title !== title) || !standaloneWindow(window,pid)) return;
-    return { window, controls:map, width:map.width, height:map.height };
+    // Keep fill's membership guard bound to this read, not the invalidated tokens.
+    // Do not mutate the original frame used for post-action comparisons.
+    if (seen?.window === window && seen.controls?.title === map.title && seen.controls.app === map.app &&
+        seen.controls.width === map.width && seen.controls.height === map.height) this.seen = { ...seen, controls: map };
+    return { window, controls:map, width:seen?.width ?? map.width, height:seen?.height ?? map.height };
   }
 
   async observe(signal: AbortSignal, settle = false, preferSnapshot = false) {

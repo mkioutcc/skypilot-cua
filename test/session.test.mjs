@@ -35,7 +35,7 @@ class Fake {
   async close() { this.closed = true; }
 }
 
-async function play(replies, world, { goal = 'task', during, options = {}, stage, talk, ledger, speaking } = {}) {
+async function play(replies, world, { goal = 'task', during, options = {}, stage, talk, ledger, speaking, fastModel } = {}) {
   let session, result;
   const requests = [];
   await withRouter((res, n, data) => {
@@ -44,7 +44,7 @@ async function play(replies, world, { goal = 'task', during, options = {}, stage
     if (typeof reply === 'function') return reply(res, session);
     return stream(res, reply);
   }, async env => {
-    session = new Session({ model: async () => ({ url: env.SKYPILOT_BASE_URL + '/responses', model: 'fixture', apiKey: env.SKYPILOT_API_KEY }),
+    session = new Session({ model: async () => ({ url: env.SKYPILOT_BASE_URL + '/responses', model: 'fixture', apiKey: env.SKYPILOT_API_KEY, fastModel }),
       execute: true, instructions: '', maxTurns: 12, timeoutMs: 15000, ...options }, goal, { stage, talk, ledger, speaking });
     const pending = session.run(new AbortController().signal, async () => world);
     await during?.(session, requests);
@@ -78,6 +78,123 @@ function toolbar(elements) {
     window_bounds:{x:0,y:0,width:800,height:600},snapshot_id:'s12345678',ui_tree_revision:8,elements},
     1,2,1,{width:800,height:600,grid:{columns:100}});
 }
+
+const fillProfile = [{type:'Taipei',at:{ref:'v1.1'}},{type:'Beitou',at:{ref:'v1.2'}},{click:{ref:'v1.3'}}];
+const verified = {done:'Complete',proof:'Visible result'};
+
+function profile(change = () => {}) {
+  const world = new Fake('window'), view = world.views.get('notepad'), observe = view.observe;
+  const fields = ['City','District'].map((label,i) => ({role:'Edit',label,enabled:true,is_password:false,
+    frame:{x:10,y:100+i*60,w:120,h:32},actions:['set_value'],element_token:`s12345678:${i+1}`}));
+  const boxes = Array.from({length:7},(_,i) => ({...toggle,role:'CheckBox',label:`Option ${i}`,
+    frame:{...toggle.frame,x:20+i*70},element_token:`s12345678:${i+3}`}));
+  const elements = [...fields,...boxes,{role:'Button',label:'Submit',enabled:true,frame:{x:10,y:240,w:80,h:30}}];
+  let title = 'Profile', latest;
+  const state = () => {
+    const map = toolbar(elements);
+    map.title = title;
+    latest = map.items;
+    return {window:2,width:800,height:600,controls:map};
+  };
+  view.observe = async () => ({...await observe(),...state()});
+  view.readState = async () => state();
+  view.perform = async (step,_signal,_learned,item) => {
+    assert.ok(latest.includes(item),'input must use the fresh snapshot handle');
+    const element = elements.find(e=>e.label===item.label);
+    if (step.kind === 'type') element.value = step.text;
+    else if (element.role === 'CheckBox') element.selected = !element.selected;
+    world.sent.push(step);
+    world.light += 20;
+    title = change(elements,world.sent.length) ?? title;
+  };
+  return {world,view,elements};
+}
+
+test('one model request fills two independent refs and verifies both values and the checkbox',async () => {
+  const {world} = profile();
+  // Stop at the end of the first turn, before asking for the final answer.
+  const {result,requests} = await play([fillProfile],world,{options:{maxTurns:1}});
+  assert.equal(requests.length,1);
+  assert.deepEqual(sent(world),['type','type','click']);
+  assert.equal(result.metrics.dispatched,3);
+  assert.equal(result.metrics.batchedRefs,2);
+  assert.equal(result.metrics.verifiedFields,2);
+  assert.equal(result.metrics.verifiedActions,1);
+});
+
+test('a changed, ambiguous or unreadable form stops before the second ref without a model error',async () => {
+  for (const fault of ['title','tab','move','duplicate','occupied','password','missing','failed']) {
+    const {world,view} = profile(items => {
+      if (fault==='title') return 'Confirmation';
+      if (fault==='tab') items.push({role:'TabItem',label:'Other',enabled:true,selected:true,actions:['select'],frame:{x:400,y:200,w:100,h:30}});
+      if (fault==='move') items[1].frame.y++;
+      if (fault==='duplicate') items.push({...items[1],frame:{...items[1].frame,x:300}});
+      if (fault==='occupied') items[1].value = 'Autofilled';
+      if (fault==='password') items[1].is_password = true;
+    });
+    if (fault==='missing') view.readState = async () => undefined;
+    if (fault==='failed') view.readState = async () => { throw new NeedsDesktop('No state'); };
+    const endings = [];
+    const {result,requests} = await play([fillProfile,[{ask:'Inspect'}]],world,
+      {options:{trace:(event,data)=>{ if(event==='turn') endings.push(data.ended); }}});
+    assert.equal(result.metrics.dispatched,1,fault);
+    assert.equal(result.metrics.batchedRefs,0);
+    assert.deepEqual(endings,['layout changed','ask']);
+    assert.match(told(requests[1]),/Remaining steps were not sent/);
+    if (fault==='title') assert.match(told(requests[1]),/UI diff.*Profile.*Confirmation[\s\S]*title="Confirmation"/);
+  }
+});
+
+test('submission, repeated refs and the seventh toggle wait for a new view; all delivered toggles get feedback',async () => {
+  const submit = {click:{ref:'v1.10'}};
+  const clicks = Array.from({length:7},(_,i)=>({click:{ref:`v1.${i+3}`}}));
+  for (const [steps,count,checks] of [[[submit,...fillProfile],1,0],[[fillProfile[0],submit],1,0],
+    [[clicks[0],clicks[0]],1,1],[[clicks[0],{key:'enter'}],1,1],[clicks,6,6]]) {
+    const {world,view} = profile();
+    const feedback = [];
+    view.feedback = (item,changed) => feedback.push([item.label,changed]);
+    const {result,requests} = await play([steps,[verified]],world);
+    assert.equal(result.kind,'done',result.reason);
+    assert.equal(result.metrics.dispatched,count);
+    assert.equal(result.metrics.batchedRefs,count-1);
+    assert.equal(result.metrics.verifiedActions,checks);
+    assert.deepEqual(feedback,Array.from({length:checks},(_,i)=>[`Option ${i}`,true]));
+    assert.match(told(requests[1]),/fresh frame/);
+  }
+});
+
+test('only the settled done recheck uses the fast model, with the same turn available for fallback',async () => {
+  const main = [{click:[20,30]},{done:'Provisional',proof:'Not yet settled'}];
+  const success = [verified];
+  for (const reply of [success,[{ask:'Not sure'}],[{click:[100,100]}],[verified,{key:'enter'}],
+    [{done:'Missing proof'}],[{done:42}],res=>res.writeHead(404).end(),res=>res.writeHead(503).end()]) {
+    const world = new Fake('window');
+    const {result,requests,session} = await play([main,reply,[verified]],world,{fastModel:'lite',options:{maxTurns:2}});
+    assert.equal(result.kind,'done',result.reason);
+    assert.equal(result.answer,'Complete');
+    assert.deepEqual(sent(world),['click']);
+    assert.equal(result.metrics.fastModelCalls,1);
+    assert.deepEqual(requests.map(r=>r.model),reply===success ? ['fixture','lite'] : ['fixture','lite','fixture']);
+    assert.match(told(requests[1]),/Check the new image/);
+    if (requests[2]) assert.deepEqual(requests[2].input,requests[1].input);
+    assert.doesNotMatch(JSON.stringify(session.talk),/Not sure|Missing proof/);
+  }
+});
+
+test('unknown fast models stay disabled for later checks and never change the main configuration',async () => {
+  const action = [{click:[20,20]},verified];
+  for (const status of [400,404]) {
+    const {result,requests} = await play([action,res=>res.writeHead(status).end(),action,[verified]],new Fake('window'),{fastModel:'lite'});
+    assert.equal(result.kind,'done');
+    assert.deepEqual(requests.map(r=>r.model),['fixture','lite','fixture','fixture']);
+    assert.equal(result.metrics.fastModelCalls,1);
+  }
+  for (const fastModel of ['', ' fixture ']) {
+    const {result,requests} = await play([action,[verified]],new Fake('window'),{fastModel});
+    assert.deepEqual(requests.map(r=>r.model),['fixture','fixture']);
+    assert.equal(result.metrics.fastModelCalls,0);
+  }
+});
 
 function visualWindow() {
   const world = new Fake('window'), view = world.views.get('notepad');

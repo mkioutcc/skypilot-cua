@@ -9,6 +9,8 @@ const zh = {
   offHint: '開啟後才會學習和重用路徑與操作方式。關閉後保留既有記錄。', uses: '路徑重用次數', paths: '已記住的路徑',
   model: '模型', modelName: '模型名稱', baseUrl: 'API 網址', key: 'API 金鑰', keySaved: '已加密儲存。留空表示不變更。', keyInherit: '留空則使用 Windows 環境變數。金鑰只會加密存在這台電腦。',
   inherited: '環境變數提供的預設值：{name}（{host}）', none: '尚未設定模型。', save: '儲存', forget: '移除金鑰', test: '儲存並測試連線', testing: '測試中…', works: '連線正常，回應 {detail}',
+  fastModel: '快速驗證模型', sameModel: '沿用主模型', fastId: '快速驗證模型 ID',
+  fastHint: '可選填同一個 API 服務的輕量模型，用於動作後的完成複檢，降低等待時間與費用。留空則全程使用主模型。',
   transport: '傳輸方式', auto: '自動偵測 WebSocket', http: '僅 HTTP', websocket: '優先 WebSocket',
   modelSpeed: '模型速度', default: '預設', fastest: '最快', fastestNote: '固定送出 reasoning.effort = "low"（減少思考）\n以及 service_tier = "priority"（優先處理，費用可能較高）。',
   effort: '思考層級', automatic: '自動', automaticNote: '不送出 reasoning.effort，由模型服務決定思考層級。',
@@ -34,6 +36,8 @@ const en: typeof zh = {
   offHint: 'Turn this on to learn and reuse routes and methods. Turning it off keeps existing records.', uses: 'Route reuses', paths: 'Saved routes',
   model: 'Model', modelName: 'Model name', baseUrl: 'API address', key: 'API key', keySaved: 'Stored encrypted. Leave empty to keep it.', keyInherit: 'Leave empty to use the Windows environment variables. The key is only stored encrypted on this computer.',
   inherited: 'Environment defaults: {name} ({host})', none: 'No model is set up yet.', save: 'Save', forget: 'Remove key', test: 'Save and test', testing: 'Testing…', works: 'Connected in {detail}',
+  fastModel: 'Fast verification model', sameModel: 'Same as main model', fastId: 'Fast verification model ID',
+  fastHint: 'Optional lighter model from the same API service for post-action completion checks. Leave empty to use the main model for everything.',
   transport: 'Transport', auto: 'Detect WebSocket', http: 'HTTP only', websocket: 'Prefer WebSocket',
   modelSpeed: 'Model speed', default: 'Default', fastest: 'Fastest', fastestNote: 'Sends reasoning.effort = "low" for less reasoning and\nservice_tier = "priority" for priority processing. This may cost more.',
   effort: 'Reasoning effort', automatic: 'Automatic', automaticNote: 'Omits reasoning.effort so the service decides how much to reason.',
@@ -174,10 +178,45 @@ function modelSection() {
   const status = el('small', { id: 'models-status', role: 'status' });
   const reload = el('button', { type: 'button', class: 'act', click: () => void load() }, t.reload);
   const modelName = () => customField.hidden ? picker.value : custom.value.trim();
+  const fast = el('select', { id: 'fast-model', name: 'fastModel' });
+  const fastManual = el('option', { value: '' }, t.manual);
+  const fastInput = el('input', { id: 'fast-model-id', name: 'fastModelId', maxlength: '180', spellcheck: 'false', autocomplete: 'off' });
+  const fastField = field(t.fastId, fastInput);
+  fastField.hidden = true;
+  let fastModel = state.fastModel.trim();
+  let available: string[] = [];
+  const populateFast = () => {
+    const ids = new Set(available);
+    if (fastModel) ids.add(fastModel);
+    fast.replaceChildren(el('option', { value: '' }, t.sameModel), ...Array.from(ids, value => el('option', { value }, value)), fastManual);
+    if (fastField.hidden) fast.value = fastModel;
+    else fastManual.selected = true;
+  };
+  fast.addEventListener('change', () => {
+    fastField.hidden = !fastManual.selected;
+    if (fastManual.selected) {
+      fastInput.value = fastModel;
+      fastInput.focus();
+      return;
+    }
+    fastModel = fast.value;
+    void save({ fastModel });
+  });
+  fastInput.addEventListener('keydown', event => {
+    if (event.key === 'Enter' && !event.isComposing) fastInput.blur();
+  });
+  fastInput.addEventListener('change', () => {
+    fastModel = fastInput.value.trim();
+    fastField.hidden = true;
+    populateFast();
+    void save({ fastModel });
+  });
   const populate = (ids: string[], name: string, editing: boolean) => {
     const inherited = !state.model.hasKey && !key.value && state.model.inherited?.name;
     picker.replaceChildren();
     if (inherited) picker.append(el('option', { value: '' }, fill(t.useDefault, { name: inherited })));
+    available = ids.slice();
+    populateFast();
     if (name && !ids.includes(name)) ids.unshift(name);
     for (const id of ids) picker.append(el('option', { value: id }, id));
     picker.append(manual);
@@ -251,7 +290,7 @@ function modelSection() {
   connection.addEventListener('input', () => { result.textContent = ''; });
   const transport = choices<Preferences['transport']>(t.transport, 'transport',
     [['auto', t.auto], ['http', t.http], ['websocket', t.websocket]], state.transport, value => void save({ transport: value }));
-  speed.element.append(transport);
+  speed.element.append(transport, field(t.fastModel, fast, t.fastHint), fastField);
   return section('model', connection, speed.element);
 }
 

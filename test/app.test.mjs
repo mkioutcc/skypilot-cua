@@ -915,6 +915,44 @@ test('a minimized app is brought back and used without taking the mouse or the k
   });
 });
 
+test('fast verification model saves the provider choice and checks the settled window read-only', options, async () => {
+  await withPanel(async ({mint,events}) => {
+    await withApp((res,n) => stream(res,n === 1 ? [{click:[mint+130,250]},{done:'Clicked',proof:'Pending'}] :
+      [{done:'Verified',proof:'The panel shows Verified'}]), async ({env,dir,evaluate,bar,capture,requests}) => {
+      const settings = async expression => (await evaluate('settings',expression))[0];
+      const open = async () => {
+        await bar("document.getElementById('settings').click()");
+        await until(async () => await settings(`!!document.querySelector('#fast-model option[value="vision-a"]')`),'verification models');
+      };
+      const saved = value => until(async () => JSON.parse(await readFile(join(dir,'settings.json'),'utf8')).fastModel === value,'saved fast model');
+      await invoke(['app'],env);
+      await open();
+      assert.equal(await settings(`document.querySelector('label[for="fast-model"]').innerText`),'快速驗證模型');
+      assert.equal(await settings(`document.querySelector('#fast-model').selectedOptions[0].text`),'沿用主模型');
+      await settings(`const picker = document.querySelector('#fast-model'); picker.scrollIntoView({block:'center'});
+        picker.value = 'vision-a'; picker.dispatchEvent(new Event('change'))`);
+      await saved('vision-a');
+      await until(async () => await settings("!document.getAnimations().length && !document.querySelector('#toast.on')"),'saved selection');
+      await capture('settings','pr5-fast-model.png');
+      await settings('window.close()').catch(()=>{});
+      await until(async () => !(await evaluate('settings','true')).length,'settings to close');
+      const run = await invoke(['run','--app','SkyPilotFixture','Choose MINT and verify the result'],env);
+      assert.equal(JSON.parse(run.output).kind,'done',run.output);
+      assert.deepEqual(requests.map(r=>r.model),['fixture','vision-a']);
+      assert.equal(events.filter(e=>e.startsWith('click MINT')).length,1);
+      await open();
+      assert.equal(await settings(`document.querySelector('#fast-model').value`),'vision-a');
+      await settings(`const picker = document.querySelector('#fast-model'); picker.lastElementChild.selected = true;
+        picker.dispatchEvent(new Event('change')); const input = document.querySelector('#fast-model-id');
+        input.value = 'local-verifier'; input.dispatchEvent(new Event('change'))`);
+      await saved('local-verifier');
+      assert.equal(await settings(`document.querySelector('#fast-model').value`),'local-verifier');
+      await settings(`picker.selectedIndex = 0; picker.dispatchEvent(new Event('change'))`);
+      await saved('');
+    });
+  });
+});
+
 test('model and effort menus control the actual request, and Fastest preserves the default effort', options, async () => {
   await withApp(res => stream(res, [{ done: 'ok' }]), async ({ env, requests, bar, evaluate, capture, escapePicker }) => {
     const settings = async expression => (await evaluate('settings', expression))[0];

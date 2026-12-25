@@ -1,6 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { execFileSync, spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { createInterface } from 'node:readline';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { withPanel } from './fixture.mjs';
@@ -27,6 +30,60 @@ async function isolated(t) {
   };
   return {home,run,memory};
 }
+
+test('one reply fills two WinForms fields and toggles Preview without borrowing focus',windows,async t => {
+  const {home} = await isolated(t);
+  // Panel.cs exposes the profile and toggles in separate modes. Host its real profile
+  // with one additional checkbox, without changing the shared fixture's other trials.
+  const host = join(home,'Batch.cs'), exe = join(home,'SkyPilotFixture.exe');
+  await writeFile(host, `using System;
+using System.Windows.Forms;
+class Batch {
+  [STAThread] static void Main() {
+    Application.EnableVisualStyles();
+    var trial = (Trial)Activator.CreateInstance(typeof(Trial), true);
+    var box = new CheckBox { Text = "Preview", Left = 75, Top = 210, Width = 180 };
+    box.Click += delegate { Console.WriteLine("preview " + box.Checked); };
+    ((TabControl)trial.Controls[0]).SelectedTab.Controls.Add(box);
+    Application.Run(trial);
+  }
+}`);
+  execFileSync(join(process.env.SystemRoot,'Microsoft.NET','Framework64','v4.0.30319','csc.exe'),
+    ['/nologo','/target:winexe','/main:Batch','/out:'+exe,join(import.meta.dirname,'Panel.cs'),host],{windowsHide:true,stdio:'inherit'});
+  const panel = spawn(exe,['profileVisible'],{windowsHide:true});
+  const lines = createInterface({input:panel.stdout}), events = [];
+  lines.on('line',line => events.push(line));
+  try {
+    await once(lines,'line',{signal:AbortSignal.timeout(10000)});
+    const expected = ['city Taipei','district Beitou','preview True'];
+    const completed = () => events.filter(event => expected.includes(event));
+    await withRouter((res,n,req) => {
+      const ref = label => told(req).split('\n').find(s=>s.startsWith('v') && s.includes(`"${label}"`))?.split(' ')[0];
+      const remaining = [{type:'Taipei',at:{ref:ref('City')}},{type:'Beitou',at:{ref:ref('District')}},
+        {click:{ref:ref('Preview')}}].slice(completed().length);
+      return stream(res,remaining.length ? remaining : [{done:'Profile complete',proof:'Both values and Preview checked'}]);
+    },async (env,requests) => {
+      const result = await invoke(['run','--background','--app','SkyPilotFixture','--max-turns','4',
+        'Enter Taipei for City and Beitou for District, then enable Preview.'],{...env,SKYPILOT_HOME:home});
+      const {kind,metrics,reason} = JSON.parse(result.output);
+      t.diagnostic(`${requests.length} requests, ${metrics.captures} captures, ${metrics.imageBytes} image bytes, ${metrics.elapsedMs} ms`);
+      assert.equal(kind,'done',reason);
+      assert.deepEqual(completed(),expected);
+      assert.equal(metrics.dispatched,3);
+      assert.equal(metrics.foregroundLoans,0);
+      assert.ok(requests.length <= 2);
+      assert.equal(metrics.batchedRefs,2);
+      assert.equal(metrics.verifiedFields,2);
+      assert.equal(metrics.verifiedActions,1,told(requests.at(-1)));
+    });
+  } finally {
+    if (panel.exitCode === null) {
+      const closed = once(panel,'close');
+      panel.kill();
+      await closed;
+    }
+  }
+});
 
 test('a follow-up reuses a verified route on moved tabs, but not for a continuation',windows,async t => {
   const {home,run,memory} = await isolated(t);

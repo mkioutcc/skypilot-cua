@@ -2,9 +2,9 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
 import { AgentError, brief, isGuidance, isInput, parseStep, StepError, type Input, type Point, type Step } from './contract.js';
 import { Computer, computerAction, type ComputerHints } from './computer.js';
-import { modelSocket, think, type Message, type RelayConfig } from './model.js';
+import { modelSocket, RelayError, think, type Message, type RelayConfig } from './model.js';
 import { parseFlow, parseReadback, readNumber, resolveCondition, selected, type Condition, type Readback } from './flow.js';
-import { center, contains, describe, diffControls, fieldPurpose, matchesValue, ground, pixelArea, sanitizeLabel, toggleAt, toggleState, unique, type Control } from './controls.js';
+import { center, contains, describe, diffControls, fieldPurpose, matchesValue, ground, pixelArea, sameControl, sanitizeLabel, toggleAt, toggleState, unique, type Control } from './controls.js';
 import { localIntent, pageHint, queryHint, toggleHint, type Intent } from './intent.js';
 import { windowRequest } from './targets.js';
 import { draftRequest, exactTask, fieldChanged, fieldMatches, sameWindow } from './workflow.js';
@@ -17,7 +17,7 @@ import { Timing } from './timing.js';
 import type { Trace } from './trace.js';
 import { Navigation } from './navigation.js';
 import { staticInstructions, turnDirectives } from './prompt.js';
-import { cell, changedCells, dragEffect, identical, mostlySame, sameEvidence, sameView, type Frame } from './view.js';
+import { cell, changedCells, dragEffect, identical, mostlySame, sameEvidence, sameView, type Frame, type Observation } from './view.js';
 import { AddressBlocked, opensTab } from './address.js';
 import { Progress } from './progress.js';
 import { Changed, NeedsDesktop, Taken, Unsent, followAction, type Phase, type Stage, type Surface, type World } from './world.js';
@@ -44,6 +44,29 @@ function isSelfContainedRequest(goal: string): boolean {
 
 function missingView(text: string) {
   return /(?:看不到|找不到|無法(?:看見|看到|取得|讀取|擷取|找到)|没有看到|无法(?:获取|读取|看到|找到)).{0,16}(?:視窗|窗口|螢幕|屏幕|畫面|画面|截圖|截图)|(?:cannot|can't|could not|unable to|couldn't) (?:see|find|capture|read|locate).{0,36}(?:window|display|screen|screenshot)/iu.test(text);
+}
+
+const submitLabel = /\b(?:send|submit|delete|remove|pay|buy|ok|confirm|save|close|cancel)\b|送出|傳送|刪除|移除|付款|購買|確定|儲存|關閉|取消/iu;
+
+function batchableControl(step: Input, item: Control): boolean {
+  if (item.selectable || item.addressBar) return false;
+  if (step.kind === 'type') return item.role === 'Edit' && fieldPurpose(item) !== 'message' &&
+    !/[\r\n]/u.test(step.text) && matchesValue(item, '');
+  return step.kind === 'click' && !step.hold.length && !step.localEdit && !submitLabel.test(item.label) &&
+    (item.role === 'CheckBox' || item.role === 'RadioButton' || (item.role === 'Button' && !!item.toggle));
+}
+
+function batchMatch(seen: Frame, state: Observation, step: Input, item: Control) {
+  const before = seen.controls, after = state.controls;
+  if (!before || !after || !sameWindow(seen, state) || state.width !== seen.width || state.height !== seen.height ||
+      after.width !== before.width || after.height !== before.height || after.pageUrl !== before.pageUrl ||
+      state.scroll?.y !== seen.scroll?.y) return;
+  // A tab switch can replace the form without changing the HWND or title.
+  const selectedTabs = (items: Control[]) => items.filter(c => c.role === 'TabItem' && c.selected).map(c => c.label);
+  if (!isDeepStrictEqual(selectedTabs(before.items), selectedTabs(after.items))) return;
+  const current = unique(after, item.label, item.role);
+  if (current && sameControl(current, item) && batchableControl(step, current) &&
+      isDeepStrictEqual(center(current.rect), center(item.rect))) return current;
 }
 
 /** One request, from its first words to a checked result. The ledger carries over to follow-ups. */
@@ -80,7 +103,7 @@ export class Session {
     directSteps: 0, flowSteps: 0, verifiedNumbers: 0, readbackMs: 0,
     terminalSubmissions: 0, terminalReady: 0, terminalWaitMs: 0, terminalReadback: '' as '' | 'uia' | 'ocr',
     localCompletions: 0, verifiedFields: 0, conditionWaits: 0, eventWakeups: 0, batchedKeys: 0,
-    verifiedActions: 0, methodHits: 0, methods: {} as Record<string, number>,
+    verifiedActions: 0, batchedRefs: 0, fastModelCalls: 0, methodHits: 0, methods: {} as Record<string, number>,
     learnedRoutes: 0, reusedSteps: 0, verifiedSelections: 0, unexpectedSelections: 0,
     dragsWithLocalChange: 0, unconfirmedDrags: 0, uncertainInputs: 0, strategyChanges: 0,
   };
@@ -348,7 +371,24 @@ export class Session {
     } finally { this.stats.observeMs += Math.round(performance.now() - start); }
   }
 
-  private reply(world: World, frame: Frame, signal: AbortSignal, lifetime: AbortSignal, uiDiff: string, lens?: Lens) {
+  /** A state-only read never authorizes a new pixel target. Rebind the original
+   * control, then let the surface perform its usual last-moment delivery checks. */
+  private async rebind(world: World, seen: Frame, step: Input, item: Control, signal: AbortSignal) {
+    const surface = this.surface(world);
+    try {
+      const fresh = await this.state(world, signal);
+      if (!fresh) return;
+      const current = batchMatch(seen, fresh, step, item);
+      // ego-lite requires a pixel-backed observation for edits and non-toggle clicks.
+      if (!current || !surface.semanticInput || current.toggle) return current;
+      const observed = await this.look(world, signal);
+      if (surface === this.surface(world)) return batchMatch(seen, observed, step, item);
+    } catch {
+      signal.throwIfAborted(); // A failed optional read just ends the batch.
+    }
+  }
+
+  private async *reply(world: World, frame: Frame, signal: AbortSignal, lifetime: AbortSignal, uiDiff: string, verifyOnly: boolean, lens?: Lens) {
     const others = Array.from(world.views.keys()).filter(name => name !== this.active);
     const size = lens ?? frame;
     const native = this.active === '@cua' && this.computer;
@@ -386,9 +426,38 @@ export class Session {
     const view = (uiDiff ? uiDiff + '\n' : '') + now + displays + destination + pinned + (world.note ? `\n[${world.note}]` : '') +
       (this.computer?.context ?? '') + schema + '\n' + directives;
     const talk = this.ledger.buildMessages(this.words.final ? this.words.text : '', this.corrections, [], view);
-    return think(this.model, { instructions: this.rules, cacheKey: this.ledger.id, talk, image: image.data ? image : undefined }, signal,
-      this.timing.record(this.turns, Buffer.byteLength(image.data, 'base64')), this.socket,
-      this.options.execute && world.kind === 'window' && !frame.screen);
+    const request = { instructions: this.rules, cacheKey: this.ledger.id, talk, image: image.data ? image : undefined };
+    const report = this.timing.record(this.turns, Buffer.byteLength(image.data, 'base64'));
+    const fast = verifyOnly && this.model.fastModel?.trim();
+    if (fast && fast !== this.model.model) {
+      // Buffer the entire verdict. No fast-model action, even one following a
+      // seemingly valid done, may enter the executor or the conversation.
+      const check = { ...request, singleAttempt: true, instructions: this.rules +
+        '\nRead-only completion check. Return only one done with visible proof, or ask if uncertain. Never act.' };
+      const deadline = AbortSignal.any([signal, AbortSignal.timeout(10000)]);
+      let verdict: unknown;
+      try {
+        for await (const raw of think({ ...this.model, model: fast }, check, deadline, event => {
+          if (event === 'request') this.stats.fastModelCalls++;
+          report(event);
+        }, this.socket)) {
+          if (verdict || !raw || typeof raw !== 'object' || !('done' in raw) ||
+              Object.keys(raw).some(key => !['done', 'proof', 'evidenceArea'].includes(key))) { verdict = undefined; break; }
+          const step = parseStep(raw, frame);
+          if (step.kind !== 'done' || !step.answer || !step.proof || missingView(step.answer)) break;
+          verdict = raw;
+        }
+      } catch (error) {
+        signal.throwIfAborted();
+        verdict = undefined;
+        if (error instanceof RelayError && (error.status === 400 || error.status === 404)) {
+          this.model = { ...this.model, fastModel: undefined };
+        }
+      }
+      signal.throwIfAborted();
+      if (verdict) { yield verdict; return; }
+    }
+    yield* think(this.model, request, signal, report, this.socket, this.options.execute && world.kind === 'window' && !frame.screen);
   }
 
   /** Repaints are wakeups, never proof. Bound both the number of reads and the
@@ -539,6 +608,7 @@ export class Session {
     const plan: Input[] = [];
     const see = (settle = false) => this.look(world, signal, settle);
     let uiDiff = '';
+    let pendingVerify = false;
     const independent = world.kind === 'window' && this.options.execute && this.words.final && !this.corrections.length &&
       (!this.talk.length || isSelfContainedRequest(this.words.text));
     // A standing instruction can override an exact action. Learned routes are already keyed by instructions.
@@ -633,6 +703,7 @@ export class Session {
       signal.throwIfAborted();
       if (this.corrections.length !== delivered) {
         uiDiff = '';
+        pendingVerify = false;
         inspected.clear();
         recovered = false;
         this.navigation?.cancel(false);
@@ -692,7 +763,9 @@ export class Session {
       if (draftOnly && !continuation) return {kind:'blocked',reason:'未能確認完整草稿，已停止，未送出。'};
       let condition = continuation;
       let expected: Control | undefined;
-      let toggle: Control | undefined;
+      const batch = new Set<Control>();
+      const batchedToggles: Control[] = [];
+      const edits: { item: Control; text: string }[] = [];
       let writing: Control | undefined;
       let draft: { item: Control; field: string; text: string } | undefined;
       let readback: Readback | undefined;
@@ -740,7 +813,8 @@ export class Session {
         if (late && !renewed) stale.abort();
       }) : undefined;
       try {
-        const source = reuse ? [reuse] : continuation ? [{}] : this.reply(world, seen, turn, signal, uiDiff, lens);
+        const source = reuse ? [reuse] : continuation ? [{}] : this.reply(world, seen, turn, signal, uiDiff, pendingVerify, lens);
+        pendingVerify = false;
         uiDiff = '';
         for await (let raw of source) {
           if (!written.length) {
@@ -755,6 +829,11 @@ export class Session {
           // A stroke has its own readback. A later, non-drag operation needs
           // the new view and its own references before it can be planned.
           if (checkpoint && !(raw && typeof raw === 'object' && 'drag' in raw)) { ended = 'drag readback'; break; }
+          if (batch.size && !(raw && typeof raw === 'object' && ('click' in raw || 'type' in raw || 'done' in raw || 'ask' in raw))) {
+            ended = 'look first';
+            fact = 'Earlier steps ran. Remaining steps need a fresh frame.';
+            break;
+          }
           let command = computerAction(raw);
           // Native launches otherwise bypass window reuse and monitor selection.
           if (command && 'cua' in command && command.cua === 'launch_app' && world.destination?.nativeLaunch(command.args)) {
@@ -850,14 +929,26 @@ export class Session {
           }
           const action = reuse ?? (condition ? resolveCondition(condition, seen) : lens ? lens.restore(raw) : raw);
           const resolved = ground(action, seen);
-          if (resolved.item && (acted || plan.length)) throw new StepError('Observe the new frame before another reference.');
           const step = parseStep(resolved.raw, seen);
           const plain = step.kind === 'click' && !step.hold.length;
-          const target = resolved.item ?? (plain ? toggleAt(seen.controls, step.at) : undefined);
-          if (target?.toggle && acted) {
-            ended = 'look first';
-            fact = 'Inspect the new frame before operating the toggle. It and later steps were not sent.';
-            break;
+          let target = resolved.item ?? (plain ? toggleAt(seen.controls, step.at) : undefined);
+          const canBatch = resolved.item && isInput(step) && !seen.screen && !!this.surface(world).readState &&
+            !condition && !reuse && !(raw && typeof raw === 'object' && 'readNumber' in raw) &&
+            batchableControl(step, resolved.item) && unique(seen.controls, resolved.item.label, resolved.item.role) === resolved.item;
+          if ((resolved.item && (acted || plan.length)) || (acted && target?.toggle) || (batch.size && isInput(step))) {
+            if (!canBatch || !resolved.item || !isInput(step) || !acted || assisted || batch.size !== acted ||
+                batch.size >= 6 || batch.has(resolved.item)) {
+              ended = 'look first';
+              fact = 'Earlier steps ran. Remaining steps need a fresh frame.';
+              break;
+            }
+            target = await this.rebind(world, seen, step, resolved.item, turn);
+            turn.throwIfAborted();
+            if (!target) {
+              ended = 'layout changed';
+              fact = 'The view changed after earlier batched steps. Remaining steps were not sent. Inspect this frame.';
+              break;
+            }
           }
           const candidate = editCandidate;
           if (step.kind === 'click' && step.localEdit && (!plain || acted || target || candidate?.frame !== seen || !this.surface(world).assist ||
@@ -906,7 +997,7 @@ export class Session {
               if (/[\r\n]/u.test(step.text)) throw new StepError('A line break could send the message. Enter the draft separately and inspect it first.');
               if (matchesValue(target,'')) draft = {item:target,field:target.label,text:step.text};
             }
-            const useValue = !!writing || (!!draft && text.includes(draft.text) && !!this.surface(world).fill);
+            const useValue = !!writing || (step.kind === 'type' && (!!draft || !!canBatch) && text.includes(step.text) && !!this.surface(world).fill);
             if (world.kind === 'desktop') this.stage.foreground?.(true, channel(step) === 'keyboard');
             try {
               assisted = (await followAction(this.stage, reuse ? 'navigate' : step.kind, () =>
@@ -953,10 +1044,16 @@ export class Session {
               if (local && direct && task) this.stats.directSteps++;
             }
             if (step.kind === 'click' && resolved.item?.selectable && !resolved.item.selected) expected = resolved.item;
-            if (plain && target?.toggle) toggle = target;
+            if (canBatch && resolved.item && target) {
+              if (batch.size) this.stats.batchedRefs++;
+              batch.add(resolved.item);
+              if (step.kind === 'type') edits.push({ item: target, text: step.text });
+            }
+            if (plain && target && (target.toggle || canBatch)) batchedToggles.push(target);
             readback = read;
             if (this.surface(world).changedView) { ended = 'window changed'; break; }
-            if (reuse || condition || readback || expected || toggle ||
+            if (reuse || condition || readback || expected || (batchedToggles.length && !canBatch) ||
+                (resolved.item && ['TabItem', 'TreeItem', 'MenuItem', 'Hyperlink'].includes(resolved.item.role)) ||
                 (step.kind === 'type' && target && fieldPurpose(target) === 'message')) { ended = 'verify control'; break; }
           } else if (step.kind === 'open') {
             if (!this.options.execute) return { kind: 'blocked', reason: `Planning only. The first step is to open ${step.app}.` };
@@ -1098,26 +1195,41 @@ export class Session {
       editCandidate = undefined;
       // An observation neither confirms previous input nor counts as a failed action.
       if (ended === 'zoom') continue;
-      if (toggle && !revision.aborted) {
-        const item = toggle;
-        const state = (f: Frame) => initialView === this.active && sameView(seen, f) && sameWindow(seen, f)
-          ? toggleState(f.controls, item) : undefined;
-        if (state(frame) === item.selected) {
-          frame = await this.until(world, frame, f => state(f) !== item.selected, revision, signal, [50, 110, 220, 420]);
+      if (batchedToggles.length && !revision.aborted) {
+        const state = (f: Frame, item: Control) => {
+          if (initialView !== this.active || !sameView(seen, f) || !sameWindow(seen, f)) return;
+          const current = toggleState(f.controls, item);
+          if (current !== undefined || (item.toggle && batch.size < 2)) return current;
+          const match = unique(f.controls, item.label, item.role);
+          // Windows can include a DWM border in the final tree but not the
+          // cropped snapshot. Allow rounding only for readback, never dispatch.
+          const rounding = seen.controls?.width !== f.controls?.width || seen.controls?.height !== f.controls?.height ? 1 : 0;
+          if (match && sameControl({ ...match, selected: item.selected }, item) &&
+              center(match.rect).every((v, axis) => Math.abs(v - center(item.rect)[axis]!) <= rounding)) return match.selected;
+        };
+        const settled = (f: Frame) => batchedToggles.every(item => item.selected === undefined || state(f, item) !== item.selected);
+        frame = await this.until(world, frame, settled, revision, signal, [50, 110, 220, 420]);
+        for (const [index, item] of batchedToggles.entries()) {
+          const current = item.selected === undefined ? undefined : state(frame, item);
+          if (current !== undefined && !assisted && !revision.aborted) {
+            if (current === item.selected) this.surface(world).unchangedToggle?.(item);
+            this.surface(world).feedback?.(item, current !== item.selected);
+            if (current !== item.selected) this.stats.verifiedActions++;
+          }
+          const result = current === undefined ? 'Click sent once. Toggle state unavailable. Inspect the new view. Do not replay uncertain input.' :
+            current === item.selected ? `Click sent once. The control is still ${current ? 'selected' : 'unselected'}. Check the intended state before choosing another action.` :
+            `Control state verified: now ${current ? 'selected' : 'unselected'}. Check the actual result before reporting completion.`;
+          const prefix = batchedToggles.length > 1 ? `Toggle ${index + 1}: ` : '';
+          fact += (fact ? ' ' : '') + prefix + result;
         }
-        const current = state(frame);
-        if (current !== undefined && !assisted && !revision.aborted) {
-          if (current === item.selected) this.surface(world).unchangedToggle?.(item);
-          this.surface(world).feedback?.(item, current !== item.selected);
-          if (current !== item.selected) this.stats.verifiedActions++;
-        }
-        if (current === undefined) {
-          fact = 'Click sent once. Toggle state unavailable. Inspect the new view. Do not replay uncertain input.';
-        } else if (current === item.selected) {
-          fact = `Click sent once. The control is still ${current ? 'selected' : 'unselected'}. Check the intended state before choosing another action.`;
-        } else {
-          fact = `Control state verified: now ${current ? 'selected' : 'unselected'}. Check the actual result before reporting completion.`;
-        }
+      }
+      if (edits.length && !revision.aborted) {
+        const confirmed = edits.filter(({item, text}) => {
+          const field = unique(frame.controls, item.label, 'Edit');
+          return field && sameWindow(seen, frame) && sameControl(field, item) && matchesValue(field, text);
+        }).length;
+        this.stats.verifiedFields += confirmed;
+        if (confirmed !== edits.length) fact += ' Field write unconfirmed. Inspect the current values before acting.';
       }
       if (changedDrags) this.tell('user', '[Local changes observed for ' + changedDrags + ' drag(s). Inspect the actual result before claiming success.]');
       if (pendingDrag?.alias === this.active) {
@@ -1245,7 +1357,7 @@ export class Session {
       }
       // Append to the next user observation, not the durable action log, even for verified selections.
       const changedView = acted > 0 && !identical(seen.grid, frame.grid);
-      if (changedView) uiDiff = diffControls(seen.controls, frame.controls);
+      if (changedView || ended === 'layout changed') uiDiff = diffControls(seen.controls, frame.controls);
       if (finish?.kind === 'done') {
         if (requested && !acted && !requested.stable(seen,frame)) {
           return {kind:'blocked',reason:'目前讀回的狀態與要求不符，無法確認完成。'};
@@ -1267,6 +1379,7 @@ export class Session {
           if (!this.dispatched && !area) return { kind: 'done', answer: finish.answer, evidence: finish.proof };
           return { kind: 'blocked', reason: 'The view kept changing. Check the result before continuing.' };
         }
+        pendingVerify = acted > 0;
         this.tell('user', '[Check the new image. If it shows the result, write done again with that proof.]');
         continue;
       }
@@ -1285,7 +1398,7 @@ export class Session {
       if (pendingDrag && checkpoint) {
         // Keep the specific local observation, even if unrelated chrome moved.
         this.stats.strategyChanges++;
-      } else if (toggle) {
+      } else if (batchedToggles.length) {
         still = 0;
       } else if (acted && initialView === this.active && sameView(seen, frame) && !changedView) {
         if (!reuse) unconfirmed = steps.filter(isInput).filter(s => !assisted || s.kind === 'type' || (s.kind === 'key' && s.chord.key === 'enter'));
@@ -1299,7 +1412,7 @@ export class Session {
         if (!fact) this.tell('user', `[Sent: ${acted} ${acted === 1 ? 'step' : 'steps'}, and the view changed. The result is not verified yet; do not send them again. Check the new image for errors and the requested result.]`);
       }
       const click = steps.length === 1 && steps[0];
-      if (click && click.kind === 'click' && !click.hold.length && acted && !assisted && !interrupted && !toggle && !readback &&
+      if (click && click.kind === 'click' && !click.hold.length && acted && !assisted && !interrupted && !batchedToggles.length && !readback &&
           !expected && !reuse && initialView === this.active && sameView(seen, frame) && sameWindow(seen, frame) &&
           this.surface(world).assist && pixelArea(seen.controls, click.at) && pixelArea(frame.controls, click.at) &&
           !changedCells(seen.grid, frame.grid, { at: click.at, reach: 2 }, 3)) {
