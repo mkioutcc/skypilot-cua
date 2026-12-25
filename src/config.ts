@@ -59,7 +59,7 @@ async function modelEnvironment(options: ModelOptions): Promise<NodeJS.ProcessEn
     SKYPILOT_API_KEY: apiKey, SKYPILOT_EFFORT: env.SKYPILOT_EFFORT, SKYPILOT_PROVIDER: env.SKYPILOT_PROVIDER };
 }
 
-export async function loadProvider(options: ModelOptions) {
+async function resolveProvider(options: ModelOptions) {
   const env = await modelEnvironment(options);
   const path = options.config ?? env.SKYPILOT_CONFIG;
   const id = options.provider ?? env.SKYPILOT_PROVIDER;
@@ -73,16 +73,25 @@ export async function loadProvider(options: ModelOptions) {
   if (path && settings.apiKeyEnv !== authorizedKey) {
     throw new AgentError('Confirm the provider URL and authorize its key variable with --key-env NAME.');
   }
-  const apiKey = env[settings.apiKeyEnv];
-  if (!apiKey?.trim()) throw new AgentError(`Set ${settings.apiKeyEnv} in the host environment.`);
-  return { url: responsesUrl(settings.baseUrl), model, apiKey, effort: options.effort ?? env.SKYPILOT_EFFORT };
+
+  function credentials() {
+    const apiKey = env[settings.apiKeyEnv];
+    if (!apiKey?.trim()) throw new AgentError(`Set ${settings.apiKeyEnv} in the host environment.`);
+    return { url: responsesUrl(settings.baseUrl), apiKey, effort: options.effort ?? env.SKYPILOT_EFFORT };
+  }
+  return { model, credentials };
+}
+
+// The settings screen can list models before one is selected.
+export async function loadProvider(options: ModelOptions) {
+  const { model, credentials } = await resolveProvider(options);
+  return { ...credentials(), model };
 }
 
 export async function loadModel(options: ModelOptions): Promise<ModelConfig> {
-  const provider = await loadProvider(options);
-  const { model } = provider;
+  const { model, credentials } = await resolveProvider(options);
   if (!model?.trim() || model.length > 180) throw new AgentError('Choose a vision model with --model or SKYPILOT_MODEL.');
-  return { ...provider, model };
+  return { ...credentials(), model };
 }
 
 export function responsesUrl(baseUrl: string) {

@@ -164,7 +164,7 @@ class EgoPage implements Surface {
   async fill(target: Control, value: string, signal: AbortSignal) {
     await this.send({kind:'type', text:value, at:center(target.rect)}, signal,target,true);
   }
-  async perform(step: Input, signal: AbortSignal, _learned?: boolean, target?: Control) {
+  async perform(step: Input, signal: AbortSignal, _checkRoute?: () => void, target?: Control) {
     await this.send(step,signal,target);
   }
   async close() {

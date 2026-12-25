@@ -287,10 +287,70 @@ test('an explicit destination from a different request can use the learned graph
         const result = JSON.parse(proc.output);
         assert.equal(result.kind,phase==='cleared'?'blocked':'done',proc.output);
         assert.equal(requests.length,2);
+        assert.deepEqual(events.slice(1),phase==='cleared'?[]:['tab Overview','tab Details'],proc.output);
         assert.equal(result.metrics.reusedSteps, phase==='navigate'?2:0);
-        assert.deepEqual(events.slice(1),phase==='cleared'?[]:['tab Overview','tab Details']);
       });
     },phase==='learn'?'normal':'moved');
+  }
+});
+
+test('a learned route survives a missing control read but never claims an intermediate tab is the destination', windows, async t => {
+  const home = await mkdtemp(join(tmpdir(),'sky-route-'));
+  const previous = process.env.SKYPILOT_HOME;
+  process.env.SKYPILOT_HOME = home;
+  t.after(async () => {
+    if (previous === undefined) delete process.env.SKYPILOT_HOME;
+    else process.env.SKYPILOT_HOME = previous;
+    await rm(home,{recursive:true,force:true});
+  });
+  assert.equal((await invoke(['memory','on'])).code,0);
+  const { Session } = await import('../dist/session.js');
+  const { Driver } = await import('../dist/cua.js');
+  const { Apps, WindowWorld } = await import('../dist/targets.js');
+
+  // Relearn after clearing. Repeat the original request for the offline case to
+  // exercise automatic reuse as well as explicit, model-requested navigation.
+  for (const mode of ['learn','transient','partial','finish','clear','learn','offline']) {
+    const learn = mode === 'learn';
+    const blocked = mode === 'clear' || mode === 'offline';
+    const goal = learn || mode === 'offline' ? 'Go to Overview then Details' : 'Follow the saved route to Details';
+    const initial = learn ? {flow:[{select:'Overview'},{select:'Details'}]} : {navigate:'Details'};
+    await withPanel(async ({events}) => withRouter((res,n) => stream(res,[n === 1 && mode !== 'offline' ? initial : done]), async env => {
+      // Keep the real window, driver and input path. Interrupt a read after
+      // observing the first tab, or during the final confirmation of Details.
+      const tab = mode === 'finish' ? 'Details' : 'Overview';
+      let observed = false, missed = false, cleared;
+      class IntermittentDriver extends Driver {
+        async call(name, ...args) {
+          const reply = await super.call(name,...args);
+          if (!learn && name === 'get_window_state' && reply.structuredContent?.elements?.some(
+            item => item.role === 'TabItem' && item.label === tab && item.selected)) {
+            if (observed && (!missed || mode === 'offline')) {
+              missed = true;
+              if (mode === 'partial') {
+                const tree = reply.structuredContent;
+                return {...reply,structuredContent:{...tree,elements_complete:false,elements:tree.elements.slice(0,2)}};
+              }
+              if (mode === 'clear') cleared = await invoke(['memory','clear']);
+              throw new Error('Accessibility read timed out');
+            }
+            observed = true;
+          }
+          return reply;
+        }
+      }
+      const driver = new IntermittentDriver();
+      try {
+        const model = async () => ({url:env.SKYPILOT_BASE_URL+'/responses',model:'fixture',apiKey:env.SKYPILOT_API_KEY});
+        const job = new Session({model,execute:true,instructions:'',maxTurns:5,timeoutMs:15000},goal);
+        const result = await job.run(AbortSignal.timeout(20000),signal => WindowWorld.forApps(new Apps(driver),goal,
+          [{app:'SkyPilotFixture'}],{launch:false,auto:false},signal));
+        if (!learn) assert.ok(missed, 'The test must interrupt a real control read');
+        if (mode === 'clear') assert.equal(cleared?.code,0);
+        assert.deepEqual(events.slice(1),blocked ? ['tab Overview'] : ['tab Overview','tab Details'],mode);
+        assert.equal(result.kind,blocked ? 'blocked' : 'done',JSON.stringify(result));
+      } finally { await driver.close(); }
+    }),learn ? 'normal' : 'moved');
   }
 });
 
