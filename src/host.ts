@@ -7,11 +7,8 @@ import { fileURLToPath } from 'node:url';
 import type { ModelConfig } from './config.js';
 import { ask, hold, reachable, reserveInput, type Delegated } from './control.js';
 import { AgentError, type Targets } from './contract.js';
-import { Driver } from './cua.js';
 import { loadPreferences } from './preferences.js';
-import { egoRequest, EgoWorld } from './ego.js';
-import { Session, type Limits } from './session.js';
-import { Apps, WindowWorld } from './targets.js';
+import type { Limits } from './session.js';
 import { openTrace } from './trace.js';
 
 export type Settings = Limits & {
@@ -64,6 +61,10 @@ export async function startApp(executable: string, args: string[] = []) {
 }
 
 async function here(settings: Settings, task: Task, signal: AbortSignal, started: (running: Running) => void) {
+  // Delegated tasks run in Electron and never need a local driver or session.
+  const [{ Driver }, { egoRequest, EgoWorld }, { Session }, { Apps, WindowWorld }] = await Promise.all([
+    import('./cua.js'), import('./ego.js'), import('./session.js'), import('./targets.js'),
+  ]);
   const page = settings.targets ? undefined : egoRequest(task.goal,task.apps);
   const automatic = !page && settings.execute && !settings.targets && !settings.backgroundOnly && !task.backgroundOnly;
   const trace = loadPreferences().log ? openTrace() : undefined;
