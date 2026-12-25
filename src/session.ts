@@ -1202,6 +1202,10 @@ export class Session {
       editCandidate = undefined;
       // An observation neither confirms previous input nor counts as a failed action.
       if (ended === 'zoom') continue;
+      // A repaint can precede its accessibility tree. Refresh a missing control
+      // readback once on the same view, without repeating any input.
+      const confirming = expected || edits.length || batchedToggles.length || (pendingDestination && finish?.kind === 'done');
+      if (confirming && !revision.aborted && !frame.controls && sameView(seen, frame)) frame = await see();
       if (batchedToggles.length && !revision.aborted) {
         const state = (f: Frame, item: Control) => {
           if (initialView !== this.active || !sameView(seen, f) || !sameWindow(seen, f)) return;
@@ -1246,10 +1250,6 @@ export class Session {
           this.tell('user', '[A later observation shows local changes at the previous drag. Inspect the result.]');
         }
       }
-      // A repaint can precede its accessibility tree. Give a missing selection
-      // readback or final confirmation one fresh observation, never another click.
-      const confirming = expected || (pendingDestination && finish?.kind === 'done');
-      if (confirming && !revision.aborted && !frame.controls && sameView(seen, frame)) frame = await see();
       if (revision.aborted || assisted || !final || (condition && !sameWindow(seen, frame))) {
         remaining = [];
         task = undefined;
