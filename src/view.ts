@@ -105,17 +105,19 @@ export function pngGrid(file: Buffer): Grid & { size: Size } {
     else if (type === 'IEND') break;
     at += length + 12;
   }
-  const pixels = pngPixels(parts, width, height, channels);
+  const pixels = pngPixels(parts, width, height, channels, 'grid');
   const columns = Math.ceil(width / cell), rows = Math.ceil(height / cell);
+  const available = width ? pixels.length / (width * channels) : 0;
+  if (available < height && columns * rows > 64 * 1024 * 1024) throw new Error('Unsupported PNG layout.');
   const light = new Uint8Array(columns * rows);
   // Reduce one clipped cell at a time. Round each pixel before averaging
   // so the thresholds used for verification stay exact, including edges.
-  for (let top = 0, index = 0; top < height; top += cell) {
-    const bottom = Math.min(top + cell, height);
+  for (let top = 0, index = 0; top < available; top += cell) {
+    const bottom = Math.min(top + cell, height), endRow = Math.min(bottom, available);
     for (let left = 0; left < width; left += cell) {
       const right = Math.min(left + cell, width);
       let sum = 0;
-      for (let y = top; y < bottom; y++) {
+      for (let y = top; y < endRow; y++) {
         const end = (y * width + right) * channels;
         for (let i = (y * width + left) * channels; i < end; i += channels) {
           sum += channels < 3 ? pixels[i]! : (pixels[i]! * 77 + pixels[i + 1]! * 150 + pixels[i + 2]! * 29) >> 8;

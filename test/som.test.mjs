@@ -30,9 +30,21 @@ test('verification averages clipped cells after filtering and ignores alpha', ()
   const grid = pngGrid(file);
   assert.deepEqual([grid.columns, grid.rows], [2, 2]);
   assert.deepEqual([...grid.light], [63, 72, 135, 144]);
-  // A missing row cannot establish that the bottom edge stayed unchanged.
+  // A missing row contributes zero to the clipped bottom cells.
   file.writeUInt32BE(10, 20);
-  assert.throws(() => pngGrid(file));
+  assert.deepEqual([...pngGrid(file).light], [63, 72, 67, 72]);
+});
+
+test('verification accepts irregular rows that cannot safely be annotated', () => {
+  // A red RGB pixel with an unknown filter, an extra byte, or a missing blue byte.
+  for (const data of [
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nPv/n4EBAAb9Af+l5/yeAAAAAElFTkSuQmCC',
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==',
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAAC0lEQVR4nGP4zwAAAgEBADK6K5IAAAAASUVORK5CYII=',
+  ]) {
+    assert.deepEqual([...pngGrid(Buffer.from(data, 'base64')).light], [76]);
+    assert.equal(decodePng(data), undefined);
+  }
 });
 
 const data = screenshot(1024,768);

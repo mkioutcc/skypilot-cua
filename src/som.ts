@@ -23,7 +23,7 @@ export function decodePng(data: string): Bitmap | undefined {
     if (type === 'IEND') break;
     at += 12 + length;
   }
-  try { return { width, height, channels, pixels: pngPixels(chunks, width, height, channels) }; }
+  try { return { width, height, channels, pixels: pngPixels(chunks, width, height, channels, 'marks') }; }
   catch { return; }
 }
 
