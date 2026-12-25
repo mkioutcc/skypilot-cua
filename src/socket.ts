@@ -48,6 +48,12 @@ export class ResponsesSocket {
   /** Fall back to HTTP only before sending. An interrupted reply must obey the
    * normal stream retry rules instead of silently resubmitting after a click. */
   async request(body: object, signal: AbortSignal) {
+    // A session's eager handshake outlives individual turns. Let a correction
+    // stop waiting without consuming the probe or cancelling the next turn's socket.
+    if (this.connecting && this.socket?.readyState === WebSocket.CONNECTING) {
+      try { await once(this.socket, 'open', { signal }); }
+      catch { signal.throwIfAborted(); } // connect() owns upgrade errors and HTTP fallback.
+    }
     const connection = await this.preconnect(signal);
     this.connecting = undefined;
     signal.throwIfAborted();

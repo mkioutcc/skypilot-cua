@@ -1,5 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { once } from 'node:events';
+import { WebSocketServer } from 'ws';
 import { setTimeout as delay } from 'node:timers/promises';
 import { Session } from '../dist/session.js';
 import { encodePng } from '../dist/som.js';
@@ -9,7 +11,7 @@ import { InputLanguageError } from '../dist/language.js';
 import { Driver, LiveWindow } from '../dist/cua.js';
 import { controls, toggleAt } from '../dist/controls.js';
 import { Changed, NeedsDesktop, Unsent } from '../dist/world.js';
-import { stream, told, withRouter } from './router.mjs';
+import { complete, stream, told, withRouter } from './router.mjs';
 
 /** A view whose content is a number. Every step increases it unless told otherwise. */
 class Fake {
@@ -574,6 +576,46 @@ test('steps run while the model is still writing, and done needs a later look', 
   assert.equal(result.metrics.dispatched, 2);
   assert.match(told(requests[1]), /Check the new image/);
   assert.equal(world.closed, true);
+});
+
+test('a correction refreshes the view during the shared WebSocket handshake and sends only the new request', async t => {
+  const original = process.env.SKYPILOT_TRANSPORT;
+  delete process.env.SKYPILOT_TRANSPORT;
+  t.after(() => { if (original !== undefined) process.env.SKYPILOT_TRANSPORT = original; });
+  const world = new Fake();
+  const surface = world.views.get('screen1');
+  const observe = surface.observe;
+  const refreshed = Promise.withResolvers();
+  let corrected = false, probes = 0;
+  surface.observe = async () => {
+    const frame = await observe();
+    if (!corrected) return frame;
+    refreshed.resolve();
+    return { ...frame, data: 'AQ==' };
+  };
+  const requests = [];
+  const server = new WebSocketServer({ host: '127.0.0.1', port: 0, verifyClient(_info, accept) {
+    if (++probes === 1) {
+      corrected = true;
+      session.steer('check the revised view');
+    }
+    // The upgrade can only finish after the corrected turn starts observing.
+    refreshed.promise.then(() => accept(true));
+  } });
+  t.after(() => server.close());
+  server.on('connection', socket => socket.on('message', data => {
+    requests.push(JSON.parse(data));
+    socket.send(JSON.stringify({ type: 'response.completed', response: complete([{ done: 'ok', proof: 'p' }]) }));
+  }));
+  await once(server, 'listening');
+  const model = async () => ({ url: 'http://127.0.0.1:' + server.address().port + '/responses', model: 'fixture', apiKey: 'fixture' });
+  const session = new Session({ model, execute: true, instructions: '', maxTurns: 3, timeoutMs: 4000 }, 'check the view');
+  const result = await session.run(new AbortController().signal, async () => world);
+  assert.equal(result.kind, 'done', result.reason);
+  assert.equal(probes, 1);
+  assert.equal(requests.length, 1);
+  assert.match(JSON.stringify(requests[0].input), /check the revised view/);
+  assert.equal(requests[0].input.at(-1).content.at(-1).image_url, 'data:image/png;base64,AQ==');
 });
 
 test('a correction while the model writes replaces the rest of the plan', async () => {
