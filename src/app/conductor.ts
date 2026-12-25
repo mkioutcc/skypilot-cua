@@ -1,4 +1,5 @@
 import { shell as system } from 'electron';
+import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { ModelConfig } from '../config.js';
 import { AgentError, StepError, type App, type Mark } from '../contract.js';
@@ -33,7 +34,9 @@ export class Conductor {
   private readonly hand: Hand;
   private readonly eye: LiveEye;
   private readonly body: Omit<Body, 'apps'>;
+  private conversationId = randomUUID();
   private talk: Message[] = [];
+  private finished?: PromiseWithResolvers<void>;
   private session?: Session;
   private spoken?: Session;
   private pendingWords?: NodeJS.Timeout;
@@ -70,6 +73,10 @@ export class Conductor {
     this.body = { eye: this.eye, hand: this.hand, shell: this.shell() };
   }
 
+  get conversation() { return this.conversationId; }
+
+  get needsAttention() { return Boolean(this.hold || this.approve); }
+
   get busy() {
     return Boolean(this.session);
   }
@@ -95,6 +102,10 @@ export class Conductor {
     if (now && !this.ours(now) && !this.lease?.owns(now)) this.userWindow = identify(now);
     const w = this.userWindow;
     return w && belongsTo(w.window_id, w.pid) ? w.window_id : 0;
+  }
+
+  acknowledgeBarClick() {
+    this.lease?.acknowledgeOwnInteraction();
   }
 
   returnFocus() {
@@ -152,7 +163,10 @@ export class Conductor {
     if (hold === this.hold) return;
     this.hold = hold;
     this.trace?.('hold', { state: hold ?? 'released' });
-    if (hold && !this.setup.bar.visible) this.setup.bar.show(false, true);
+    if (hold) {
+      if (!this.setup.bar.visible) this.setup.bar.show(false);
+      this.setup.bar.promote();
+    }
     this.setup.bar.send({ type: 'hold', hold });
     this.feel(this.mood);
   }
@@ -167,13 +181,15 @@ export class Conductor {
     this.setup.overlay.erase();
   }
 
-  private stage(): Stage {
+  private stage(conversation: string): Stage {
     const { bar, overlay } = this.setup;
     return {
       activity: name => {
         const start = performance.now();
         bar.send({ type: 'activity', name });
-        return returned => bar.send({ type: 'activity', name, returned, ms: Math.round(performance.now() - start) });
+        return returned => {
+          if (conversation === this.conversation) bar.send({ type: 'activity', name, returned, ms: Math.round(performance.now() - start) });
+        };
       },
       view: (target, screen) => {
         this.target = target;
@@ -197,6 +213,7 @@ export class Conductor {
         this.feel(phase === 'acting' || phase === 'listening' || phase === 'reviewing' ? phase : phase === 'paused' ? 'paused' : 'thinking');
       },
       show: (step, frame) => {
+        if (conversation !== this.conversation) return;
         if (step.kind === 'say') bar.send({ type: 'say', kind: 'reply', text: step.text });
         else if (step.kind === 'clear') overlay.erase();
         else if (step.kind === 'style') this.setup.restyle(step);
@@ -209,6 +226,7 @@ export class Conductor {
         const ms = 4000;
         const approved = new Promise<void>(resolve => { this.approve = resolve; });
         if (!bar.visible) bar.show(false);
+        bar.promote();
         bar.send({ type: 'review', text, ms });
         try {
           await Promise.race([approved, delay(ms, undefined, { signal })]);
@@ -279,6 +297,7 @@ export class Conductor {
   }
 
   private async run(request: Request, talk: Message[], gone: AbortSignal): Promise<Result> {
+    const conversation = this.conversation;
     const page = request.speaking ? undefined : egoRequest(request.goal,request.apps);
     const { instructions, pace, log } = this.setup.preferences();
     const trace = this.trace = log ? openTrace() : undefined;
@@ -293,8 +312,10 @@ export class Conductor {
     const session = new Session(
       { trace, model: this.setup.model, execute: !request.plan, instructions, maxTurns: request.maxTurns, timeoutMs: request.timeoutMs,
         computer: page || request.plan || request.backgroundOnly ? undefined : {apps:request.apps, foreground:request.foreground, lease} }, page?.goal ?? request.goal,
-      { stage: this.stage(), talk, speaking: request.speaking });
+      { stage: this.stage(conversation), talk, speaking: request.speaking });
     this.session = session;
+    this.finished = Promise.withResolvers<void>();
+    this.feel('thinking');
     if (request.speaking) this.spoken = session;
     const watch = this.watchEscape();
     const track = setInterval(() => {
@@ -323,9 +344,15 @@ export class Conductor {
       unlock?.();
       // The bar keeps the keyboard if the user is in it. Leaving it leads back to where they started.
       if (home && this.ours(foreground())) this.userWindow = identify(home);
-      if (request.from === undefined && this.target) this.last = { target: this.target, user: this.lastUserWindow() };
+      // A reset may already have put the next request in the pill while this task drained.
+      if (conversation === this.conversation) {
+        if (request.from === undefined && this.target) this.last = { target: this.target, user: this.lastUserWindow() };
+        this.setup.bar.promote();
+      }
       this.target = this.location = undefined;
       this.feel('idle');
+      this.finished.resolve();
+      this.finished = undefined;
     }
   }
 
@@ -339,29 +366,32 @@ export class Conductor {
 
   /** Words from the user: a new request, or a correction while something is running. */
   async request(goal: string, speaking = false) {
+    const conversation = this.conversation;
     if (this.session) {
       try {
         this.session.steer(goal);
         this.lease?.heard();
       } catch {
         // The task ended in this very moment. The words then start a new one.
-        await delay(100);
-        if (!this.session) await this.request(goal, speaking);
+        await this.finished?.promise;
+        if (conversation === this.conversation) await this.request(goal, speaking);
       }
       return;
     }
     const foreground = this.nextForeground ?? !this.setup.preferences().background;
     this.nextForeground = undefined;
-    this.report(await this.run({ goal, speaking, foreground }, this.talk, new AbortController().signal));
+    const result = await this.run({ goal, speaking, foreground }, this.talk, new AbortController().signal);
+    if (conversation === this.conversation) this.report(result);
   }
 
   /** A task from a coding agent. It has its own conversation, on the same desktop. */
   async delegate({ goal, apps, foreground: visible, backgroundOnly, plan, from, maxTurns, timeoutMs }: Delegated, gone: AbortSignal): Promise<Result | { kind: 'busy'; reason: string }> {
     if (this.session) return { kind: 'busy', reason: 'SkyPilot is working on another task. Try again when it has finished.' };
     const { bar } = this.setup;
-    if (!bar.visible) bar.show(false, true);
+    const conversation = this.conversation;
+    if (!bar.visible) bar.show(false, 'compact', true);
     const result = await this.run({ goal, apps, foreground: visible, backgroundOnly, plan, from, maxTurns, timeoutMs }, [], gone);
-    this.report(result);
+    if (conversation === this.conversation) this.report(result);
     return result;
   }
 
@@ -411,8 +441,15 @@ export class Conductor {
     return setInterval(() => notice(device.escapeDown(), this.hand.escaping), 20);
   }
 
-  forget() {
+  reset() {
+    this.stop();
     this.talk = [];
+    this.last = undefined;
+    this.nextForeground = undefined;
+    this.conversationId = randomUUID();
+    this.setup.overlay.erase();
+    this.setup.bar.promote();
+    this.setup.bar.send({ type: 'reset' });
   }
 
   async close() {

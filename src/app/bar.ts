@@ -1,5 +1,5 @@
 import { find } from './bridge.js';
-import type { Look, Microphone, Mood, ToBar } from './messages.js';
+import type { BarMode, Look, Microphone, Mood, ToBar } from './messages.js';
 import { explain, fill, texts } from './text.js';
 
 const card = find('card', HTMLElement);
@@ -10,6 +10,8 @@ const micButton = find('mic', HTMLButtonElement);
 const go = find('go', HTMLButtonElement);
 const mode = find('mode', HTMLButtonElement);
 const target = find('target', HTMLElement);
+const newChat = find('new-chat', HTMLButtonElement);
+const pillLabel = find('pill-label', HTMLElement);
 const pin = find('pin', HTMLButtonElement);
 const lines = find('lines', HTMLOListElement);
 const log = find('activity', HTMLDetailsElement);
@@ -25,7 +27,8 @@ let mood: Mood = 'idle';
 let microphone = '';
 let sound: { stop(): void } | undefined;
 let live: HTMLLIElement | undefined;
-let compact = true;
+const compact = () => card.classList.contains('compact');
+const pill = () => card.classList.contains('pill');
 let generation = 0;
 let autoHide = true;
 let defaultForeground = false;
@@ -53,6 +56,7 @@ function record({ name, ms, returned }: Extract<ToBar, { type: 'activity' }>) {
   if (!row.isConnected) steps.append(row);
   if (steps.childElementCount > 50) steps.firstElementChild?.remove();
   find('latest', HTMLElement).textContent = `${name} · ${text[state]}`;
+  if (pill()) showPill();
   if (follow) steps.scrollTop = steps.scrollHeight;
 }
 log.addEventListener('toggle', () => { if (log.open) steps.scrollTop = steps.scrollHeight; });
@@ -95,7 +99,7 @@ function line(kind: string, words: string) {
   item.className = kind;
   item.textContent = words;
   lines.append(item);
-  if (!(compact && kind === 'you' && caller)) peek(kind);
+  if (!(compact() && kind === 'you' && caller)) peek(kind);
   lines.scrollTop = lines.scrollHeight;
   activity();
   return item;
@@ -104,25 +108,32 @@ function line(kind: string, words: string) {
 /** Pinned bars fade the reply independently. In standby mode the whole panel leaves together. */
 function peek(kind = '') {
   clearTimeout(fading);
-  open('feed', !compact || Boolean(kind));
-  if (compact && !autoHide && kind && kind !== 'question' && kind !== 'problem' && kind !== 'you live') fading = setTimeout(fade, 7000, performance.now() + 20000);
+  open('feed', !pill() && (!compact() || Boolean(kind)));
+  if (compact() && !autoHide && kind && kind !== 'question' && kind !== 'problem' && kind !== 'you live') fading = setTimeout(fade, 7000, performance.now() + 20000);
 }
 /** Waits while the pointer rests on the text, but not forever: Windows may never report that it left. */
 function fade(latest: number) {
-  if (!compact) return;
+  if (!compact()) return;
   if (card.matches(':hover') && performance.now() < latest) fading = setTimeout(fade, 1500, latest);
   else open('feed', false);
 }
 
-function shape(next: boolean) {
-  compact = next;
-  card.classList.toggle('compact', compact);
-  peek();
-  if (!compact) {
+function shape(next: BarMode) {
+  const wasCompact = compact();
+  card.classList.toggle('compact', next === 'compact');
+  card.classList.toggle('pill', next === 'pill');
+  if (!wasCompact || !compact()) peek();
+  if (next === 'expanded') {
     open('feed', lines.childElementCount > 0);
     lines.lastElementChild?.scrollIntoView({ block: 'end' });
   }
   showMood();
+}
+
+function showPill() {
+  const detail = steps.lastElementChild?.querySelector('code')?.textContent || (activeForeground ? text.front : text.back);
+  const summary = `${text[mood]} · ${detail}`;
+  if (pillLabel.textContent !== summary) pillLabel.textContent = pillLabel.title = summary;
 }
 
 function showMood() {
@@ -136,14 +147,15 @@ function showMood() {
   open('status', mood !== 'reviewing' && (busy || Boolean(sound)));
   // The narrow row has space for a few words only.
   const brief = busy ? text[mood].split(/[，.]/)[0] ?? '' : sound ? text.listening : text.idle;
-  input.placeholder = compact ? (caller && caller.length <= 8 ? caller + ' · ' : '') + brief : busy ? text.placeholderBusy : text.placeholder;
+  input.placeholder = compact() ? (caller && caller.length <= 8 ? caller + ' · ' : '') + brief : busy ? text.placeholderBusy : text.placeholder;
   showMode();
+  if (pill()) showPill();
   arm();
   activity();
 }
 
 function arm() {
-  const written = Boolean(input.value.trim());
+  const written = !pill() && Boolean(input.value.trim());
   go.classList.toggle('armed', written);
   go.disabled = !written && !busy;
   label(go, !written && busy ? text.stop : text.send);
@@ -165,6 +177,7 @@ function hello(message: Extract<ToBar, { type: 'hello' }>) {
   pin.setAttribute('aria-pressed', String(!autoHide));
   label(pin, autoHide ? text.pin : text.unpin);
   label(orb, text.move);
+  label(newChat, text.newChat);
   label(find('settings', HTMLButtonElement), text.settings);
   find('activity-label', HTMLElement).textContent = text.activity;
   log.title = text.activityHint;
@@ -237,7 +250,7 @@ async function showMic(mic: Microphone) {
   if (mic.state === 'downloading' || mic.state === 'starting') {
     open('status', true);
     find('mood', HTMLElement).textContent = mic.state === 'starting' ? text.starting : fill(text.downloading, { share: Math.floor(mic.share * 100) });
-    if (compact) input.placeholder = find('mood', HTMLElement).textContent;
+    if (compact()) input.placeholder = find('mood', HTMLElement).textContent;
   }
 }
 
@@ -260,6 +273,20 @@ function showReview(words: string, ms: number) {
 sky.on((message: ToBar) => {
   switch (message.type) {
     case 'hello': return hello(message);
+    case 'reset':
+      clearTimeout(fading);
+      lines.replaceChildren();
+      open('feed', false);
+      steps.replaceChildren();
+      find('latest', HTMLElement).textContent = '';
+      log.hidden = true;
+      log.open = false;
+      live = undefined;
+      nextForeground = undefined;
+      input.value = '';
+      showMood();
+      if (generation && !pill()) input.focus();
+      return;
     case 'activity': return record(message);
     case 'mood':
       if (!busy && message.busy) {
@@ -268,7 +295,7 @@ sky.on((message: ToBar) => {
         caller = message.from ?? '';
         if (caller && message.task) line('you', message.task);
         else nextForeground = undefined;
-        if (compact) peek();
+        if (compact()) peek();
       }
       ({ mood, busy } = message);
       {
@@ -301,7 +328,7 @@ sky.on((message: ToBar) => {
     case 'hidden':
       clearTimeout(idle);
       generation = 0;
-      nextForeground = undefined;
+      if (!message.suspended) nextForeground = undefined;
       through = true;
       input.blur();
       return;
@@ -309,7 +336,7 @@ sky.on((message: ToBar) => {
       if (!generation) card.classList.add('arriving');
       generation = message.generation;
       card.dataset.corner = message.corner;
-      shape(message.compact);
+      shape(message.mode);
       if (message.focus) input.focus();
   }
 });
@@ -327,7 +354,7 @@ mode.addEventListener('click', () => {
 
 form.addEventListener('submit', event => {
   event.preventDefault();
-  const words = input.value.trim();
+  const words = pill() ? '' : input.value.trim();
   if (!words) {
     if (busy) sky.send({ type: 'stop' });
     return;
@@ -346,23 +373,28 @@ input.addEventListener('keydown', event => {
     form.requestSubmit();
   } else if (event.key === 'Escape' && !busy) {
     if (input.value) input.value = '';
-    else if (compact) sky.send({ type: 'leave' });
-    else sky.send({ type: 'fold', compact: true });
+    else if (compact()) sky.send({ type: 'leave' });
+    else sky.send({ type: 'fold' });
     arm();
     activity();
   }
 });
 addEventListener('keydown', event => {
-  if (event.key.toLowerCase() === 'd' && (event.ctrlKey || event.metaKey) && !event.isComposing) {
+  if (event.isComposing || event.keyCode === 229 || !(event.ctrlKey || event.metaKey)) return;
+  if (event.key.toLowerCase() === 'n' && !event.altKey && !event.shiftKey) {
+    event.preventDefault();
+    if (!event.repeat) newChat.click();
+  } else if (event.key.toLowerCase() === 'd') {
     event.preventDefault();
     micButton.click();
   }
 });
 micButton.addEventListener('click', () => sky.send({ type: 'mic', on: micState === 'off' || micState === 'failed' }));
 find('settings', HTMLElement).addEventListener('click', () => sky.send({ type: 'settings' }));
-find('hide', HTMLElement).addEventListener('click', () => sky.send({ type: 'fold', compact: true }));
-unfold.addEventListener('click', () => sky.send({ type: 'fold', compact: false }));
-lines.addEventListener('click', () => { if (compact && !getSelection()?.toString()) sky.send({ type: 'fold', compact: false }); });
+newChat.addEventListener('click', () => sky.send({ type: 'new-chat' }));
+find('hide', HTMLElement).addEventListener('click', () => sky.send({ type: 'fold' }));
+unfold.addEventListener('click', () => sky.send({ type: 'unfold' }));
+lines.addEventListener('click', () => { if (compact() && !getSelection()?.toString()) unfold.click(); });
 clear.addEventListener('click', () => sky.send({ type: 'clear' }));
 holdGo.addEventListener('click', () => sky.send({ type: 'proceed' }));
 find('review-cancel', HTMLElement).addEventListener('click', () => sky.send({ type: 'review', go: false }));

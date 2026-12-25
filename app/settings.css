@@ -94,7 +94,6 @@ fieldset + small, .switch + small { margin-top: -8px; }
 .model-speed { grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr); gap: 18px; }
 .model-speed select { min-height: 42px; }
 #effort-note { white-space: pre-line; }
-body:has(#model:not([hidden])) #toast { bottom: auto; top: 20px; }
 .model-speed select:disabled { color: var(--soft); cursor: default; }
 @supports (appearance: base-select) {
   #model select, #model select::picker(select) { appearance: base-select; }

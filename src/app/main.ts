@@ -34,8 +34,7 @@ process.on('uncaughtException', log);
 process.on('unhandledRejection', log);
 
 const fromBar = z.discriminatedUnion('type', [
-  z.object({ type: z.enum(['ready', 'stop', 'leave', 'settings', 'clear', 'proceed']) }),
-  z.object({ type: z.literal('fold'), compact: z.boolean() }),
+  z.object({ type: z.enum(['ready', 'stop', 'leave', 'settings', 'clear', 'proceed', 'fold', 'unfold', 'new-chat']) }),
   z.object({ type: z.literal('submit'), text: z.string().trim().min(1).max(8000) }),
   z.object({ type: z.literal('review'), go: z.boolean() }),
   z.object({ type: z.literal('mic'), on: z.boolean() }),
@@ -91,17 +90,21 @@ async function begin(background: boolean) {
     words: (words, final) => conductor.hear(words, final),
   });
 
-  const show = () => {
+  const show = (force = false) => {
     conductor.lastUserWindow();
     if (preferences.hidden) update({ hidden: false });
-    bar.show(true, false);
+    bar.show(true, 'expanded', force);
   };
   /** Gives the keyboard back to the app the user came from. Work and microphone go on. */
-  const fold = () => {
-    bar.show(false, true);
+  const leave = () => {
+    conductor.acknowledgeBarClick();
     conductor.returnFocus();
   };
-  const toggle = () => bar.visible && !bar.compact && bar.window.isFocused() ? fold() : show();
+  const fold = () => {
+    bar.show(false, conductor.busy && !conductor.needsAttention ? 'pill' : 'compact');
+    leave();
+  };
+  const toggle = () => bar.visible && !bar.compact && bar.window.isFocused() ? fold() : show(true);
   const remove = () => {
     update({ hidden: true });
     voice.stop();
@@ -129,10 +132,15 @@ async function begin(background: boolean) {
   }
 
   const openSettings = () => {
+    bar.suspendForSettings(true);
     if (settings && !settings.isDestroyed()) return settings.focus();
     settings = new BrowserWindow({
       width: 800, height: 704, minWidth: 460, minHeight: 480, title: `SkyPilot ${text.settings}`, icon: asset('icon.png'), show: false, backgroundColor: '#101722',
       webPreferences: { preload: fileURLToPath(new URL('preload.cjs', import.meta.url)), sandbox: true },
+    });
+    settings.once('closed', () => {
+      settings = undefined;
+      if (!quitting) bar.suspendForSettings(false);
     });
     settings.once('ready-to-show', () => settings?.show());
     void settings.loadFile(page('settings'));
@@ -197,13 +205,17 @@ async function begin(background: boolean) {
         case 'ready': bar.loaded(); break;
         case 'submit':
           if (!preferences.welcomed) update({ welcomed: true });
+          bar.show(false, conductor.needsAttention ? 'compact' : 'pill');
+          leave();
           void conductor.request(message.text).catch(log);
           break;
         case 'stop': conductor.stop(); break;
-        case 'fold': if (message.compact) fold(); else show(); break;
-        case 'leave': conductor.returnFocus(); break;
+        case 'fold': fold(); break;
+        case 'unfold': conductor.acknowledgeBarClick(); show(); break;
+        case 'leave': leave(); break;
+        case 'new-chat': conductor.reset(); break;
         case 'settings': openSettings(); break;
-        case 'clear': overlay.erase(); break;
+        case 'clear': conductor.acknowledgeBarClick(); overlay.erase(); break;
         case 'proceed': conductor.proceed(); break;
         case 'review': conductor.answerReview(message.go); break;
         case 'mic': if (message.on) void voice.start().catch(log); else voice.stop(); break;
@@ -216,6 +228,7 @@ async function begin(background: boolean) {
           }
           break;
         case 'pin':
+          conductor.acknowledgeBarClick();
           update({ autoHide: !message.pinned, hidden: false });
           hello();
           break;
@@ -250,9 +263,9 @@ async function begin(background: boolean) {
   });
   const tray = new Tray(nativeImage.createFromPath(asset('tray.png')));
   tray.setToolTip('SkyPilot');
-  tray.on('click', show);
+  tray.on('click', () => show());
   tray.setContextMenu(Menu.buildFromTemplate([
-    { label: text.open, click: show }, { label: text.settings, click: openSettings }, { type: 'separator' },
+    { label: text.open, click: () => show() }, { label: text.settings, click: openSettings }, { type: 'separator' },
     { label: text.stop, click: () => conductor.stop() }, { label: text.clear, click: () => overlay.erase() }, { label: text.remove, click: remove }, { type: 'separator' },
     { label: text.quit, click: () => app.quit() },
   ]));
@@ -282,7 +295,7 @@ async function begin(background: boolean) {
   const link = join(app.getPath('appData'), 'Microsoft/Windows/Start Menu/Programs/SkyPilot.lnk');
   if (!process.env.SKYPILOT_HOME) shell.writeShortcutLink(link, 'create', { target: process.execPath, args: `"${main}"`, icon: asset('icon.ico'), iconIndex: 0, appUserModelId: 'cc.mkiout.skypilot', description: 'SkyPilot' });
   if (!background) show();
-  else if (!preferences.hidden && !preferences.autoHide) bar.show(false, true);
+  else if (!preferences.hidden && !preferences.autoHide) bar.show(false, 'compact');
 }
 
 const background = process.argv.includes('--background');

@@ -3,6 +3,7 @@ import type { Hold } from '../lease.js';
 import type { Preferences } from '../preferences.js';
 
 export type Look = { background: string; text: string };
+export type BarMode = 'expanded' | 'compact' | 'pill' | 'hidden';
 export type Mood = 'idle' | 'listening' | 'thinking' | 'acting' | 'paused' | 'reviewing' | 'typing' | 'pointing' | 'waiting' | 'taken';
 export type Microphone = { state: 'off' } | { state: 'starting' } | { state: 'on' } | { state: 'downloading'; share: number } | { state: 'failed'; reason: 'denied' | 'missing' | 'download' | 'engine' };
 
@@ -19,15 +20,15 @@ export type ToBar =
   | { type: 'mic'; mic: Microphone }
   | { type: 'marks'; count: number }
   | { type: 'look'; look: Look }
-  /** compact keeps only the input row, which stays above every app. */
-  | { type: 'shown'; focus: boolean; compact: boolean; corner: Preferences['corner']; generation: number }
-  | { type: 'hidden' }
+  | { type: 'shown'; focus: boolean; mode: BarMode; corner: Preferences['corner']; generation: number }
+  | { type: 'hidden'; suspended: boolean }
+  | { type: 'reset' }
   | { type: 'toggle-mic' };
 
 export type FromBar =
   | { type: 'ready' }
   | { type: 'submit'; text: string }
-  | { type: 'stop' } | { type: 'fold'; compact: boolean } | { type: 'leave' } | { type: 'settings' } | { type: 'clear' }
+  | { type: 'stop' } | { type: 'fold' } | { type: 'unfold' } | { type: 'new-chat' } | { type: 'leave' } | { type: 'settings' } | { type: 'clear' }
   | { type: 'proceed' }
   | { type: 'review'; go: boolean }
   | { type: 'mic'; on: boolean }

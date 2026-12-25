@@ -4,7 +4,7 @@ import type { Mark, Point, Rect } from '../contract.js';
 import type { Frame } from '../view.js';
 import type { Preferences } from '../preferences.js';
 import { page, physicalArea } from './eye.js';
-import type { Drawn, Look, ToBar, ToOverlay } from './messages.js';
+import type { BarMode, Drawn, Look, ToBar, ToOverlay } from './messages.js';
 
 const webPreferences = { preload: fileURLToPath(new URL('preload.cjs', import.meta.url)), backgroundThrottling: false, sandbox: true };
 const quiet = { frame: false, transparent: true, resizable: false, maximizable: false, minimizable: false, fullscreenable: false, skipTaskbar: true, hasShadow: false, show: false, thickFrame: false } as const;
@@ -18,6 +18,8 @@ function private_(window: BrowserWindow) {
   return window;
 }
 
+type VisibleMode = Exclude<BarMode, 'hidden'>;
+
 export class Bar {
   readonly window: BrowserWindow;
   static readonly size = { width: 480, height: 460 };
@@ -27,7 +29,11 @@ export class Bar {
   private ready = false;
   private readonly queue: ToBar[] = [];
   corner: Preferences['corner'];
-  compact = true;
+  private mode: BarMode = 'hidden';
+  private suspended = false;
+  private prior?: VisibleMode;
+
+  get compact() { return this.mode === 'compact' || this.mode === 'pill'; }
 
   constructor(corner: Preferences['corner'], private readonly moved: (corner: Preferences['corner']) => void) {
     this.corner = corner;
@@ -53,9 +59,30 @@ export class Bar {
     return { x: Math.round(x + (corner === 'left' ? 0 : corner === 'right' ? free : free / 2)), y };
   }
 
-  /** Without a wish for compact it keeps its current form. */
-  show(focus: boolean, compact = this.compact) {
-    this.compact = compact;
+  suspendForSettings(open: boolean) {
+    if (open === this.suspended) return;
+    this.suspended = open;
+    if (open) {
+      if (this.mode !== 'hidden') {
+        this.prior = this.mode;
+        this.hideWindow();
+      }
+    } else if (this.prior) this.show(false, this.prior);
+  }
+
+  /** A prompt or a completed task needs more room than the status pill. */
+  promote() {
+    if (this.mode === 'pill' || this.prior === 'pill') this.show(false, 'compact');
+  }
+
+  show(focus: boolean, mode: VisibleMode = this.prior ?? 'compact', force = false) {
+    if (this.suspended && !force) {
+      if (this.prior) this.prior = mode;
+      return;
+    }
+    this.suspended = false;
+    this.prior = undefined;
+    this.mode = mode;
     // Called by the user, it comes to the screen they are on.
     if (focus || !this.window.isVisible()) {
       const display = screen.getDisplayNearestPoint(screen.getCursorScreenPoint());
@@ -71,14 +98,21 @@ export class Bar {
   }
 
   private tell(focus: boolean) {
-    this.send({ type: 'shown', focus, compact: this.compact, corner: this.corner, generation: ++this.generation });
+    this.send({ type: 'shown', focus, mode: this.mode, corner: this.corner, generation: ++this.generation });
   }
 
   hide() {
+    this.prior = undefined;
+    this.hideWindow();
+  }
+
+  private hideWindow() {
+    this.mode = 'hidden';
+    this.generation++;
     this.through = true;
     this.window.setIgnoreMouseEvents(true);
     this.window.hide();
-    this.send({ type: 'hidden' });
+    this.send({ type: 'hidden', suspended: this.suspended });
   }
 
   get visible() {
@@ -118,7 +152,7 @@ export class Bar {
     this.corner = corner ?? (share < 0.34 ? 'left' : share > 0.66 ? 'right' : 'center');
     this.moved(this.corner);
     this.window.setBounds({ ...this.home(this.corner, display), ...Bar.size });
-    this.tell(false);
+    if (this.mode !== 'hidden') this.tell(false);
   }
 }
 

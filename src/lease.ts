@@ -188,6 +188,12 @@ export class Lease {
     this.proceed?.();
   }
 
+  /** Clicking SkyPilot's own UI must never be mistaken for the user taking over the target app. */
+  acknowledgeOwnInteraction() {
+    if (!this.held || this.paused) return;
+    this.hand.own();
+  }
+
   /** New words for SkyPilot also hand control back. A fresh look follows them anyway. */
   heard() {
     this.resume();

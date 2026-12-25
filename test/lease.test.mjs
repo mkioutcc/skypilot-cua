@@ -191,6 +191,37 @@ test('the first switch waits for a busy user, however long, and "start now" skip
   assert.equal(d.front, mail, 'The bar is not where the user came from.');
 });
 
+test('a bar click followed by a focus return is not a takeover, even at the next step', async () => {
+  const d = desktop();
+  await d.step();
+  await delay(80);
+  d.user.press(bar);
+  d.lease.watch();
+  d.lease.acknowledgeOwnInteraction();
+  d.front = remote;
+  d.lease.watch();
+  assert.equal(d.shown.at(-1), 'holding');
+  assert.equal(await d.step(), 'typed');
+  assert.ok(!d.shown.includes('taken'));
+  d.lease.end();
+});
+
+test('a real press in another window after a bar click still needs Continue', async () => {
+  const d = desktop();
+  await d.step();
+  d.user.press(bar);
+  d.lease.acknowledgeOwnInteraction();
+  d.front = remote;
+  await delay(80);
+  d.user.press(mail);
+  d.lease.watch();
+  assert.equal(d.shown.at(-1), 'taken');
+  d.user.press(bar);
+  d.lease.acknowledgeOwnInteraction();
+  assert.equal(d.lease.target, 0, 'A bar click does not resume a paused task.');
+  d.lease.end();
+});
+
 test('a key press pauses the task until Continue; the step is then dropped for a fresh look', async () => {
   const d = desktop();
   await d.step();

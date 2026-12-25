@@ -149,6 +149,131 @@ const watchBar = `window.moods=[]; new MutationObserver(() => window.moods.push(
   window.holds=[]; new MutationObserver(() => window.holds.push(document.querySelector('#hold').classList.contains('open') ? document.querySelector('#hold').dataset.hold : ''))
   .observe(document.querySelector('#hold'),{attributes:true})`;
 
+const submit = words => `(() => {
+  const i = document.getElementById('input');
+  i.value = ${JSON.stringify(words)};
+  i.dispatchEvent(new Event('input'));
+  document.getElementById('form').requestSubmit();
+})()`;
+
+test('submission gives focus back and shows a pill; real bar clicks do not interrupt a foreground hold', options, async () => {
+  const { device, windowAt, windowRect, belongsTo } = await import('../dist/win32.js');
+  const { default: koffi } = await import('koffi');
+  const find = koffi.load('user32.dll').func('intptr_t FindWindowExW(intptr_t, intptr_t, str16, str16)');
+  await keepingFocus(async ({ foreground, raise }) => withPanel(async ({ pid, events }) => {
+    const start = Promise.withResolvers(), finish = Promise.withResolvers();
+    await withApp(async (res, n) => {
+      // Losing focus can invalidate the observed frame and prompt another observation.
+      await (n === 1 ? start : finish).promise;
+      if (!res.destroyed) await stream(res, [n === 1 ? { key: 'ctrl+shift+f8' } : { done: '操作完成', proof: 'Shortcut received' }]);
+    }, async ({ env, bar, capture, requests }) => {
+      const own = (pid, title) => {
+        for (let w = 0; (w = find(0, w, null, title));) if (belongsTo(w, pid)) return w;
+      };
+      const before = own(pid, 'SkyPilot | disposable test panel');
+      assert.ok(before && raise(before));
+      await invoke(['app'], env);
+      const hwnd = own(env.pid, 'SkyPilot');
+      assert.ok(hwnd && raise(hwnd), 'Focus the test bar even if Windows denied activation at startup.');
+      await bar(watchBar);
+      await until(async () => bar(`document.querySelector('#new-chat').checkVisibility() && !document.getAnimations().length`), 'the expanded toolbar');
+      await capture('bar', 'pr1-expanded.png');
+      await bar(submit('在 SkyPilotFixture 使用快捷鍵'));
+      await until(async () => requests.length && await bar(`document.querySelector('#card.pill[data-busy=true]')?.offsetWidth === 248`), 'the working pill');
+      assert.equal(foreground(), before);
+      assert.equal(await bar(`document.querySelector('#card').offsetHeight`), 42);
+      assert.equal(await bar(`['orb','pill-label','unfold','go'].every(id => document.getElementById(id).checkVisibility()) && document.querySelector('#go .halt').checkVisibility()`), true);
+      assert.match(await bar(`document.querySelector('#pill-label').innerText`), /正在看畫面/);
+      await capture('bar', 'pr1-pill.png');
+      start.resolve();
+      await until(async () => requests.length >= 2 && await bar(`document.querySelector('#card.compact #hold.open')?.dataset.hold === 'holding'`), 'the promoted hold banner');
+      const target = foreground();
+      assert.ok(belongsTo(target, pid));
+      // DOM click() alone never reaches GetAsyncKeyState. Only click a confirmed bar hit.
+      const click = async id => {
+        const [x, y] = await bar(`(async () => {
+          await Promise.allSettled(document.getAnimations().filter(a => a instanceof CSSTransition).map(a => a.finished));
+          const r = document.getElementById('${id}').getBoundingClientRect();
+          return [(r.x + r.width / 2) * devicePixelRatio, (r.y + r.height / 2) * devicePixelRatio];
+        })()`);
+        const bounds = windowRect(hwnd);
+        const point = [bounds.x + Math.round(x), bounds.y + Math.round(y)];
+        device.move(point);
+        await delay(80);
+        await until(async () => windowAt(point) === hwnd && await bar(`document.querySelector('#${id}:hover') !== null`), id, 3000);
+        assert.equal(windowAt(device.cursor()), hwnd);
+        device.button('left', true);
+        device.button('left', false);
+      };
+      const cursor = device.cursor();
+      try {
+        await click('unfold');
+        await until(async () => bar(`document.querySelector('#hide').checkVisibility()`), 'expanded during the hold');
+        await click('hide');
+        await until(async () => foreground() === target && await bar(`!!document.querySelector('#card.compact #hold.open')`), 'focus back on the held window', 1800);
+        await delay(800);
+        assert.equal(await bar(`document.querySelector('#hold.open').dataset.hold`), 'holding');
+        finish.resolve();
+        await until(async () => bar(`document.querySelector('#lines').innerText.includes('操作完成')`), 'completion without Continue', 4000);
+        assert.equal(await bar(`window.holds.includes('taken')`), false);
+        assert.equal(events.filter(e => e === 'shortcut').length, 1);
+      } finally { device.move(cursor); }
+    });
+  }));
+});
+
+test('a review replaces the pill with visible controls and can be cancelled', options, async () => {
+  await withApp(res => stream(res, [{ review: '送出訊息' }, { done: '已送出' }]), async ({ env, bar }) => {
+    await invoke(['app'], env);
+    await bar(submit('檢查訊息'));
+    await until(async () => bar(`document.querySelector('#card.compact #review.open #review-go')?.checkVisibility()`), 'the confirmation');
+    await bar(`document.getElementById('review-cancel').click()`);
+    await until(async () => bar(`document.querySelector('#lines').innerText.includes('已停止')`), 'the cancellation notice');
+  });
+});
+
+test('New conversation and Ctrl+N discard history, drafts and the previous window, even during a task', options, async () => {
+  await keepingFocus(async () => withPanel(async () => {
+    const last = Promise.withResolvers();
+    await withApp(async (res, n) => {
+      if (n === 3) return; // Ctrl+N must stop this request and discard its eventual notice.
+      if (n === 4) await last.promise;
+      await stream(res, [{ done: '回答' + n, proof: 'seen' }]);
+    }, async ({ env, bar, requests }) => {
+      await invoke(['app'], env);
+      const ask = async (words, n) => {
+        await bar(submit(words));
+        await until(async () => bar(`document.querySelector('#lines').textContent.includes('回答${n}')`), 'answer ' + n);
+      };
+      const reset = async shortcut => {
+        await bar(`document.getElementById('unfold').click()`);
+        await until(async () => bar(`document.getElementById('new-chat').checkVisibility()`), 'New conversation');
+        await bar(`document.getElementById('input').value = '草稿'`);
+        if (shortcut) await bar(`dispatchEvent(new KeyboardEvent('keydown', { key: 'n', ctrlKey: true }))`);
+        else await bar(`document.getElementById('new-chat').click()`);
+        await until(async () => bar(`!document.querySelector('#lines').childElementCount && !document.querySelector('#feed.open') &&
+          !document.querySelector('#steps').childElementCount && document.querySelector('#activity').hidden &&
+          document.activeElement.id === 'input' && !document.activeElement.value`), 'a fresh input');
+      };
+      await ask('在 SkyPilotFixture 看第一個問題', 1);
+      await reset(false);
+      await ask('在 SkyPilotFixture 看第二個問題', 2);
+      assert.doesNotMatch(JSON.stringify(requests[1].input), /第一個問題|回答1|previous request worked in/);
+      await bar(submit('再檢查一次'));
+      await until(async () => requests.length === 3, 'the active follow-up');
+      assert.match(told(requests[2]), /window the previous request worked in/);
+      await reset(true);
+      await bar(submit('在 SkyPilotFixture 重新開始'));
+      await until(async () => requests.length === 4, 'the new request after cancellation');
+      assert.equal(await bar(`document.querySelector('#card').classList.contains('pill')`), true);
+      last.resolve();
+      await until(async () => bar(`document.querySelector('#lines').innerText.includes('回答4')`), 'the new answer');
+      assert.doesNotMatch(JSON.stringify(requests[3].input), /第二個問題|回答2|再檢查一次|previous request worked in/);
+      assert.doesNotMatch(await bar(`document.querySelector('#lines').textContent`), /已停止/);
+    });
+  }));
+});
+
 test('an unsupported shortcut takes the exact window once, says so until the task ends, then gives the user their window back', options, async () => {
   await keepingFocus(async ({ foreground, before }) => withPanel(async panel => {
     const { events, mint } = panel;
@@ -252,8 +377,9 @@ test('automatic window input and whole-desktop mode can be selected in settings'
   await withApp(() => assert.fail('No task was requested.'), async ({env,dir,evaluate,bar,capture}) => {
     const settings = async expression => (await evaluate('settings',expression))[0];
     await invoke(['app'],env);
-    await bar("document.getElementById('settings').click()");
+    await bar("document.getElementById('input').value = '未送出的草稿'; document.getElementById('settings').click()");
     await until(async () => await settings("document.querySelector('#window-input')?.checked"),'automatic input');
+    assert.equal(ownWindow(env.pid)?.visible, false, 'Settings owns the screen while open.');
     await settings(`document.querySelector('button[aria-controls="work"]').click()`);
     assert.equal(await settings(`document.getElementById('window-input-hint').checkVisibility()`),true);
     await delay(300);
@@ -262,6 +388,10 @@ test('automatic window input and whole-desktop mode can be selected in settings'
       await settings("document.getElementById('window-input').click()");
       await until(async () => JSON.parse(await readFile(join(dir,'settings.json'),'utf8')).background === value, 'saved mode');
     }
+    await settings('window.close()').catch(() => {});
+    await until(async () => ownWindow(env.pid)?.visible, 'the restored bar');
+    assert.equal(await bar("document.getElementById('new-chat').checkVisibility()"), true);
+    assert.equal(await bar("document.getElementById('input').value"), '未送出的草稿');
   });
 });
 
