@@ -1,16 +1,18 @@
 import test from 'node:test';
+import { once } from 'node:events';
+import { createServer } from 'node:http';
 import assert from 'node:assert/strict';
 import { brief, parseStep } from '../dist/contract.js';
-import { ObjectScanner, think } from '../dist/model.js';
+import { ObjectScanner, resetEndpointCapabilities, think } from '../dist/model.js';
 import { stream, withRouter } from './router.mjs';
 
 const view = { width: 800, height: 600 };
 const step = raw => parseStep(raw, view);
 
-async function ask(env, signal = AbortSignal.timeout(15000)) {
+async function ask(env, { cacheKey, transport, signal = AbortSignal.timeout(15000) } = {}) {
   const steps = [];
-  const config = { url: env.SKYPILOT_BASE_URL + '/responses', model: 'fixture', apiKey: env.SKYPILOT_API_KEY };
-  const request = { instructions: 'rules', talk: [{ role: 'user', text: 'look' }], image: { data: 'AA==', mimeType: 'image/png' } };
+  const config = { url: env.SKYPILOT_BASE_URL + '/responses', model: 'fixture', apiKey: env.SKYPILOT_API_KEY, transport };
+  const request = { cacheKey, instructions: 'rules', talk: [{ role: 'user', text: 'look' }], image: { data: 'AA==', mimeType: 'image/png' } };
   for await (const raw of think(config, request, signal)) steps.push(raw);
   return steps;
 }
@@ -32,6 +34,106 @@ test('the model sees pixels and text only, and its steps arrive in order', async
       { type: 'input_text', text: 'look' }, { type: 'input_image', image_url: 'data:image/png;base64,AA==' },
     ] }]);
   });
+});
+
+test('the Responses relay gets the conversation cache key only when set', async () => {
+  await withRouter(res => stream(res, [{ done: 'ok' }]), async (env, requests) => {
+    await ask(env, { cacheKey: 'conversation' });
+    await ask(env);
+    assert.equal(requests[0].prompt_cache_key, 'conversation');
+    assert.ok(!('prompt_cache_key' in requests[1]));
+  });
+});
+
+for (const [status, message] of [[400, "Unknown parameter: 'prompt_cache_key'"], [422, 'Extra fields not permitted']]) {
+  test('HTTP ' + status + ' retries without the rejected key and remembers the endpoint', async () => {
+    await withRouter((res, n) => {
+      if (n === 1) return res.writeHead(status).end(JSON.stringify({ error: { message } }));
+      return stream(res, [{ done: 'ok' }]);
+    }, async (env, requests) => {
+      assert.deepEqual(await ask(env, { cacheKey: 'a' }), [{ done: 'ok' }]);
+      assert.equal(requests.length, 2);
+      assert.deepEqual(requests[0], { ...requests[1], prompt_cache_key: 'a' });
+      await ask(env, { cacheKey: 'b' });
+      assert.deepEqual(requests.map(r => r.prompt_cache_key), ['a', undefined, undefined]);
+      resetEndpointCapabilities();
+      await ask(env, { cacheKey: 'c' });
+      assert.equal(requests[3].prompt_cache_key, 'c');
+    });
+  });
+}
+
+test('unrelated validation errors never drop the key or replay; rejected retries stop at one', async () => {
+  await withRouter((res, n) => res.writeHead(400).end(n === 1 ? 'Invalid model' : 'Unsupported parameter'), async (env, requests) => {
+    await assert.rejects(ask(env, { cacheKey: 'a' }), /400/);
+    assert.equal(requests.length, 1);
+    await assert.rejects(ask(env, { cacheKey: 'b' }), /400/);
+    assert.deepEqual(requests.map(r => r.prompt_cache_key), ['a', 'b', undefined]);
+  });
+});
+
+function automaticTransport(t) {
+  const original = process.env.SKYPILOT_TRANSPORT;
+  delete process.env.SKYPILOT_TRANSPORT;
+  t.after(() => {
+    if (original === undefined) delete process.env.SKYPILOT_TRANSPORT;
+    else process.env.SKYPILOT_TRANSPORT = original;
+  });
+}
+
+test('HTTP-only relays fall back to SSE and auto skips future upgrades, respecting overrides', async t => {
+  automaticTransport(t);
+  const upgrades = [];
+  const server = createServer((req, res) => {
+    req.resume();
+    stream(res, [{ done: 'HTTP' }]);
+  });
+  server.on('upgrade', (req, socket) => {
+    upgrades.push(req.url);
+    socket.end('HTTP/1.1 426 Upgrade Required\r\nConnection: close\r\n\r\n');
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => server.close());
+  const call = async (transport, path = 'v1') => {
+    const env = { SKYPILOT_BASE_URL: 'http://127.0.0.1:' + server.address().port + '/' + path, SKYPILOT_API_KEY: 'test' };
+    assert.deepEqual(await ask(env, { transport }), [{ done: 'HTTP' }]);
+  };
+  await call('http');
+  assert.equal(upgrades.length, 0);
+  await call();
+  await call('auto');
+  await call('auto', 'other');
+  assert.deepEqual(upgrades, ['/v1/responses', '/other/responses']);
+  await call('websocket');
+  assert.equal(upgrades.length, 3);
+  process.env.SKYPILOT_TRANSPORT = 'http';
+  await call('websocket');
+  assert.equal(upgrades.length, 3);
+  process.env.SKYPILOT_TRANSPORT = 'websocket';
+  await call('http');
+  assert.equal(upgrades.length, 4);
+});
+
+test('a stalled upgrade falls back within the probe budget and is not repeated', async t => {
+  automaticTransport(t);
+  let probes = 0;
+  const server = createServer((req, res) => {
+    req.resume();
+    stream(res, [{ done: 'ok' }]);
+  });
+  server.on('upgrade', (_req, socket) => {
+    probes++;
+    socket.on('end', () => socket.destroy());
+    socket.resume();
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => server.close());
+  const env = { SKYPILOT_BASE_URL: 'http://127.0.0.1:' + server.address().port + '/v1', SKYPILOT_API_KEY: 'test' };
+  const signal = AbortSignal.timeout(2400);
+  for (let i = 0; i < 2; i++) assert.deepEqual(await ask(env, { signal }), [{ done: 'ok' }]);
+  assert.equal(probes, 1);
 });
 
 test('rate limits, server errors and dropped connections are retried before anything was sent', async () => {

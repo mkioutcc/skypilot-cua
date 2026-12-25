@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { setTimeout as delay } from 'node:timers/promises';
 import { Session } from '../dist/session.js';
+import { ConversationLedger } from '../dist/ledger.js';
 import { InputLanguageError } from '../dist/language.js';
 import { Driver, LiveWindow } from '../dist/cua.js';
 import { controls, toggleAt } from '../dist/controls.js';
@@ -32,7 +33,7 @@ class Fake {
   async close() { this.closed = true; }
 }
 
-async function play(replies, world, { goal = 'task', during, options = {}, stage, talk, speaking } = {}) {
+async function play(replies, world, { goal = 'task', during, options = {}, stage, talk, ledger, speaking } = {}) {
   let session, result;
   const requests = [];
   await withRouter((res, n, data) => {
@@ -42,7 +43,7 @@ async function play(replies, world, { goal = 'task', during, options = {}, stage
     return stream(res, reply);
   }, async env => {
     session = new Session({ model: async () => ({ url: env.SKYPILOT_BASE_URL + '/responses', model: 'fixture', apiKey: env.SKYPILOT_API_KEY }),
-      execute: true, instructions: '', maxTurns: 12, timeoutMs: 15000, ...options }, goal, { stage, talk, speaking });
+      execute: true, instructions: '', maxTurns: 12, timeoutMs: 15000, ...options }, goal, { stage, talk, ledger, speaking });
     const pending = session.run(new AbortController().signal, async () => world);
     await during?.(session, requests);
     result = await pending;
@@ -218,10 +219,39 @@ test('asking for a schema preserves the selected window, coordinates and visual 
   ],world,{options:{computer:{}}});
   assert.equal(result.kind,'done');
   assert.deepEqual(sent(world),['click']);
-  assert.doesNotMatch(requests[0].instructions,/Available tools:|Prefer background/);
+  assert.match(told(requests[0]), /tracked window: use visual actions directly/);
   assert.match(told(requests[1]), /View: notepad.*\n[\s\S]*inputSchema/);
   assert.doesNotMatch(told(requests[2]),/inputSchema/);
   assert.doesNotMatch(JSON.stringify(session.talk),/inputSchema/);
+});
+
+test('window, overview, @cua and message field share one system prefix and cache key', async t => {
+  const world = new Fake('window');
+  const view = world.views.get('notepad');
+  world.views.set('screen1', { ...view, primaryDisplay: true, observe: async () => ({
+    ...await view.observe(), screen: { x: 0, y: 0, width: 800, height: 600 },
+  }) });
+  world.views.set('chat', { ...view, observe: async () => ({ ...await view.observe(), controls: {
+    app: 'Chat', title: 'Inbox', width: 800, height: 600, texts: [],
+    items: [{ ref: 'v1.1', role: 'Edit', label: 'Message', rect: { x: 10, y: 10, width: 60, height: 30 } }],
+  } }) });
+  t.mock.method(Driver.prototype, 'tools', async () => [{ name: 'click', inputSchema: { type: 'object' } }]);
+  const ledger = new ConversationLedger();
+  const { requests, result } = await play([
+    [{ switch: 'screen1' }], [{ describe: 'click' }], [{ switch: 'chat' }], [{ done: 'Checked', proof: 'Inbox' }],
+  ], world, { ledger, goal: 'Check Message', options: { computer: {}, instructions: 'Stay concise.' } });
+  assert.equal(result.kind, 'done', result.reason);
+  assert.equal(requests.length, 4);
+  assert.match(requests[0].instructions, /Stay concise/);
+  for (const request of requests) {
+    assert.equal(request.instructions, requests[0].instructions);
+    assert.equal(request.prompt_cache_key, ledger.id);
+  }
+  assert.match(told(requests[0]), /visual window/);
+  assert.match(told(requests[1]), /read-only screen overview/);
+  assert.match(told(requests[2]), /@cua: use native tools/);
+  assert.match(told(requests[3]), /message field visible/);
+  assert.deepEqual(ledger.anchoredWindow, { app: 'Chat', title: 'Inbox' });
 });
 
 test('a local keyboard refusal blocks an entire command without a retry or Enter', async () => {
@@ -246,7 +276,9 @@ test('a terminal that cannot be read is asked once, then ordinary input takes ov
   assert.equal(result.kind, 'done', result.reason);
   assert.equal(reads, 1);
   assert.match(requests[0].instructions, /Optional shortcut: \{"terminal"/);
-  assert.doesNotMatch(requests[1].instructions, /Optional shortcut: \{"terminal"/);
+  assert.equal(requests[1].instructions, requests[0].instructions);
+  assert.match(told(requests[0]), /terminal shortcut enabled/);
+  assert.doesNotMatch(told(requests[1]), /terminal shortcut enabled/);
   for (const request of requests.slice(0, 2)) assert.match(request.instructions, /guest indicator.*ENG.*connection change or user takeover/);
   assert.deepEqual(sent(world), ['type', 'key']);
 });
@@ -324,6 +356,19 @@ test('long investigations keep the goal, later corrections and early findings af
     assert.ok(context.includes(finding), 'early evidence missing');
   }
   assert.equal(result.evidence, finding);
+});
+
+test('a follow-up remembers verified findings and the final answer after raw steps roll off', async () => {
+  const ledger = new ConversationLedger();
+  const { result } = await play([[{ say: 'Found blue' }, { done: 'Finished', proof: 'blue tab' }]],
+    new Fake(), { goal: 'Inspect tabs', ledger });
+  assert.equal(result.kind, 'done');
+  for (let n = 0; n < 80; n++) ledger.recordTurn(n % 2 ? 'user' : 'assistant', 'step ' + n);
+  assert.doesNotMatch(JSON.stringify(ledger.turns), /Found blue|Finished/);
+  const { requests } = await play([[{ done: 'blue' }]], new Fake(), { goal: 'Which color?', ledger });
+  const history = requests[0].input.map(m => m.content[0].text).join('\n');
+  for (const text of ['Inspect tabs', 'Found blue', 'Finished', 'blue tab', 'Which color?']) assert.ok(history.includes(text));
+  assert.equal(requests[0].prompt_cache_key, ledger.id);
 });
 
 test('task budgets are opt-in and do not replace manual cancellation', async () => {

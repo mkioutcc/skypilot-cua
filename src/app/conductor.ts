@@ -1,7 +1,6 @@
 import { shell as system } from 'electron';
-import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
-import type { ModelConfig } from '../config.js';
+import { ConversationLedger } from '../ledger.js';
 import { AgentError, StepError, type App, type Mark } from '../contract.js';
 import { reserveInput, type Delegated } from '../control.js';
 import { Driver, type WindowInfo } from '../cua.js';
@@ -9,7 +8,7 @@ import { DesktopWorld, requestedScreen, screenFor, type Body, type Shell } from 
 import { desk } from '../assist.js';
 import { doubleEscape, Hand } from '../hand.js';
 import { Lease, type Hold } from '../lease.js';
-import type { Message } from '../model.js';
+import type { RelayConfig } from '../model.js';
 import type { Preferences } from '../preferences.js';
 import { Session, type Limits, type Result } from '../session.js';
 import { openTrace, type Trace } from '../trace.js';
@@ -22,7 +21,7 @@ import type { Mood } from './messages.js';
 import type { Text } from './text.js';
 import type { Bar, Overlay } from './windows.js';
 
-type Setup = { bar: Bar; overlay: Overlay; text: Text; preferences: () => Preferences; model: () => Promise<ModelConfig>; restyle: (look: { background?: string; text?: string }) => void };
+type Setup = { bar: Bar; overlay: Overlay; text: Text; preferences: () => Preferences; model: () => Promise<RelayConfig>; restyle: (look: { background?: string; text?: string }) => void };
 type Request = Limits & { backgroundOnly?: boolean; goal: string; apps?: App[]; foreground: boolean; plan?: boolean; speaking?: boolean; from?: string };
 
 const stopWords = /^(停|停止|停下來?|先停|不要動|取消|stop|cancel|abort)[。.!！]?$/iu;
@@ -34,8 +33,7 @@ export class Conductor {
   private readonly hand: Hand;
   private readonly eye: LiveEye;
   private readonly body: Omit<Body, 'apps'>;
-  private conversationId = randomUUID();
-  private talk: Message[] = [];
+  private ledger = new ConversationLedger();
   private finished?: PromiseWithResolvers<void>;
   private session?: Session;
   private spoken?: Session;
@@ -73,7 +71,7 @@ export class Conductor {
     this.body = { eye: this.eye, hand: this.hand, shell: this.shell() };
   }
 
-  get conversation() { return this.conversationId; }
+  get conversation() { return this.ledger.id; }
 
   get needsAttention() { return Boolean(this.hold || this.approve); }
 
@@ -296,13 +294,13 @@ export class Conductor {
     return world;
   }
 
-  private async run(request: Request, talk: Message[], gone: AbortSignal): Promise<Result> {
+  private async run(request: Request, ledger: ConversationLedger, gone: AbortSignal): Promise<Result> {
     const conversation = this.conversation;
     const page = request.speaking ? undefined : egoRequest(request.goal,request.apps);
     const { instructions, pace, log } = this.setup.preferences();
     const trace = this.trace = log ? openTrace() : undefined;
     trace?.('start', { from: request.from === undefined ? 'bar' : 'agent', foreground: request.foreground,
-      backgroundOnly: !!request.backgroundOnly, followUp: talk.length > 0 });
+      backgroundOnly: !!request.backgroundOnly, followUp: ledger.turns.length > 0 });
     const origin = this.lastUserWindow() && request.from === undefined ? this.userWindow : undefined;
     this.hand.pace = pace;
     this.task = request;
@@ -312,7 +310,7 @@ export class Conductor {
     const session = new Session(
       { trace, model: this.setup.model, execute: !request.plan, instructions, maxTurns: request.maxTurns, timeoutMs: request.timeoutMs,
         computer: page || request.plan || request.backgroundOnly ? undefined : {apps:request.apps, foreground:request.foreground, lease} }, page?.goal ?? request.goal,
-      { stage: this.stage(conversation), talk, speaking: request.speaking });
+      { stage: this.stage(conversation), ledger, speaking: request.speaking });
     this.session = session;
     this.finished = Promise.withResolvers<void>();
     this.feel('thinking');
@@ -380,7 +378,7 @@ export class Conductor {
     }
     const foreground = this.nextForeground ?? !this.setup.preferences().background;
     this.nextForeground = undefined;
-    const result = await this.run({ goal, speaking, foreground }, this.talk, new AbortController().signal);
+    const result = await this.run({ goal, speaking, foreground }, this.ledger, new AbortController().signal);
     if (conversation === this.conversation) this.report(result);
   }
 
@@ -390,7 +388,7 @@ export class Conductor {
     const { bar } = this.setup;
     const conversation = this.conversation;
     if (!bar.visible) bar.show(false, 'compact', true);
-    const result = await this.run({ goal, apps, foreground: visible, backgroundOnly, plan, from, maxTurns, timeoutMs }, [], gone);
+    const result = await this.run({ goal, apps, foreground: visible, backgroundOnly, plan, from, maxTurns, timeoutMs }, new ConversationLedger(), gone);
     if (conversation === this.conversation) this.report(result);
     return result;
   }
@@ -443,10 +441,9 @@ export class Conductor {
 
   reset() {
     this.stop();
-    this.talk = [];
+    this.ledger = new ConversationLedger();
     this.last = undefined;
     this.nextForeground = undefined;
-    this.conversationId = randomUUID();
     this.setup.overlay.erase();
     this.setup.bar.promote();
     this.setup.bar.send({ type: 'reset' });

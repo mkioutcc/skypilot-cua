@@ -4,10 +4,41 @@ import { z } from 'zod';
 import type { ResponsesSocket } from './socket.js';
 import type { RequestEvent } from './timing.js';
 import type { ModelConfig } from './config.js';
+import type { Preferences } from './preferences.js';
 import { AgentError, groupKeys, StepError } from './contract.js';
 
 export type Message = { role: 'user' | 'assistant'; text: string };
-export type Request = { instructions: string; talk: Message[]; image?: { data: string; mimeType: string } };
+export type Request = { instructions: string; talk: Message[]; image?: { data: string; mimeType: string }; cacheKey?: string };
+export type RelayConfig = ModelConfig & { transport?: Preferences['transport'] };
+
+type CapabilityState = 'unknown' | 'supported' | 'unsupported';
+type EndpointCapabilities = { promptCacheKey: CapabilityState; websocket: CapabilityState };
+const endpoints = new Map<string, EndpointCapabilities>();
+
+export function resetEndpointCapabilities() { endpoints.clear(); }
+
+export function endpointCapabilities(url: string): EndpointCapabilities {
+  const { origin, pathname } = new URL(url);
+  const key = origin + pathname;
+  let caps = endpoints.get(key);
+  if (!caps) {
+    caps = { promptCacheKey: 'unknown', websocket: 'unknown' };
+    endpoints.set(key, caps);
+  }
+  return caps;
+}
+
+export function useWebSocket(config: RelayConfig) {
+  const override = process.env.SKYPILOT_TRANSPORT;
+  const mode = override === 'http' || override === 'websocket' ? override : config.transport;
+  return mode === 'websocket' || (mode !== 'http' && endpointCapabilities(config.url).websocket !== 'unsupported');
+}
+
+export async function modelSocket(config: RelayConfig) {
+  if (!useWebSocket(config)) return;
+  const { ResponsesSocket } = await import('./socket.js');
+  return new ResponsesSocket(config);
+}
 
 /** A failure that a new request may fix. */
 class Transient extends Error {
@@ -84,8 +115,10 @@ function explain(body: string) {
   }
 }
 
-async function open(config: ModelConfig, request: Request, signal: AbortSignal, socket?: ResponsesSocket) {
+async function open(config: ModelConfig, request: Request, signal: AbortSignal, socket?: ResponsesSocket): Promise<Response> {
   const { talk, image } = request;
+  const caps = endpointCapabilities(config.url);
+  const cacheKey = caps.promptCacheKey === 'unsupported' ? undefined : request.cacheKey;
   const input = talk.map(({ role, text }, i) => ({
     role, content: [
       { type: role === 'user' ? 'input_text' : 'output_text', text },
@@ -96,6 +129,7 @@ async function open(config: ModelConfig, request: Request, signal: AbortSignal, 
     model: config.model, store: false, instructions: request.instructions, max_output_tokens: 6000, input,
     ...(config.effort ? { reasoning: { effort: config.effort } } : {}),
     ...(config.priority ? { service_tier: 'priority' } : {}),
+    ...(cacheKey ? { prompt_cache_key: cacheKey } : {}),
   };
   let response: Response;
   try {
@@ -110,8 +144,17 @@ async function open(config: ModelConfig, request: Request, signal: AbortSignal, 
     signal.throwIfAborted();
     throw new Transient(`Cannot reach the model service${error instanceof Error && error.cause instanceof Error && 'code' in error.cause ? ` (${String(error.cause.code)})` : ''}.`);
   }
-  if (response.ok && response.body) return response;
+  if (response.ok && response.body) {
+    if (cacheKey) caps.promptCacheKey = 'supported';
+    return response;
+  }
   const body = await response.text().catch(() => '');
+  // Only retry a rejected request, never a partially consumed stream.
+  if (cacheKey && (response.status === 400 || response.status === 422) &&
+      /prompt_cache_key|(?:unknown|unrecogni[sz]ed|extra|unsupported)[\s_-]+(?:request[\s_-]+)?(?:param(?:eter)?s?|fields?|inputs?|forbidden)\b/i.test(body)) {
+    caps.promptCacheKey = 'unsupported';
+    return open(config, { ...request, cacheKey: undefined }, signal);
+  }
   if (response.status === 401 || response.status === 403) throw new AgentError(`Model service returned HTTP ${response.status}. Check the API key and model access.`);
   const reason = `Model service returned HTTP ${response.status}.${explain(body)}`;
   if ([408, 409, 425, 429].includes(response.status) || response.status >= 500) {
@@ -148,8 +191,20 @@ async function* texts(response: Response) {
 }
 
 /** Yields each JSON object as soon as the model has finished writing it. */
-export async function* think(config: ModelConfig, request: Request, signal: AbortSignal,
+export async function* think(config: RelayConfig, request: Request, signal: AbortSignal,
   report?: (event: RequestEvent) => void, socket?: ResponsesSocket, batchCursor = false): AsyncGenerator<unknown> {
+  signal.throwIfAborted();
+  // A Session supplies a reusable connection. One-shot callers (e.g. Settings) own theirs.
+  const connection = socket ?? await modelSocket(config);
+  try {
+    yield* streamSteps(config, request, signal, report, connection, batchCursor);
+  } finally {
+    if (!socket) connection?.close();
+  }
+}
+
+async function* streamSteps(config: RelayConfig, request: Request, signal: AbortSignal,
+  report: ((event: RequestEvent) => void) | undefined, socket: ResponsesSocket | undefined, batchCursor: boolean): AsyncGenerator<unknown> {
   for (let attempt = 1; ; attempt++) {
     const scanner = new ObjectScanner();
     const deadline = AbortSignal.timeout(90000);

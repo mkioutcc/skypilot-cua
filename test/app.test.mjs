@@ -262,12 +262,16 @@ test('New conversation and Ctrl+N discard history, drafts and the previous windo
       await bar(submit('再檢查一次'));
       await until(async () => requests.length === 3, 'the active follow-up');
       assert.match(told(requests[2]), /window the previous request worked in/);
+      assert.ok(requests[0].prompt_cache_key);
+      assert.notEqual(requests[0].prompt_cache_key, requests[1].prompt_cache_key);
+      assert.equal(requests[1].prompt_cache_key, requests[2].prompt_cache_key);
       await reset(true);
       await bar(submit('在 SkyPilotFixture 重新開始'));
       await until(async () => requests.length === 4, 'the new request after cancellation');
       assert.equal(await bar(`document.querySelector('#card').classList.contains('pill')`), true);
       last.resolve();
       await until(async () => bar(`document.querySelector('#lines').innerText.includes('回答4')`), 'the new answer');
+      assert.notEqual(requests[2].prompt_cache_key, requests[3].prompt_cache_key);
       assert.doesNotMatch(JSON.stringify(requests[3].input), /第二個問題|回答2|再檢查一次|previous request worked in/);
       assert.doesNotMatch(await bar(`document.querySelector('#lines').textContent`), /已停止/);
     });
@@ -870,6 +874,8 @@ test('model and effort menus control the actual request, and Fastest preserves t
     await escapePicker();
     await choose('model-name', 'vision-b');
     await check();
+    assert.equal(await settings("document.querySelector('[name=transport]:checked').value"), 'auto');
+    await settings("document.querySelector('[name=transport][value=http]').click()");
     await choose('effort', 'high');
     await check('high');
     await settings('window.close()').catch(() => {});
@@ -877,6 +883,10 @@ test('model and effort menus control the actual request, and Fastest preserves t
     await open();
     assert.equal(await settings("document.querySelector('#model-name').value"), 'vision-b');
     assert.equal(await settings("document.querySelector('#effort').value"), 'high');
+    assert.equal(await settings("document.querySelector('[name=transport]:checked').value"), 'http');
+    await settings("document.querySelector('[name=transport][value=websocket]').click(); document.querySelector('[name=transport]').scrollIntoView({block:'center'})");
+    await until(async () => await settings("!document.getAnimations().length && !document.querySelector('#toast.on')"), 'transport transition');
+    await capture('settings', 'transport.png');
     await until(async () => await settings("!document.getAnimations().length"), 'settings animation');
     await capture('settings', 'model-default.png');
     await settings("document.querySelector('#effort').showPicker()");

@@ -1,43 +1,47 @@
 import { once } from 'node:events';
 import WebSocket from 'ws';
-import type { ModelConfig } from './config.js';
+import { endpointCapabilities, useWebSocket, type RelayConfig } from './model.js';
 
-/** Opt-in, one conversation per connection. Keep store=false and the same bounded
+/** One conversation per connection. Keep store=false and the same bounded
  * context as HTTP: don't retain old screenshots through previous_response_id. */
 export class ResponsesSocket {
   private socket?: WebSocket;
-  private unavailable = false;
   private readonly streams = new WeakSet<Response>();
 
   owns(response: Response) { return this.streams.has(response); }
   private inFlight = false;
   private connecting?: Promise<WebSocket | undefined>;
 
-  constructor(private config: ModelConfig) {}
+  constructor(private config: RelayConfig) {}
 
   preconnect(signal: AbortSignal) {
-    if (this.unavailable || signal.aborted) return;
+    if (signal.aborted || !useWebSocket(this.config)) return;
     if (this.socket?.readyState === WebSocket.OPEN && !this.inFlight) return this.socket;
-    this.connecting ??= this.connect(signal).finally(() => { this.connecting = undefined; });
+    // A failed eager probe is still the first request's attempt, even in forced mode.
+    this.connecting ??= this.connect(signal);
     return this.connecting;
   }
 
   private async connect(signal: AbortSignal) {
     this.close();
+    const caps = endpointCapabilities(this.config.url);
     const target = new URL(this.config.url);
     target.protocol = target.protocol === 'https:' ? 'wss:' : 'ws:';
     try {
       const socket = new WebSocket(target, {
         headers: { Authorization: 'Bearer ' + this.config.apiKey }, followRedirects: false,
-        perMessageDeflate: false, handshakeTimeout: 2500, maxPayload: 4 << 20,
+        perMessageDeflate: false, handshakeTimeout: 1500, maxPayload: 4 << 20,
       });
       this.socket = socket;
       socket.on('error', () => socket.terminate());
       await once(socket, 'open', { signal });
+      caps.websocket = 'supported';
       return socket;
     } catch {
-      if (!signal.aborted) this.unavailable = true;
-      this.close();
+      // Cancellation or a local-only task ending during preconnect says nothing about the relay.
+      if (this.socket && !signal.aborted) caps.websocket = 'unsupported';
+      this.socket?.terminate();
+      this.socket = undefined;
     }
   }
 
@@ -45,6 +49,7 @@ export class ResponsesSocket {
    * normal stream retry rules instead of silently resubmitting after a click. */
   async request(body: object, signal: AbortSignal) {
     const connection = await this.preconnect(signal);
+    this.connecting = undefined;
     signal.throwIfAborted();
     if (!connection || connection.readyState !== WebSocket.OPEN) return;
     this.inFlight = true;
@@ -87,6 +92,7 @@ export class ResponsesSocket {
   close() {
     this.socket?.terminate();
     this.socket = undefined;
+    this.connecting = undefined;
     this.inFlight = false;
   }
 }

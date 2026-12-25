@@ -9,6 +9,7 @@ const zh = {
   offHint: '開啟後才會學習和重用路徑與操作方式。關閉後保留既有記錄。', uses: '路徑重用次數', paths: '已記住的路徑',
   model: '模型', modelName: '模型名稱', baseUrl: 'API 網址', key: 'API 金鑰', keySaved: '已加密儲存。留空表示不變更。', keyInherit: '留空則使用 Windows 環境變數。金鑰只會加密存在這台電腦。',
   inherited: '環境變數提供的預設值：{name}（{host}）', none: '尚未設定模型。', save: '儲存', forget: '移除金鑰', test: '儲存並測試連線', testing: '測試中…', works: '連線正常，回應 {detail}',
+  transport: '傳輸方式', auto: '自動偵測 WebSocket', http: '僅 HTTP', websocket: '優先 WebSocket',
   modelSpeed: '模型速度', default: '預設', fastest: '最快', fastestNote: '固定送出 reasoning.effort = "low"（減少思考）\n以及 service_tier = "priority"（優先處理，費用可能較高）。',
   effort: '思考層級', automatic: '自動', automaticNote: '不送出 reasoning.effort，由模型服務決定思考層級。',
   inheritedEffort: '沿用環境變數，送出 reasoning.effort = "{value}"。', effortNote: '送出 reasoning.effort = "{value}"。支援的層級依模型而異。',
@@ -32,6 +33,7 @@ const en: typeof zh = {
   offHint: 'Turn this on to learn and reuse routes and methods. Turning it off keeps existing records.', uses: 'Route reuses', paths: 'Saved routes',
   model: 'Model', modelName: 'Model name', baseUrl: 'API address', key: 'API key', keySaved: 'Stored encrypted. Leave empty to keep it.', keyInherit: 'Leave empty to use the Windows environment variables. The key is only stored encrypted on this computer.',
   inherited: 'Environment defaults: {name} ({host})', none: 'No model is set up yet.', save: 'Save', forget: 'Remove key', test: 'Save and test', testing: 'Testing…', works: 'Connected in {detail}',
+  transport: 'Transport', auto: 'Detect WebSocket', http: 'HTTP only', websocket: 'Prefer WebSocket',
   modelSpeed: 'Model speed', default: 'Default', fastest: 'Fastest', fastestNote: 'Sends reasoning.effort = "low" for less reasoning and\nservice_tier = "priority" for priority processing. This may cost more.',
   effort: 'Reasoning effort', automatic: 'Automatic', automaticNote: 'Omits reasoning.effort so the service decides how much to reason.',
   inheritedEffort: 'Sends reasoning.effort = "{value}" from the environment.', effortNote: 'Sends reasoning.effort = "{value}". Supported levels vary by model.',
@@ -245,6 +247,9 @@ function modelSection() {
   const connection = group(source, models, customField, field(t.baseUrl, url), credentials,
     el('div', { class: 'actions' }, el('button', { class: 'act main', type: 'button', click: () => void store() }, t.save), test, remove), result);
   connection.addEventListener('input', () => { result.textContent = ''; });
+  const transport = choices<Preferences['transport']>(t.transport, 'transport',
+    [['auto', t.auto], ['http', t.http], ['websocket', t.websocket]], state.transport, value => void save({ transport: value }));
+  speed.element.append(transport);
   return section('model', connection, speed.element);
 }
 

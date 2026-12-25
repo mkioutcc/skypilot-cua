@@ -15,6 +15,7 @@ const schema = z.object({
   pace: z.enum(['deliberate', 'balanced', 'fast']).catch('balanced'),
   speed: z.enum(['default', 'fastest']).catch('default'),
   effort: z.enum(efforts).catch(''),
+  transport: z.enum(['auto', 'http', 'websocket']).catch('auto'),
   shortcut: z.string().min(1).max(60).catch('Alt+Shift+Space'),
   corner: z.enum(['left', 'center', 'right']).catch('center'),
   note: z.object({ background: color, text: color }).catch({ background: '#17181c', text: '#ffffff' }),

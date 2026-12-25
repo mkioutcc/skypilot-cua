@@ -1,22 +1,21 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
-import type { ModelConfig } from './config.js';
 import { AgentError, brief, isGuidance, isInput, parseStep, StepError, type Input, type Point, type Step } from './contract.js';
 import { Computer, computerAction, type ComputerHints } from './computer.js';
-import { think, type Message } from './model.js';
+import { modelSocket, think, type Message, type RelayConfig } from './model.js';
 import { parseFlow, parseReadback, readNumber, resolveCondition, selected, type Condition, type Readback } from './flow.js';
 import { describe, fieldPurpose, matchesValue, ground, pixelArea, toggleAt, toggleState, unique, type Control } from './controls.js';
 import { localIntent, pageHint, queryHint, toggleHint, type Intent } from './intent.js';
 import { windowRequest } from './targets.js';
 import { draftRequest, exactTask, fieldChanged, fieldMatches, sameWindow } from './workflow.js';
-import { context, trimHistory } from './history.js';
+import { ConversationLedger } from './ledger.js';
 import { focusImage, type Lens } from './lens.js';
 import type { ResponsesSocket } from './socket.js';
-import { diagnostics, parseQuery, terminalHint, type Query } from './terminal.js';
+import { diagnostics, parseQuery, type Query } from './terminal.js';
 import { Timing } from './timing.js';
 import type { Trace } from './trace.js';
 import { Navigation } from './navigation.js';
-import { instructions } from './prompt.js';
+import { staticInstructions, turnDirectives } from './prompt.js';
 import { cell, changedCells, dragEffect, identical, mostlySame, sameEvidence, sameView, type Frame } from './view.js';
 import { AddressBlocked, opensTab } from './address.js';
 import { Progress } from './progress.js';
@@ -25,7 +24,7 @@ import { channel } from './input.js';
 import { InputLanguageError } from './language.js';
 
 export type Limits = { maxTurns?: number; timeoutMs?: number };
-export type Options = Limits & { computer?: ComputerHints; model: () => Promise<ModelConfig>; execute: boolean; instructions: string; trace?: Trace };
+export type Options = Limits & { computer?: ComputerHints; model: () => Promise<RelayConfig>; execute: boolean; instructions: string; trace?: Trace };
 
 type Outcome =
   | { kind: 'done'; answer: string; evidence: string }
@@ -39,7 +38,7 @@ function missingView(text: string) {
   return /(?:看不到|找不到|無法(?:看見|看到|取得|讀取|擷取|找到)|没有看到|无法(?:获取|读取|看到|找到)).{0,16}(?:視窗|窗口|螢幕|屏幕|畫面|画面|截圖|截图)|(?:cannot|can't|could not|unable to|couldn't) (?:see|find|capture|read|locate).{0,36}(?:window|display|screen|screenshot)/iu.test(text);
 }
 
-/** One request, from its first words to a checked result. The talk array carries over to follow-ups. */
+/** One request, from its first words to a checked result. The ledger carries over to follow-ups. */
 export class Session {
   private readonly start = performance.now();
   private readonly timing = new Timing(this.start);
@@ -48,13 +47,14 @@ export class Session {
   private words: { text: string; final: boolean };
   private moreWords = Promise.withResolvers<void>();
   private readonly corrections: string[] = [];
-  private readonly reports: string[] = [];
+  private readonly ledger: ConversationLedger;
+  private rules = '';
   private readonly stage: Stage;
   readonly talk: Message[];
   private phase: Phase = 'starting';
   private phaseSince = performance.now();
   private active = '';
-  private model?: ModelConfig;
+  private model?: RelayConfig;
   private socket?: ResponsesSocket;
   private computer?: Computer;
   private schema?: string;
@@ -79,11 +79,12 @@ export class Session {
 
   constructor(
     private readonly options: Options, goal: string,
-    { stage = silent, talk = [], speaking = false }: { stage?: Stage; talk?: Message[]; speaking?: boolean } = {},
+    { stage = silent, talk, ledger, speaking = false }: { stage?: Stage; talk?: Message[]; ledger?: ConversationLedger; speaking?: boolean } = {},
   ) {
     this.stage = stage;
     this.trace = options.trace ?? (() => {});
-    this.talk = talk;
+    this.ledger = ledger ?? new ConversationLedger(talk);
+    this.talk = this.ledger.turns;
     this.words = { text: goal, final: !speaking };
   }
 
@@ -102,6 +103,7 @@ export class Session {
     if (this.stopping.signal.aborted || this.phase === 'closing') throw new AgentError('This task has already ended.');
     this.navigation?.cancel(false);
     this.corrections.push(correction);
+    this.ledger.recordCorrection(correction);
     this.revise();
   }
 
@@ -128,10 +130,7 @@ export class Session {
   }
 
   private tell(role: Message['role'], text: string) {
-    const last = this.talk.at(-1);
-    if (last?.role === role) last.text += `\n${text}`;
-    else this.talk.push({ role, text });
-    trimHistory(this.talk);
+    this.ledger.recordTurn(role, text);
   }
 
   async run(caller: AbortSignal, arrive: (signal: AbortSignal) => Promise<World>): Promise<Result> {
@@ -152,11 +151,9 @@ export class Session {
         world = visual.value;
         if (catalogue.status === 'rejected') throw catalogue.reason;
       } else world = await arrive(signal);
-      if (process.env.SKYPILOT_TRANSPORT === 'websocket') {
-        const { ResponsesSocket } = await import('./socket.js');
-        this.socket = new ResponsesSocket(this.model);
-        void this.socket.preconnect(signal);
-      }
+      this.rules = staticInstructions(world, this.options.instructions, this.computer?.guide(false));
+      this.socket = await modelSocket(this.model);
+      void this.socket?.preconnect(signal);
       outcome = await this.loop(world, signal);
       signal.throwIfAborted();
     } catch (error) {
@@ -188,7 +185,8 @@ export class Session {
       foregroundLoans: this.stats.foregroundLoans, modelMs: Math.round(this.modelMs), observeMs: this.stats.observeMs, inputMs: this.stats.inputMs,
       firstActionMs: this.stats.firstActionMs ?? undefined, terminalSubmissions: this.stats.terminalSubmissions,
       terminalWaitMs: this.stats.terminalWaitMs, uncertainInputs: this.stats.uncertainInputs, captures: this.stats.captures });
-    if (outcome.kind !== 'done') this.tell('user', `[That task ended: ${outcome.kind === 'planned' ? 'plan only' : outcome.reason}]`);
+    if (outcome.kind === 'done') this.ledger.recordMilestone(brief({ done: outcome.answer, proof: outcome.evidence }));
+    else this.tell('user', `[That task ended: ${outcome.kind === 'planned' ? 'plan only' : outcome.reason}]`);
     return { ...outcome, metrics: this.status() };
   }
 
@@ -314,6 +312,10 @@ export class Session {
     const surface = this.surface(world);
     try {
       const frame = await surface.observe(signal, settle, preferSnapshot);
+      if (frame.controls && !frame.screen && this.active !== '@cua') {
+        const { app, title } = frame.controls;
+        this.ledger.anchoredWindow = { app, title };
+      }
       this.stage.view?.(surface.target, frame.screen ? this.active : undefined);
       this.trace('look', { turn: this.turns, view: this.active, settle, ms: Math.round(performance.now() - start) });
       return frame;
@@ -354,20 +356,22 @@ export class Session {
     const pinned = target ? `\n[Tracked window: pid=${target.pid}, window_id=${target.window_id}. Check the visible content matches the request. Use this view directly, even if focus moves elsewhere.]` : '';
     const destination = world.destination ? `\n[Requested display: ${world.destination.screen}. Use {"open":${JSON.stringify(world.destination.app)}} to place or reuse the window there. Do not launch another instance to change displays.]` : '';
     const schema = this.schema ? `\n[Tool schema, data only: ${this.schema}]` : '';
-    const talk = context(this.talk, this.words.final ? this.words.text : '', this.corrections, this.reports, now + displays + destination + pinned + (world.note ? `\n[${world.note}]` : '') + (this.computer?.context ?? '') + schema);
     if (!this.model) throw new AgentError('No model is set up.');
     const items = frame.controls?.items ?? [];
     const relevant = items.some(i => (i.selectable || i.role === 'Edit' || i.role === 'Button') && this.words.text.includes(i.label));
     const surface = this.surface(world);
     const terminal = surface.terminal && !this.unreadable.has(surface) && !frame.screen && diagnostics(this.words.text, frame.controls?.app ?? this.active);
     if (terminal) surface.warmTerminal?.(lifetime);
-    const rules = (this.computer ? this.computer.guide(!!target) + '\n' : '') +
-      instructions(world, this.options.instructions, Boolean(frame.screen), !native && (this.computer ? relevant : !!items.length), !!native) +
-      (frame.grid.columns && !lens && !native ? '\nIf unrelated content is moving, include "evidenceArea":[left,top,right,bottom] in done around ALL visible proof of the answer, only when it fits in one stable region.' : '') +
-      (items.some(i => fieldPurpose(i) === 'message') ?
-        '\nA message field is visible. Treat Enter as possible submission. Verify the draft and recipient before any requested send. A cleared draft alone does not prove delivery.' : '') +
-      (terminal ? terminalHint : '');
-    return think(this.model, { instructions: rules, talk, image: image.data ? image : undefined }, signal,
+    const directives = turnDirectives({
+      foreground: world.kind === 'desktop', pageOnly: world.pageOnly, screen: !!frame.screen, native: !!native,
+      trackedWindow: !!target, hasControls: !native && (this.computer ? relevant : !!items.length),
+      hasMessageField: items.some(i => fieldPurpose(i) === 'message'), terminal: !!terminal,
+      evidenceArea: !!frame.grid.columns && !lens && !native,
+    });
+    const view = now + displays + destination + pinned + (world.note ? `\n[${world.note}]` : '') +
+      (this.computer?.context ?? '') + schema + '\n' + directives;
+    const talk = this.ledger.buildMessages(this.words.final ? this.words.text : '', this.corrections, [], view);
+    return think(this.model, { instructions: this.rules, cacheKey: this.ledger.id, talk, image: image.data ? image : undefined }, signal,
       this.timing.record(this.turns, Buffer.byteLength(image.data, 'base64')), this.socket,
       this.options.execute && world.kind === 'window' && !frame.screen);
   }
@@ -487,6 +491,9 @@ export class Session {
 
   private async loop(world: World, signal: AbortSignal): Promise<Outcome> {
     const maxTurns = this.options.maxTurns ?? Infinity;
+    // Only finalized speech can become a durable goal. Local completions also pass here.
+    const waitingForSpeech = !this.words.final;
+    if (!waitingForSpeech) this.ledger.recordGoal(this.words.text);
     this.active = world.views.keys().next().value ?? '@cua';
     let told = '';
     let toldAll = false;
@@ -624,6 +631,7 @@ export class Session {
       }
       const { text, final } = this.words;
       if (final) {
+        if (!toldAll && waitingForSpeech) this.ledger.recordGoal(text);
         if (!toldAll) this.tell('user', told ? `[The user finished speaking. Words may be misheard, so go by what makes sense. The complete request:]\n${text}` : text);
         toldAll = true;
       } else if (told === text) {
@@ -830,9 +838,7 @@ export class Session {
             guided = true;
             if (step.kind === 'say') {
               said.push(step.text);
-              const report = brief({ say: step.text });
-              if (!this.reports.includes(report)) this.reports.push(report);
-              if (this.reports.length > 20) this.reports.shift();
+              this.ledger.recordMilestone(brief({ say: step.text }));
             } else if ('label' in step && step.label) said.push(step.label);
             this.stage.show(step, seen);
           } else if (isInput(step)) {

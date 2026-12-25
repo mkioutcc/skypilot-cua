@@ -2,24 +2,28 @@ import type { Message } from './model.js';
 
 /** Keep the serialized prefix stable across adjacent turns. Compact in chunks, not
  * every time a message arrives. Measure UTF-8, not a provider-specific token guess. */
-export function trimHistory(talk: Message[]) {
-  let bytes = 0;
-  for (let i = talk.length - 1; i >= 0; i--) {
-    const message = talk[i]!;
-    bytes += Buffer.byteLength(message.text);
-    if (bytes > 48 * 1024 || talk.length - i > 60) {
-      let keep = talk.length;
-      let used = 0;
-      while (keep && talk.length - keep < 42) {
-        used += Buffer.byteLength(talk[keep - 1]!.text);
-        if (used > 32 * 1024 && keep < talk.length) break;
-        keep--;
-      }
-      if (keep) talk.splice(0, keep);
-      return keep > 0;
-    }
+export function trimHistory(talk: Message[], evicted?: (messages: Message[]) => void) {
+  const total = talk.reduce((bytes, message) => bytes + Buffer.byteLength(message.text), 0);
+  if (talk.length <= 40 && total <= 48 * 1024) return false;
+  let keep = talk.length;
+  let remaining = 24 * 1024;
+  while (keep && talk.length - keep < 16) {
+    const size = Buffer.byteLength(talk[keep - 1]!.text);
+    if (size > remaining) break;
+    remaining -= size;
+    keep--;
   }
-  return false;
+  const removed = talk.splice(0, keep);
+  // Even an oversized single message must leave a usable recent tail.
+  if (!talk.length) {
+    const last = removed.at(-1)!;
+    const data = Buffer.from(last.text);
+    let start = data.length - remaining;
+    while ((data[start]! & 0xc0) === 0x80) start++;
+    talk.push({ role: last.role, text: data.toString('utf8', start) });
+  }
+  evicted?.(removed);
+  return true;
 }
 
 /** Goal, later corrections, and findings remain independent of the sliding action log. */

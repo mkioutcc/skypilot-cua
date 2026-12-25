@@ -2,18 +2,20 @@ import { safeStorage } from 'electron';
 import { z } from 'zod';
 import { loadModel, loadProvider, responsesUrl, type ModelConfig } from '../config.js';
 import { AgentError } from '../contract.js';
+import type { RelayConfig } from '../model.js';
 import type { Preferences } from '../preferences.js';
 
 const endpoint = (baseUrl: string) => responsesUrl(baseUrl || 'https://api.openai.com/v1');
 const decrypt = async (key: string) => (await safeStorage.decryptStringAsync(Buffer.from(key, 'base64'))).result;
 
 /** Resolve the desktop provider only inside the Electron main process. */
-export async function desktopModel(preferences: Preferences, missing: string): Promise<ModelConfig> {
+export async function desktopModel(preferences: Preferences, missing: string): Promise<RelayConfig> {
   const { name, baseUrl, key } = preferences.model;
   const own: ModelConfig = key ? { url: endpoint(baseUrl), model: name, apiKey: await decrypt(key) } : await loadModel(name ? { model: name } : {});
   if (!own.model) throw new AgentError(missing);
-  if (preferences.speed === 'fastest') return { ...own, priority: true, effort: 'low' };
-  return { ...own, effort: preferences.effort || own.effort };
+  const { speed, transport, effort } = preferences;
+  if (speed === 'fastest') return { ...own, transport, priority: true, effort: 'low' };
+  return { ...own, transport, effort: effort || own.effort };
 }
 
 /** Never reuse a stored or inherited key at an edited address. */
