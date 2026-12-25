@@ -135,6 +135,18 @@ test('web RDP diagnostics never pick the local terminal or guess between two pro
   assert.equal(pick({app:'Chrome',title:'Production'},goal,sessions),8);
 });
 
+test('terminal host names must match whole tokens in exactly one window', () => {
+  const sessions = [
+    open(1, 'WindowsTerminal.exe', 'ops@api-01.prod_backup — uploads'),
+    open(2, 'WindowsTerminal.exe', 'ops@api-01.prod — logs'),
+  ];
+  assert.equal(pick('Terminal', '查看 ＡＰＩ-01.prod', sessions), 2);
+  assert.equal(pick('Terminal', '查看 api-01.prod logs logs uploads', sessions), 2);
+  for (const goal of ['api-01', 'ops', 'logs api-01.prod_backup', 'uploads']) {
+    assert.throws(() => pick('Terminal', goal, sessions), /Several terminal/);
+  }
+});
+
 test('a project question can choose a shell without a special instruction or title', {skip:process.platform!=='win32'},()=>{
   assert.deepEqual(namedApps('幫我看看專案上傳資料夾最近有哪些檔案',[]),[{app:'powershell'}]);
   assert.deepEqual(namedApps('用 PowerShell 找專案程式碼',[]),[{app:'powershell'}]);
