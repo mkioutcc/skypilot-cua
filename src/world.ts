@@ -92,7 +92,7 @@ export interface World {
   close(): Promise<void>;
 }
 
-export type Phase = 'starting' | 'looking' | 'thinking' | 'acting' | 'listening' | 'reviewing' | 'paused' | 'closing';
+export type Phase = 'starting' | 'looking' | 'zooming' | 'settling' | 'thinking' | 'acting' | 'listening' | 'reviewing' | 'paused' | 'closing';
 
 /** Where the user follows along. */
 export interface Stage {

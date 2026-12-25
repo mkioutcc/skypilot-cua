@@ -356,7 +356,7 @@ export class Session {
   }
 
   private async look(world: World, signal: AbortSignal, settle = false, preferSnapshot = false) {
-    this.enter('looking');
+    this.enter(settle ? 'settling' : 'looking');
     const start = performance.now();
     if (this.active !== '@cua' && world.follow) this.active = world.follow(this.active);
     const surface = this.surface(world);
@@ -490,6 +490,7 @@ export class Session {
     const waiting = AbortSignal.any([revision, signal]);
     for (const ms of pauses) {
       if (revision.aborted) break;
+      this.enter('settling');
       try {
         if (surface.waitForChange) {
           if (await surface.waitForChange(ms, waiting)) this.stats.eventWakeups++;
@@ -815,11 +816,13 @@ export class Session {
         if (zoom) {
           if (zoom.alias === this.active && sameView(zoom.frame, seen) && zoom.frame.document === seen.document &&
               zoom.frame.controls?.app === seen.controls?.app && zoom.frame.controls?.title === seen.controls?.title) {
+            this.enter('zooming');
             lens = await zoomImage(seen, zoom.area, surface, signal);
           }
           if (!lens) uiDiff = '[Zoom unavailable or view changed. Inspect the full image instead.]';
         } else if (editCandidate?.frame === seen) {
           const [x,y] = editCandidate.at;
+          this.enter('zooming');
           lens = await zoomImage(seen, [Math.max(0,x-160), Math.max(0,y-160), Math.min(seen.width,x+160), Math.min(seen.height,y+160)], surface, signal);
         } else if (previousLensView !== this.active && !this.corrections.length) {
           // Leave a full view after a detail turn (e.g. for a drag), but a
@@ -873,7 +876,8 @@ export class Session {
             task = undefined;
             progress.clear();
             this.timing.mark('validStepMs');
-            this.enter('acting');
+            const reading = this.computer.isObservation(command);
+            this.enter(reading ? 'looking' : 'acting');
             written.push(brief('cua' in command ? {cua:command.cua} : 'locate' in command ? {locate:'[page]'} : command));
             const started = performance.now();
             turn.throwIfAborted();
@@ -883,9 +887,10 @@ export class Session {
             const held = lease?.held;
             const receipt = await this.computer.execute(command, signal, turn);
             if (!held && lease?.held) this.stats.foregroundLoans++;
-            this.stats.inputMs += Math.round(performance.now() - started);
+            const ms = Math.round(performance.now() - started);
+            this.stats[reading ? 'observeMs' : 'inputMs'] += ms;
             this.trace('step', { turn: this.turns, kind: 'cua' in command ? command.cua : 'describe' in command ? 'describe' : 'locate', route: 'driver',
-              delivery: this.computer.delivery, sent: receipt.dispatched, uncertain: !!receipt.uncertain, ms: Math.round(performance.now() - started) });
+              delivery: this.computer.delivery, sent: receipt.dispatched, uncertain: !!receipt.uncertain, ms });
             if ('describe' in command && this.active !== '@cua' && this.surface(world).target) {
               // A schema has no pixels and must not replace the selected visual window.
               this.schema = this.computer.latest;
@@ -1116,6 +1121,7 @@ export class Session {
             break;
           } else if (step.kind === 'wait') {
             waited = true;
+            this.enter('settling');
             this.stage.rest?.(step.ms);
             await followAction(this.stage, step.kind, () => delay(step.ms, undefined, { signal: turn }));
           } else if (step.kind === 'review') {

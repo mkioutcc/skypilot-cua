@@ -206,9 +206,9 @@ export class Conductor {
       rest: ms => this.lease?.rest(ms),
       phase: phase => {
         if (phase === 'closing') return;
-        if (phase !== 'looking' && phase !== 'thinking') this.control = undefined;
+        if (phase === 'starting' || phase === 'acting' || phase === 'listening' || phase === 'reviewing' || phase === 'paused') this.control = undefined;
         if (phase === 'acting') this.clearOldMarks();
-        this.feel(phase === 'acting' || phase === 'listening' || phase === 'reviewing' ? phase : phase === 'paused' ? 'paused' : 'thinking');
+        this.feel(phase === 'starting' ? 'preparing' : phase);
       },
       show: (step, frame) => {
         if (conversation !== this.conversation) return;
@@ -313,7 +313,7 @@ export class Conductor {
       { stage: this.stage(conversation), ledger, speaking: request.speaking });
     this.session = session;
     this.finished = Promise.withResolvers<void>();
-    this.feel('thinking');
+    this.feel('preparing');
     if (request.speaking) this.spoken = session;
     const watch = this.watchEscape();
     const track = setInterval(() => {

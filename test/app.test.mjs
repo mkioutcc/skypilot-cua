@@ -183,7 +183,7 @@ test('submission gives focus back and shows a pill; real bar clicks do not inter
       assert.equal(foreground(), before);
       assert.equal(await bar(`document.querySelector('#card').offsetHeight`), 42);
       assert.equal(await bar(`['orb','pill-label','unfold','go'].every(id => document.getElementById(id).checkVisibility()) && document.querySelector('#go .halt').checkVisibility()`), true);
-      assert.match(await bar(`document.querySelector('#pill-label').innerText`), /正在看畫面/);
+      assert.match(await bar(`document.querySelector('#pill-label').innerText`), /等待模型回覆/);
       await capture('bar', 'pr1-pill.png');
       start.resolve();
       await until(async () => requests.length >= 2 && await bar(`document.querySelector('#card.compact #hold.open')?.dataset.hold === 'holding'`), 'the promoted hold banner');
@@ -529,12 +529,15 @@ test('a requested zoom on a high-resolution window targets the same button witho
         return stream(res,[{click:[Math.floor(Number(size[1])/2),Math.floor(Number(size[2])/2)]}]);
       }
       return stream(res,[{done:'checked',proof:'Verified'}]);
-    }, async ({env,requests}) => {
+    }, async ({env,requests,bar}) => {
+      await bar(watchBar);
       const run = await invoke(['run','--app','SkyPilotFixture','Inspect the green button and click it once'],env);
       const result = JSON.parse(run.output);
       assert.equal(result.kind,'done',run.output);
       assert.equal(result.metrics.dispatched,1);
       assert.equal(result.metrics.focusedFrames,1);
+      const progress = await bar('window.moods.join(" ")');
+      assert.match(progress, /正在讀取畫面.*等待模型回覆.*正在放大檢視.*等待模型回覆.*正在執行操作.*等待畫面更新/);
       assert.equal(events.length,2);
       assert.match(events[1],/^click MINT /);
       assert.doesNotMatch(told(requests[1]),/Numbered badges/);
@@ -774,7 +777,7 @@ test('background work on a named app runs inside the app, and others wait their 
         const pending = call('desktop_run', { goal: 'Click MINT', apps: [{ app: 'SkyPilotFixture' }] });
         await until(async () => release, 'the first model call');
         assert.equal((await call('desktop_status')).structuredContent.phase, 'thinking');
-        assert.match(await bar(`document.getElementById('mood').textContent`), /skypilot-acceptance.*正在看畫面/);
+        assert.match(await bar(`document.getElementById('mood').textContent`), /skypilot-acceptance.*等待模型回覆/);
         const other = JSON.parse((await invoke(['run', 'something else'], env)).output);
         assert.equal(other.kind, 'busy');
         release();

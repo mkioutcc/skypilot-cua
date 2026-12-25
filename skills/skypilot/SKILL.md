@@ -42,6 +42,7 @@ The configured model receives observations, including images and tool results. T
 
 ## Handle the result
 
+- `desktop_status` distinguishes reading the view (`looking`), magnifying it (`zooming`), waiting for a screen update (`settling`), and waiting for the model (`thinking`). These phases are normal progress. Use the existing task and its receipts to follow along.
 - Distinguish delivery, visible changes and the requested outcome. A target changing can mean that an earlier action changed nearby pixels. Only attribute an interruption to focus loss when SkyPilot explicitly reports it. For visual edits, mention any gap, spill or unverified result and inspect it before deciding how to continue. Keep coordinates and internal action options out of the delegated goal.
 - `done`: report the answer and its evidence.
 - `running`: keep the same MCP connection and call `desktop_status` with `{"wait":true}` until it returns the result. A `hold` of `taken` or `waited` means the task is paused for the user: ask them to press Continue in the bar. A `hold` of `ready` means it is waiting for them to leave the mouse and keyboard. If the task finished between calls, read `last` in the idle response. Do not start the task again.

@@ -111,6 +111,10 @@ Use {"cua":"tool_name","args":{...}}. Use list_windows only to find a different 
     return this.hints.apps?.length ? `\n[User's app hints: ${JSON.stringify(this.hints.apps.map(({app}) => app))}]` : '';
   }
 
+  isObservation(step: Action) {
+    return 'cua' in step && this.tools.get(step.cua)?.annotations?.readOnlyHint === true;
+  }
+
   get observation() {
     if (!this.receipts.length) return '[No view yet. Choose your first observation.]';
     const scope = this.desktop && process.platform === 'win32' ? ' Primary display only. Other displays are not in this image.' : '';
