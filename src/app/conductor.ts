@@ -298,7 +298,8 @@ export class Conductor {
     const conversation = this.conversation;
     const page = request.speaking ? undefined : egoRequest(request.goal,request.apps);
     const { instructions, pace, log, visualMarks } = this.setup.preferences();
-    const trace = this.trace = log ? openTrace() : undefined;
+    using trace = log ? openTrace() : undefined;
+    this.trace = trace;
     trace?.('start', { from: request.from === undefined ? 'bar' : 'agent', foreground: request.foreground,
       backgroundOnly: !!request.backgroundOnly, followUp: ledger.turns.length > 0 });
     const origin = this.lastUserWindow() && request.from === undefined ? this.userWindow : undefined;
