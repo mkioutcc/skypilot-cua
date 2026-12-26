@@ -91,12 +91,15 @@ test('stale audio and flushes cannot change the next PTT utterance', () => {
 });
 
 async function microphone(t, coldPress) {
-  const states = [], words = [], sent = [];
+  const states = [], words = [], sent = [], notices = [];
   const child = new EventEmitter();
   child.postMessage = message => sent.push(message);
   child.kill = () => {};
   utilityProcess.fork = () => child;
-  const voice = new Voice(false, { state: mic => states.push(mic), words: (...args) => words.push(args), coldPress });
+  const voice = new Voice(false, {
+    state: mic => states.push(mic), words: (...args) => words.push(args), coldPress,
+    discarded: () => notices.push('discarded'),
+  });
   t.after(() => voice.close());
   if (coldPress) voice.startPtt();
   else voice.start();
@@ -106,7 +109,7 @@ async function microphone(t, coldPress) {
     receive({ type: 'ready' });
     assert.deepEqual(states.at(-1), { state: 'on', mode: 'open', id: 1 });
   }
-  return { voice, states, words, sent, receive };
+  return { voice, states, words, sent, receive, notices };
 }
 
 test('a second press starts immediately and both releases finish before open mic resumes', async t => {
@@ -256,7 +259,7 @@ test('releasing before the recognizer is ready preserves the first press without
 });
 
 test('a canceled or expired first press never becomes a command in the next task', async t => {
-  for (const reason of ['changed', 'timeout', 'overflow', 'replaced', 'empty']) {
+  for (const reason of ['changed', 'timeout', 'overflow', 'replaced', 'replacedAfterReady', 'empty']) {
     let current = true;
     const { voice, states, words, receive } = await microphone(t, () => () => current);
     voice.hear(new Float32Array(1600), 1);
@@ -274,11 +277,63 @@ test('a canceled or expired first press never becomes a command in the next task
     }
     receive({ type: 'ready' });
     if (reason === 'changed') current = false;
+    if (reason === 'replacedAfterReady') voice.startPtt();
     if (reason === 'empty') receive({ type: 'flushed', id: 1 });
     receive({ type: 'words', mode: 'ptt', id: 1, text: 'old', final: true });
     receive({ type: 'flushed', id: 1 });
     assert.ok(states.some(s => s.reason === 'discarded'), reason);
     assert.deepEqual(words, [], reason);
-    assert.equal(states.at(-1).state, reason === 'replaced' ? 'on' : 'off');
+    assert.equal(states.at(-1).state, reason.startsWith('replaced') ? 'on' : 'off');
+  }
+});
+
+test('releasing after warm-up queues the first command ahead of an immediate second press', async t => {
+  for (const ack of ['before', 'after']) {
+    const { voice, states, words, sent, receive } = await microphone(t, () => () => true);
+    voice.hear(new Float32Array(1600), 1);
+    receive({ type: 'ready' });
+    voice.endPtt();
+    if (ack === 'before') voice.flushedAudio(1);
+    voice.startPtt();
+    if (ack === 'after') voice.flushedAudio(1);
+    voice.hear(new Float32Array(1600), 2);
+    assert.deepEqual(sent.slice(1).map(m => [m.type, m.id]),
+      [['mode', 1], ['audio', 1], ['flush', 1], ['mode', 2], ['audio', 2]]);
+    receive({ type: 'words', mode: 'ptt', id: 1, text: 'first', final: true });
+    receive({ type: 'flushed', id: 1 });
+    assert.deepEqual(states.at(-1), { state: 'on', mode: 'ptt', id: 2 });
+    voice.endPtt();
+    voice.flushedAudio(2);
+    receive({ type: 'words', mode: 'ptt', id: 2, text: 'second', final: true });
+    receive({ type: 'flushed', id: 2 });
+    assert.deepEqual(words, [['first', true, 'ptt'], ['second', true, 'ptt']]);
+    assert.ok(!states.some(s => s.reason === 'discarded'));
+  }
+});
+
+test('discarding an invalid first decode reports it without stopping the next recording', async t => {
+  for (const reason of ['changed', 'empty', 'expired']) {
+    let current = true;
+    const { voice, states, words, notices, receive } = await microphone(t, () => () => current);
+    if (reason === 'expired') t.mock.timers.enable({ apis: ['setTimeout'] });
+    voice.hear(new Float32Array(1600), 1);
+    receive({ type: 'ready' });
+    voice.endPtt();
+    voice.startPtt();
+    if (reason === 'changed') current = false;
+    if (reason === 'empty') receive({ type: 'flushed', id: 1 });
+    if (reason === 'expired') {
+      t.mock.timers.tick(1501);
+      t.mock.timers.reset();
+    }
+    receive({ type: 'words', mode: 'ptt', id: 1, text: 'stale', final: true });
+    receive({ type: 'flushed', id: 1 });
+    assert.deepEqual(notices, ['discarded']);
+    assert.deepEqual(states.at(-1), { state: 'on', mode: 'ptt', id: 2 });
+    voice.endPtt();
+    voice.flushedAudio(2);
+    receive({ type: 'words', mode: 'ptt', id: 2, text: 'current', final: true });
+    receive({ type: 'flushed', id: 2 });
+    assert.deepEqual(words, [['current', true, 'ptt']]);
   }
 });

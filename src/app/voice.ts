@@ -7,6 +7,7 @@ import { fetchSpeech, speechFolder, speechReady } from './speech-model.js';
 type Events = {
   state: (mic: Microphone) => void;
   words: (text: string, final: boolean, mode: VoiceMode) => void;
+  discarded?: () => void;
   coldPress?: () => (() => boolean) | undefined;
 };
 
@@ -21,8 +22,9 @@ export class Voice {
   private nextId = 0;
   private activeId = 0;
   private audioTargetId = 0;
-  private cold?: { id: number; current: () => boolean; packets: Float32Array[]; expires?: number };
+  private cold?: { id: number; current: () => boolean; packets: Float32Array[] };
   private readonly flushing = new Map<number, {
+    guard?: { current: () => boolean; expires: number };
     audioTimer?: NodeJS.Timeout; decodeTimer?: NodeJS.Timeout; receivedFinal: boolean;
   }>();
 
@@ -80,9 +82,10 @@ export class Voice {
     if (!id) return;
     if (this.cold && !this.cold.current()) return this.discardCold();
     this.activeId = 0;
-    // Loading must fit within the same decode budget as an ordinary release.
-    if (this.cold) this.cold.expires = performance.now() + 1500;
-    this.flushing.set(id, { receivedFinal: false, audioTimer: setTimeout(() => this.flushedAudio(id), 600) });
+    // A ready decoder can queue another press. Keep the first one's safety checks until its final.
+    const guard = this.cold && { current: this.cold.current, expires: performance.now() + 1500 };
+    if (this.ready) this.cold = undefined;
+    this.flushing.set(id, { guard, receivedFinal: false, audioTimer: setTimeout(() => this.flushedAudio(id), 600) });
     this.events.state({ state: 'flushing', id });
   }
 
@@ -94,29 +97,33 @@ export class Voice {
     if (this.audioTargetId === id) this.audioTargetId = 0;
     if (!this.ready && this.cold && !this.cold.packets.length) return this.discardCold();
     if (this.ready) this.post({ type: 'flush', id });
-    const expires = this.cold?.expires;
-    entry.decodeTimer = setTimeout(() => this.cold?.id === id ? this.discardCold() : this.finishFlush(id),
-      expires ? Math.max(0, expires - performance.now()) : 1500);
+    entry.decodeTimer = setTimeout(() => this.finishFlush(id),
+      entry.guard ? Math.max(0, entry.guard.expires - performance.now()) : 1500);
   }
 
   private discardCold() {
     if (!this.cold) return;
     const { id } = this.cold;
+    if (this.flushing.has(id)) return this.finishFlush(id);
     this.cold = undefined;
     this.events.state({ state: 'failed', reason: 'discarded' });
-    if (this.flushing.has(id)) this.finishFlush(id, true);
-    else this.restore();
+    this.restore();
   }
 
-  private finishFlush(id: number, discarded = false) {
+  private finishFlush(id: number) {
     const entry = this.flushing.get(id);
     if (!entry) return;
     clearTimeout(entry.audioTimer);
     clearTimeout(entry.decodeTimer);
     if (this.cold?.id === id) this.cold = undefined;
     this.flushing.delete(id);
-    if (!discarded && !entry.receivedFinal && !this.activeId) this.events.words('', true, 'ptt');
-    if (!this.activeId && !this.flushing.size) this.restore();
+    const idle = !this.activeId && !this.flushing.size;
+    if (!entry.receivedFinal && entry.guard) {
+      // A failed mic state stops the recorder, including a newer press.
+      if (idle) this.events.state({ state: 'failed', reason: 'discarded' });
+      else this.events.discarded?.();
+    } else if (!entry.receivedFinal && !this.activeId) this.events.words('', true, 'ptt');
+    if (idle) this.restore();
   }
 
   private restore() {
@@ -180,27 +187,24 @@ export class Voice {
         this.ready = true;
         const cold = this.cold;
         if (cold) {
-          if (!cold.current() || (cold.expires && performance.now() >= cold.expires)) return this.discardCold();
           const { id } = cold;
+          const guard = this.flushing.get(id)?.guard;
+          if (!cold.current() || (guard && performance.now() >= guard.expires)) return this.discardCold();
           this.post({ type: 'mode', mode: 'ptt', id });
           for (const samples of cold.packets) this.post({ type: 'audio', id, samples });
           cold.packets = [];
-          if (cold.expires && !this.audioTargetId) this.post({ type: 'flush', id });
+          if (guard && !this.audioTargetId) this.post({ type: 'flush', id });
         } else if (this.mode === 'off') this.idle();
         else this.activate(this.mode);
       } else if (message.type === 'flushed') {
-        // A recognized final already cleared the cold press. Don't hide an empty result.
-        if (this.cold?.id === message.id) this.discardCold();
-        else this.finishFlush(message.id);
+        this.finishFlush(message.id);
       } else {
         if (message.mode === 'ptt' && message.final) {
           const entry = this.flushing.get(message.id);
           if (!entry || entry.receivedFinal) return;
-          const cold = this.cold;
-          if (cold?.id === message.id) {
-            if (!cold.current() || (cold.expires && performance.now() >= cold.expires)) return this.discardCold();
-            this.cold = undefined;
-          }
+          const { guard } = entry;
+          if (guard && (!guard.current() || performance.now() >= guard.expires)) return this.finishFlush(message.id);
+          if (this.cold?.id === message.id) this.cold = undefined;
           entry.receivedFinal = true;
         } else if (message.id !== this.activeId) return;
         this.events.words(message.text, message.final, message.mode);
