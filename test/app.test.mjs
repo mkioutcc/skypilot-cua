@@ -1107,6 +1107,52 @@ test('a first-time user sets up the model in the settings and the next request u
   }, { model: false });
 });
 
+test('a reused microphone keeps each press and tail free of the previous speech and the gap between presses', options, async () => {
+  await withApp(() => assert.fail('No model request expected.'), async ({ bar }) => {
+    const recorded = await bar(`(async () => {
+      const context = new OfflineAudioContext(1, 6144, 16000);
+      await context.audioWorklet.addModule(new URL('../dist/app/worklet.js', location.href));
+      const collector = new AudioWorkletNode(context, 'collector', { numberOfOutputs: 0 });
+      const input = context.createBufferSource();
+      input.buffer = context.createBuffer(1, context.length, context.sampleRate);
+      const samples = input.buffer.getChannelData(0);
+      // Distinct PCM for open mic, two 1792-sample presses and the gap during decoding.
+      samples.fill(.125, 0, 1536);
+      samples.fill(.25, 1536, 3328);
+      samples.fill(-.25, 3328, 4096);
+      samples.fill(.5, 4096, 5888);
+      const packets = [];
+      const flushed = new Promise(resolve => {
+        collector.port.onmessage = ({ data }) => {
+          if (data.samples) packets.push([data.id, data.samples.length, Math.min(...data.samples), Math.max(...data.samples)]);
+          else {
+            packets.push([data.id, data.type]);
+            if (data.id === 3) resolve();
+          }
+        };
+      });
+      input.connect(collector);
+      input.start();
+      const boundaries = [1536, 3328, 4096, 5888].map(n => context.suspend(n / context.sampleRate));
+      collector.port.postMessage({ type: 'start', id: 1 });
+      const rendered = context.startRendering();
+      for (const [i, boundary] of boundaries.entries()) {
+        await boundary;
+        collector.port.postMessage({ type: i % 2 ? 'flush' : 'start', id: i < 2 ? 2 : 3 });
+        await context.resume();
+      }
+      await rendered;
+      await Promise.race([flushed, new Promise(resolve => setTimeout(resolve, 1000))]);
+      collector.port.close();
+      return packets;
+    })()`);
+    assert.deepEqual(recorded, [
+      [2, 1600, .25, .25], [2, 192, .25, .25], [2, 'flushed'],
+      [3, 1600, .5, .5], [3, 192, .5, .5], [3, 'flushed'],
+    ]);
+  }, { settings: { hidden: true } });
+});
+
 const speech = process.env.SKYPILOT_TEST_SPEECH ?? join(homedir(), '.skypilot', 'speech', 'paraformer-zh-en');
 const wav = resolve(process.env.SKYPILOT_TEST_WAV ?? '.audit/say0.wav');
 test('PTT leaves Settings in front and restores the expanded bar only after Settings closes',

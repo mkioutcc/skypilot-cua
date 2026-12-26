@@ -159,8 +159,8 @@ export class Voice {
     this.post({ type: 'load', folder: speechFolder, traditional: this.traditional });
   }
 
-  hear(samples: Float32Array) {
-    if (this.ready && this.audioTargetId) this.post({ type: 'audio', samples, id: this.audioTargetId });
+  hear(samples: Float32Array, id: number) {
+    if (this.ready && id && id === this.audioTargetId) this.post({ type: 'audio', samples, id });
   }
 
   fail(reason: Extract<Microphone, { state: 'failed' }>['reason']) {

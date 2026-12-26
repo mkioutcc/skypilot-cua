@@ -111,10 +111,11 @@ test('a second press starts immediately and both releases finish before open mic
   const samples = new Float32Array(1600);
   voice.startPtt();
   voice.endPtt();
-  voice.hear(samples);
+  voice.hear(samples, 2);
   voice.startPtt();
   voice.flushedAudio(2);
-  voice.hear(samples);
+  voice.hear(samples, 2); // A late IPC packet cannot become part of the next press.
+  voice.hear(samples, 3);
   assert.deepEqual(sent.slice(-5), [
     { type: 'mode', mode: 'ptt', id: 2 }, { type: 'audio', samples, id: 2 }, { type: 'flush', id: 2 },
     { type: 'mode', mode: 'ptt', id: 3 }, { type: 'audio', samples, id: 3 },
