@@ -107,11 +107,14 @@ export class Conductor {
   /** Never turn a delayed first press into a correction for a different task. */
   coldPress() {
     if (this.busy) return;
-    const epoch = this.speechEpoch;
+    const epoch = this.speechEpoch, conversation = this.conversation;
     const owner = identify(foreground());
     if (!owner) return;
-    return () => epoch === this.speechEpoch && !this.busy &&
-      foreground() === owner.window_id && belongsTo(owner.window_id, owner.pid);
+    return () => {
+      if (conversation !== this.conversation) return null;
+      return epoch === this.speechEpoch && !this.busy &&
+        foreground() === owner.window_id && belongsTo(owner.window_id, owner.pid);
+    };
   }
 
   lastUserWindow(now = foreground()) {

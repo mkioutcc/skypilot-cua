@@ -12,7 +12,11 @@ const hooks = registerHooks({
   resolve(name, context, next) {
     const stub = name === 'electron' ? 'export let shell, BrowserWindow, desktopCapturer, screen; export const utilityProcess = {};' :
       name.endsWith('/speech-model.js') ? 'export const speechReady = async () => true; export let fetchSpeech, speechFolder;' :
-      name.endsWith('/win32.js') ? 'export const watchForeground = () => ({enabled:0,close(){}}); export let belongsTo, captureRect, desktopReachable, device, foreground, identify, nonActivating, ownedBy, raise, refusesInput, standaloneWindow, toolWindow, windowAt, windowRect, wake;' : undefined;
+      name.endsWith('/win32.js') ? `
+        export const watchForeground = () => ({enabled:0,close(){}}), foreground = () => 1;
+        export const identify = window_id => ({window_id, pid: 2}), belongsTo = () => true;
+        export let captureRect, desktopReachable, device, nonActivating, ownedBy, raise, refusesInput, standaloneWindow, toolWindow, windowAt, windowRect, wake;
+      ` : undefined;
     return stub ? { url: `data:text/javascript,${encodeURIComponent(stub)}`, shortCircuit: true } : next(name, context);
   },
 });
@@ -308,6 +312,30 @@ test('releasing after warm-up queues the first command ahead of an immediate sec
     receive({ type: 'flushed', id: 2 });
     assert.deepEqual(words, [['first', true, 'ptt'], ['second', true, 'ptt']]);
     assert.ok(!states.some(s => s.reason === 'discarded'));
+  }
+});
+
+test('a new chat stays clear of old speech and discard notices, even during the next press', async t => {
+  for (const when of ['held', 'loading', 'next']) {
+    const bar = { window: { hookWindowMessage() {} }, promote() {}, send() {} };
+    const conductor = new Conductor({ bar, overlay: { erase() {} } });
+    const { voice, states, words, notices, receive } = await microphone(t, () => conductor.coldPress());
+    voice.hear(new Float32Array(1600), 1);
+    if (when !== 'loading') receive({ type: 'ready' });
+    if (when !== 'held') {
+      voice.endPtt();
+      voice.flushedAudio(1);
+    }
+    conductor.reset();
+    if (when === 'loading') receive({ type: 'ready' });
+    if (when === 'next') voice.startPtt();
+    receive({ type: 'words', mode: 'ptt', id: 1, text: 'old preview', final: false });
+    if (when === 'held') voice.endPtt();
+    receive({ type: 'flushed', id: 1 });
+    assert.deepEqual(words, []);
+    assert.deepEqual(notices, []);
+    assert.ok(!states.some(s => s.state === 'failed'));
+    assert.equal(states.at(-1).state, when === 'next' ? 'on' : 'off');
   }
 });
 

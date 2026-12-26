@@ -4,11 +4,14 @@ import type { FromListener, ToListener } from './listen.js';
 import type { Microphone, VoiceMode } from './messages.js';
 import { fetchSpeech, speechFolder, speechReady } from './speech-model.js';
 
+// false reports an invalid recording. null belongs to a previous conversation.
+type ColdCheck = () => boolean | null;
+
 type Events = {
   state: (mic: Microphone) => void;
   words: (text: string, final: boolean, mode: VoiceMode) => void;
   discarded?: () => void;
-  coldPress?: () => (() => boolean) | undefined;
+  coldPress?: () => ColdCheck | undefined;
 };
 
 /** Turns microphone sound into words on this computer. */
@@ -22,9 +25,9 @@ export class Voice {
   private nextId = 0;
   private activeId = 0;
   private audioTargetId = 0;
-  private cold?: { id: number; current: () => boolean; packets: Float32Array[] };
+  private cold?: { id: number; current: ColdCheck; packets: Float32Array[] };
   private readonly flushing = new Map<number, {
-    guard?: { current: () => boolean; expires: number };
+    guard?: { current: ColdCheck; expires: number };
     audioTimer?: NodeJS.Timeout; decodeTimer?: NodeJS.Timeout; receivedFinal: boolean;
   }>();
 
@@ -101,12 +104,19 @@ export class Voice {
       entry.guard ? Math.max(0, entry.guard.expires - performance.now()) : 1500);
   }
 
+  private reportDiscard(current: ColdCheck, idle = true) {
+    if (current() === null) return;
+    // A failed mic state would stop a newer recording.
+    if (idle) this.events.state({ state: 'failed', reason: 'discarded' });
+    else this.events.discarded?.();
+  }
+
   private discardCold() {
     if (!this.cold) return;
-    const { id } = this.cold;
+    const { id, current } = this.cold;
     if (this.flushing.has(id)) return this.finishFlush(id);
     this.cold = undefined;
-    this.events.state({ state: 'failed', reason: 'discarded' });
+    this.reportDiscard(current);
     this.restore();
   }
 
@@ -118,11 +128,8 @@ export class Voice {
     if (this.cold?.id === id) this.cold = undefined;
     this.flushing.delete(id);
     const idle = !this.activeId && !this.flushing.size;
-    if (!entry.receivedFinal && entry.guard) {
-      // A failed mic state stops the recorder, including a newer press.
-      if (idle) this.events.state({ state: 'failed', reason: 'discarded' });
-      else this.events.discarded?.();
-    } else if (!entry.receivedFinal && !this.activeId) this.events.words('', true, 'ptt');
+    if (!entry.receivedFinal && entry.guard) this.reportDiscard(entry.guard.current, idle);
+    else if (!entry.receivedFinal && !this.activeId) this.events.words('', true, 'ptt');
     if (idle) this.restore();
   }
 
@@ -199,6 +206,7 @@ export class Voice {
       } else if (message.type === 'flushed') {
         this.finishFlush(message.id);
       } else {
+        if (!message.final && this.cold?.id === message.id && this.cold.current() === null) return;
         if (message.mode === 'ptt' && message.final) {
           const entry = this.flushing.get(message.id);
           if (!entry || entry.receivedFinal) return;
