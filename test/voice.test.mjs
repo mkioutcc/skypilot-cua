@@ -291,6 +291,33 @@ test('a canceled or expired first press never becomes a command in the next task
   }
 });
 
+test('discarding a held first press waits for release before honoring the open mic toggle', async t => {
+  for (const toggle of ['before', 'after', 'muted']) {
+    let current = true;
+    const { voice, states, words, sent, receive } = await microphone(t, () => () => current);
+    if (toggle !== 'after') {
+      receive({ type: 'ready' });
+      voice.start();
+    }
+    current = false;
+    voice.hear(new Float32Array(1600), 1);
+    if (toggle === 'after') {
+      voice.start();
+      receive({ type: 'ready' });
+    }
+    if (toggle === 'muted') voice.stop();
+    assert.equal(states.at(-1).state, 'off');
+    assert.ok(!states.some(s => s.mode === 'open'), 'the tail belongs to the discarded press');
+    voice.endPtt();
+    voice.hear(new Float32Array(1600), 1);
+    receive({ type: 'words', mode: 'ptt', id: 1, text: 'discarded', final: true });
+    assert.ok(!sent.some(m => m.type === 'audio'));
+    assert.deepEqual(words, []);
+    if (toggle === 'muted') assert.equal(states.at(-1).state, 'off');
+    else assert.deepEqual(states.at(-1), { state: 'on', mode: 'open', id: 2 });
+  }
+});
+
 test('releasing after warm-up queues the first command ahead of an immediate second press', async t => {
   for (const ack of ['before', 'after']) {
     const { voice, states, words, sent, receive } = await microphone(t, () => () => true);

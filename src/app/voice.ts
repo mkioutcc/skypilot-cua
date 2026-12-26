@@ -25,6 +25,7 @@ export class Voice {
   private nextId = 0;
   private activeId = 0;
   private audioTargetId = 0;
+  private held = false;
   private cold?: { id: number; current: ColdCheck; packets: Float32Array[] };
   private readonly flushing = new Map<number, {
     guard?: { current: ColdCheck; expires: number };
@@ -46,7 +47,7 @@ export class Voice {
   }
 
   start() {
-    if (this.mode === 'ptt') this.returnToOpen = true;
+    if (this.held || this.mode === 'ptt') this.returnToOpen = true;
     else if (this.mode === 'off') this.activate('open');
   }
 
@@ -59,6 +60,7 @@ export class Voice {
   }
 
   startPtt() {
+    if (this.held) return;
     if (this.cold && this.flushing.has(this.cold.id)) this.discardCold();
     if (this.mode === 'ptt' && (this.activeId || !this.ready)) return;
     if (this.mode === 'open') {
@@ -71,10 +73,14 @@ export class Voice {
       const current = this.events.coldPress?.();
       if (current) this.cold = { id: ++this.nextId, current, packets: [] };
     }
+    this.held = true;
     this.activate('ptt');
   }
 
   endPtt() {
+    const discarded = this.held && this.mode === 'off';
+    this.held = false;
+    if (discarded) return this.restore();
     if (this.mode !== 'ptt') return;
     // Let a first-use download finish without opening the microphone afterwards.
     const id = this.activeId;
@@ -117,6 +123,8 @@ export class Voice {
     if (this.flushing.has(id)) return this.finishFlush(id);
     this.cold = undefined;
     this.reportDiscard(current);
+    // A held key still owns the tail, even if open mic was requested in the meantime.
+    if (this.held) return this.idle();
     this.restore();
   }
 
@@ -245,7 +253,7 @@ export class Voice {
     this.events.state({ state: 'off' });
     clearTimeout(this.rest);
     // Keep the decoder warm for the next press, but never cancel a pending download.
-    if (this.process) this.rest = setTimeout(() => this.close(), 60000);
+    if (this.process && !this.held) this.rest = setTimeout(() => this.close(), 60000);
   }
 
   close() {
@@ -257,6 +265,7 @@ export class Voice {
       clearTimeout(entry.decodeTimer);
     }
     this.flushing.clear();
+    this.held = false;
     this.cold = undefined;
     this.activeId = this.audioTargetId = 0;
     this.mode = 'off';
