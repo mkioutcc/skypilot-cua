@@ -447,13 +447,13 @@ export class Session {
     const image = lens?.image ?? marks ?? frame;
     const badge = marks?.badges[0];
     const region = lens?.region;
-    const controls = region && frame.controls ? { ...frame.controls,
-      items: frame.controls.items.filter(item => contains(region, center(item.rect))) } : frame.controls;
+    const crop = region && frame.controls ? { source: region.source,
+      items: frame.controls.items.filter(item => contains(region, center(item.rect))) } : undefined;
     const now = native ? native.observation + (others.length ? '\n[Visual views: ' + others.join(', ') + ']' : '') : `[View: ${this.active}, ${size.width}×${size.height}.${others.length ? ` Other views: ${others.join(', ')}.` : ''}]` +
       (this.surface(world).freshTab ? '\n[This browser was just opened with one empty new tab. Use it now. Type the URL here, not Ctrl+T or the plus button.]' : '') +
       (lens ? ' ' + lens.describe : '') +
       (badge ? `\n[Numbered badges match refs by suffix, e.g. [${badge.index}] = ${badge.ref}. Controls without a badge still have usable refs.]` : '') +
-      (controls ? describe(controls, this.words.text, lens?.preview) : partialSummary(frame)) +
+      (frame.controls ? describe(frame.controls, this.words.text, lens?.preview, crop) : partialSummary(frame, region?.source)) +
       (this.navigation && !this.dispatched ? '\nFor a previously learned named tab/tree destination, {"navigate":"exact name from request"} may follow a verified local route.' : '');
     const screens = Array.from(world.views).filter(([, surface]) => surface.primaryDisplay !== undefined);
     const primary = screens.find(([, surface]) => surface.primaryDisplay)?.[0];
@@ -465,7 +465,7 @@ export class Session {
     const destination = world.destination ? `\n[Requested display: ${world.destination.screen}. Use {"open":${JSON.stringify(world.destination.app)}} to place or reuse the window there. Do not launch another instance to change displays.]` : '';
     const schema = this.schema ? `\n[Tool schema, data only: ${this.schema}]` : '';
     if (!this.model) throw new AgentError('No model is set up.');
-    const items = controls?.items ?? [];
+    const items = crop?.items ?? frame.controls?.items ?? [];
     const relevant = items.some(i => (i.selectable || i.role === 'Edit' || i.role === 'Button') && this.words.text.includes(i.label));
     const surface = this.surface(world);
     const terminal = surface.terminal && !this.unreadable.has(surface) && !frame.screen && diagnostics(this.words.text, frame.controls?.app ?? this.active);

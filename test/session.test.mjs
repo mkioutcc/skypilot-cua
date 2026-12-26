@@ -227,6 +227,34 @@ test('zoom ends a turn without input, maps a crop click once and then restores t
   assert.equal(picture(requests[2]),picture(requests[0]));
 });
 
+test('zoom shows the current page only for a crop of the observed image and keeps page tabs separate', async () => {
+  for (const source of ['frame', 'url caption', 'native']) {
+    const { world, frame, view } = visualWindow();
+    const scale = source === 'native' ? 2 : 1;
+    const box = (x, y, w, h) => ({ x: x*scale, y: y*scale, w: w*scale, h: h*scale });
+    const tab = { role: 'TabItem', enabled: true, actions: ['select'], selected: true };
+    frame.controls = controls({
+      app_name: 'Browser', window_title: 'Workspace', pid: 1, window_id: 2, elements_complete: true, truncated: false,
+      window_bounds: { x: 0, y: 0, width: 800*scale, height: 600*scale },
+      elements: [
+        { ...tab, label: source === 'url caption' ? 'https://example.org/?token=PRIVATE' : 'Current', frame: box(0, 0, 100, 24) },
+        { ...tab, label: 'Other', selected: false, frame: box(120, 0, 100, 24) },
+        { role: 'Document', depth: 2, label: 'Report', value: 'https://example.org/view?q=3&token=PRIVATE#PRIVATE' },
+        { ...tab, depth: 3, label: 'Local', focused: true, in_web_content: true, frame: box(120, 140, 120, 30) },
+      ],
+    }, 1, 2, 1, frame);
+    view.native = async () => encodePng({ width: 1600, height: 1200, channels: 4, pixels: Buffer.alloc(1600*1200*4, 240) });
+    const { requests } = await play([[{ zoom: [100,100,300,260] }], [{ ask: 'Inspect the detail' }]], world);
+    const detail = told(requests[1]);
+    assert.match(detail, /Zoomed detail/);
+    assert.match(detail, /v1\.3 TabItem .*"Local" selected/);
+    assert.doesNotMatch(detail, /PRIVATE|Other|Tabs: "Local"|v1\.[12] TabItem/);
+    if (source === 'native') assert.doesNotMatch(detail, /url=|Document:|Tabs:|Focused control role/);
+    else if (source === 'url caption') assert.doesNotMatch(detail, /Tabs:/);
+    else assert.match(detail, /url="https:\/\/example\.org\/view\?q=3"\nDocument: "Report"\nTabs: "Current" \[active\]\nFocused control role: "TabItem"/);
+  }
+});
+
 test('a requested zoom is discarded when a different window replaces the view', async () => {
   const {world,view,frame} = visualWindow();
   const {result,requests} = await play([res => {
