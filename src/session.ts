@@ -1388,9 +1388,9 @@ export class Session {
         }
       }
       // A correction can replace the label or add work. Keep the control receipt, but let the model check the result.
+      const revisedReadback = 'Click sent once. Check the result against the revised request. Do not repeat the click.';
       if (requestedNumber && this.corrections.length) {
-        fact += (fact ? ' ' : '') + 'Check the result against the revised request.';
-        if (readback) fact += ' Do not repeat the click.';
+        fact += (fact ? ' ' : '') + (readback ? revisedReadback : 'Check the result against the revised request.');
         readback = undefined;
       }
       if (writing && condition && 'field' in condition && !revision.aborted) {
@@ -1411,7 +1411,11 @@ export class Session {
         const start = performance.now();
         const number = await readNumber(readback, seen, frame, async () => frame = await see(), signal);
         this.stats.readbackMs += Math.round(performance.now() - start);
-        if (await this.hasPendingSteers()) continue;
+        if (await this.hasPendingSteers()) {
+          // The control state may have changed during OCR or the final observation.
+          this.tell('user', `[${revisedReadback}]`);
+          continue;
+        }
         if (number && !revision.aborted) {
           this.stats.verifiedNumbers++;
           const proof = readback.prefix + ': ' + number;

@@ -871,7 +871,7 @@ test('a revised number request gets one click and a fresh view for the model to 
     ], world, { goal: 'Click once and read Verified.' });
     assert.deepEqual(sent(world), ['click']);
     assert.equal(result.answer, 'Checked');
-    assert.match(told(requests[2]), /revised request.*Do not repeat the click/);
+    assert.match(told(requests[2]), /Click sent once.*revised request.*Do not repeat the click/);
   }
 });
 
