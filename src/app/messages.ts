@@ -13,7 +13,7 @@ export type Microphone =
   | { state: 'on'; mode: VoiceMode; id: number }
   | { state: 'flushing'; id: number }
   | { state: 'downloading'; share: number; mode: VoiceMode }
-  | { state: 'failed'; reason: 'denied' | 'missing' | 'download' | 'engine' };
+  | { state: 'failed'; reason: 'denied' | 'missing' | 'download' | 'engine' | 'discarded' };
 
 export type ToBar =
   | { type: 'activity'; name: string; returned?: boolean; ms?: number }

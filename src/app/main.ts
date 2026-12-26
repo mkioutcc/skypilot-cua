@@ -85,6 +85,7 @@ async function begin(background: boolean) {
     },
   });
   const voice: Voice = new Voice(/^zh-(tw|hk|mo|hant)/i.test(locale), {
+    coldPress: () => conductor.coldPress(),
     state: mic => bar.send({ type: 'mic', mic, open: voice.open }),
     words: (words, final, mode) => conductor.hear(words, final, mode),
   });

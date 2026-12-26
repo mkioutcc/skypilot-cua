@@ -41,7 +41,8 @@ export class Conductor {
   private mood: Mood = 'idle';
   private control?: 'waiting' | 'taken' | 'typing' | 'pointing';
   private userWindow?: WindowTarget;
-  private readonly focus = new FocusHistory(() => this.busy);
+  private speechEpoch = 0;
+  private readonly focus = new FocusHistory(() => this.busy, () => this.speechEpoch++);
   private approve?: () => void;
   private task?: Request;
   private target?: WindowTarget;
@@ -102,6 +103,16 @@ export class Conductor {
   }
 
   clearFocusHistory() { this.focus.clear(); }
+
+  /** Never turn a delayed first press into a correction for a different task. */
+  coldPress() {
+    if (this.busy) return;
+    const epoch = this.speechEpoch;
+    const owner = identify(foreground());
+    if (!owner) return;
+    return () => epoch === this.speechEpoch && !this.busy &&
+      foreground() === owner.window_id && belongsTo(owner.window_id, owner.pid);
+  }
 
   lastUserWindow(now = foreground()) {
     if (now && !this.ours(now) && !this.lease?.owns(now)) this.userWindow = identify(now);
@@ -329,6 +340,7 @@ export class Conductor {
   }
 
   private async run(request: Request, ledger: ConversationLedger, gone: AbortSignal): Promise<Result> {
+    this.speechEpoch++;
     const conversation = this.conversation;
     const page = request.speaking ? undefined : egoRequest(request.goal,request.apps);
     const { instructions, pace, log, visualMarks } = this.setup.preferences();
@@ -434,6 +446,7 @@ export class Conductor {
   }
 
   stop() {
+    this.speechEpoch++;
     this.session?.stop();
     clearTimeout(this.pendingWords);
   }

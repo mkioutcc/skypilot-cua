@@ -12,8 +12,9 @@ export class FocusHistory {
   private recent: Recent[] = [];
   private readonly watcher;
 
-  constructor(busy: () => boolean) {
+  constructor(busy: () => boolean, changed?: () => void) {
     this.watcher = watchForeground((window, source) => {
+      changed?.();
       if (!busy()) this.remember(window, source);
     });
   }

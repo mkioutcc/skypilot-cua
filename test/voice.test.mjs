@@ -90,19 +90,22 @@ test('stale audio and flushes cannot change the next PTT utterance', () => {
   ]);
 });
 
-async function microphone(t) {
+async function microphone(t, coldPress) {
   const states = [], words = [], sent = [];
   const child = new EventEmitter();
   child.postMessage = message => sent.push(message);
   child.kill = () => {};
   utilityProcess.fork = () => child;
-  const voice = new Voice(false, { state: mic => states.push(mic), words: (...args) => words.push(args) });
+  const voice = new Voice(false, { state: mic => states.push(mic), words: (...args) => words.push(args), coldPress });
   t.after(() => voice.close());
-  voice.start();
+  if (coldPress) voice.startPtt();
+  else voice.start();
   await delay(0);
   const receive = message => child.emit('message', message);
-  receive({ type: 'ready' });
-  assert.deepEqual(states.at(-1), { state: 'on', mode: 'open', id: 1 });
+  if (!coldPress) {
+    receive({ type: 'ready' });
+    assert.deepEqual(states.at(-1), { state: 'on', mode: 'open', id: 1 });
+  }
   return { voice, states, words, sent, receive };
 }
 
@@ -229,4 +232,53 @@ test('PTT shows partial words but starts nothing before release; empty finals on
   assert.deepEqual(events, [{ type: 'words', text: '打開小畫家', final: false }, { type: 'words', text: '', final: true }]);
   conductor.hear('打開小畫家畫一隻貓', true, 'ptt');
   assert.deepEqual(events.at(-1), ['request', '打開小畫家畫一隻貓', false]);
+});
+
+test('releasing before the recognizer is ready preserves the first press without reopening the mic', async t => {
+  const { voice, states, words, sent, receive } = await microphone(t, () => () => true);
+  const first = new Float32Array(1600).fill(.5), tail = new Float32Array(128).fill(.25);
+  voice.hear(first, 1);
+  voice.endPtt();
+  voice.hear(tail, 1);
+  voice.flushedAudio(1);
+  assert.equal(states.at(-1).state, 'flushing');
+  assert.equal(sent.filter(m => m.type === 'audio').length, 0);
+  receive({ type: 'ready' });
+  assert.deepEqual(sent.slice(-4), [
+    { type: 'mode', mode: 'ptt', id: 1 }, { type: 'audio', samples: first, id: 1 },
+    { type: 'audio', samples: tail, id: 1 }, { type: 'flush', id: 1 },
+  ]);
+  receive({ type: 'words', mode: 'ptt', id: 1, text: '不要送出', final: true });
+  receive({ type: 'flushed', id: 1 });
+  assert.deepEqual(words, [['不要送出', true, 'ptt']]);
+  assert.equal(states.filter(s => s.state === 'on').length, 1);
+  assert.equal(states.at(-1).state, 'off');
+});
+
+test('a canceled or expired first press never becomes a command in the next task', async t => {
+  for (const reason of ['changed', 'timeout', 'overflow', 'replaced', 'empty']) {
+    let current = true;
+    const { voice, states, words, receive } = await microphone(t, () => () => current);
+    voice.hear(new Float32Array(1600), 1);
+    if (reason === 'overflow') {
+      for (let i = 0; i < 20; i++) voice.hear(new Float32Array(1600), 1);
+    } else {
+      if (reason === 'timeout') t.mock.timers.enable({ apis: ['setTimeout'] });
+      voice.endPtt();
+      voice.flushedAudio(1);
+      if (reason === 'timeout') {
+        t.mock.timers.tick(1501);
+        t.mock.timers.reset();
+      }
+      if (reason === 'replaced') voice.startPtt();
+    }
+    receive({ type: 'ready' });
+    if (reason === 'changed') current = false;
+    if (reason === 'empty') receive({ type: 'flushed', id: 1 });
+    receive({ type: 'words', mode: 'ptt', id: 1, text: 'old', final: true });
+    receive({ type: 'flushed', id: 1 });
+    assert.ok(states.some(s => s.reason === 'discarded'), reason);
+    assert.deepEqual(words, [], reason);
+    assert.equal(states.at(-1).state, reason === 'replaced' ? 'on' : 'off');
+  }
 });
