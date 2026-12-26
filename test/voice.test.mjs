@@ -147,14 +147,37 @@ test('a timed-out decode cannot submit words or close a later capture', async t 
   assert.deepEqual(states.at(-1), { state: 'on', mode: 'ptt', id: 3 });
 });
 
-function task() {
+test('stop discards a held correction and its late result without clearing the next press', async t => {
+  for (const hasWords of [true, false]) {
+    const { voice, states, words, receive } = await microphone(t);
+    const { conductor, events } = task(() => voice.cancelPtt());
+    voice.startPtt();
+    conductor.stop();
+    assert.deepEqual(events.at(-1), { type: 'words', text: '', final: true });
+    receive({ type: 'words', text: 'old', final: false, mode: 'ptt', id: 2 });
+    voice.endPtt();
+    voice.flushedAudio(2);
+    voice.startPtt();
+    receive({ type: 'words', text: 'new', final: false, mode: 'ptt', id: 3 });
+    voice.endPtt();
+    voice.flushedAudio(3);
+    if (hasWords) receive({ type: 'words', text: 'old', final: true, mode: 'ptt', id: 2 });
+    receive({ type: 'flushed', id: 2 });
+    receive({ type: 'words', text: 'new request', final: true, mode: 'ptt', id: 3 });
+    receive({ type: 'flushed', id: 3 });
+    assert.deepEqual(words, [['', true, 'open'], ['new', false, 'ptt'], ['new request', true, 'ptt']]);
+    assert.deepEqual(states.at(-1), { state: 'on', mode: 'open', id: 4 });
+  }
+});
+
+function task(cancelPtt) {
   const events = [];
   const session = {
     steer: words => events.push(['steer', words]), stop: () => events.push(['stop']),
     hear: (words, final) => events.push(['hear', words, final]),
   };
   const bar = { send: message => events.push(message), window: { hookWindowMessage() {} } };
-  const conductor = new Conductor({ bar });
+  const conductor = new Conductor({ bar, cancelPtt });
   conductor.lease = { heard: () => events.push(['approved']), resume: () => events.push(['resume']) };
   conductor.request = (words, speaking = false) => {
     events.push(['request', words, speaking]);
@@ -187,18 +210,19 @@ test('switching to PTT stops speculative speech rather than finishing the open-m
   }
 });
 
-test('a voice final waits for a closing task and only starts in the same conversation', async () => {
-  for (const reset of [false, true]) {
+test('a PTT final waits for natural closure but cannot start after stop or reset', async () => {
+  for (const ending of ['natural', 'stop', 'reset']) {
     const { conductor, events } = task();
     conductor.session = { steer() { throw new Error('This task has already ended.'); } };
     const finished = conductor.finished = Promise.withResolvers();
     conductor.hear('打開計算機', true, 'ptt');
     assert.deepEqual(events.filter(Array.isArray), []);
     conductor.session = undefined;
-    if (reset) conductor.ledger = new ConversationLedger();
+    if (ending === 'stop') conductor.stop();
+    if (ending === 'reset') conductor.ledger = new ConversationLedger();
     finished.resolve();
     await finished.promise;
-    assert.deepEqual(events.filter(Array.isArray), reset ? [] : [['request', '打開計算機', false]]);
+    assert.deepEqual(events.filter(Array.isArray), ending === 'natural' ? [['request', '打開計算機', false]] : []);
   }
 });
 

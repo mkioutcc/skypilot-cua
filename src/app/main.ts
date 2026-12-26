@@ -78,6 +78,7 @@ async function begin(background: boolean) {
   const bar = new Bar(preferences.corner, corner => update({ corner }));
   const conductor = new Conductor({
     bar, overlay, text, model, preferences: () => preferences,
+    cancelPtt: () => voice.cancelPtt(),
     restyle: look => {
       update({ note: { background: look.background ?? preferences.note.background, text: look.text ?? preferences.note.text } });
       overlay.style(preferences.note);

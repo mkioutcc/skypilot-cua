@@ -14,6 +14,7 @@ export class Voice {
   private rest?: NodeJS.Timeout;
   private mode: 'off' | VoiceMode = 'off';
   private returnToOpen = false;
+  private cancelledThrough = 0;
   private nextId = 0;
   private activeId = 0;
   private audioTargetId = 0;
@@ -33,6 +34,13 @@ export class Voice {
 
   private post(message: ToListener) {
     this.process?.postMessage(message);
+  }
+
+  cancelPtt() {
+    if (this.mode !== 'ptt') return false;
+    // A pending press may not have an id yet. Keep cancelling until a new press starts.
+    this.cancelledThrough = Infinity;
+    return true;
   }
 
   start() {
@@ -55,6 +63,7 @@ export class Voice {
       this.events.words('', true, 'open');
     }
     // Queue the previous decode before switching the listener to this press.
+    if (this.cancelledThrough === Infinity) this.cancelledThrough = this.nextId;
     if (this.flushing.has(this.audioTargetId)) this.flushedAudio(this.audioTargetId);
     this.activate('ptt');
   }
@@ -83,6 +92,8 @@ export class Voice {
   private finishFlush(id: number) {
     const entry = this.flushing.get(id);
     if (!entry) return;
+    // Stop already cleared this preview. A second empty final could erase a newer one.
+    if (id <= this.cancelledThrough) entry.receivedFinal = true;
     clearTimeout(entry.audioTimer);
     clearTimeout(entry.decodeTimer);
     this.flushing.delete(id);
@@ -153,6 +164,7 @@ export class Voice {
           if (!entry || entry.receivedFinal) return;
           entry.receivedFinal = true;
         } else if (message.id !== this.activeId) return;
+        if (message.mode === 'ptt' && message.id <= this.cancelledThrough) return;
         this.events.words(message.text, message.final, message.mode);
       }
     });

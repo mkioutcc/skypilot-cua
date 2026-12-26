@@ -22,7 +22,7 @@ import type { Mood, VoiceMode } from './messages.js';
 import type { Text } from './text.js';
 import type { Bar, Overlay } from './windows.js';
 
-type Setup = { bar: Bar; overlay: Overlay; text: Text; preferences: () => Preferences; model: () => Promise<RelayConfig>; restyle: (look: { background?: string; text?: string }) => void };
+type Setup = { cancelPtt?: () => boolean; bar: Bar; overlay: Overlay; text: Text; preferences: () => Preferences; model: () => Promise<RelayConfig>; restyle: (look: { background?: string; text?: string }) => void };
 type Request = Limits & { backgroundOnly?: boolean; goal: string; apps?: App[]; foreground: boolean; plan?: boolean; speaking?: boolean; from?: string };
 
 const noise = /^(嗯+|啊+|呃+|喔+|哦+|欸+|誒+|um+|uh+|hm+|ah+|oh+)[。.!！]?$/iu;
@@ -38,6 +38,7 @@ export class Conductor {
   private session?: Session;
   private spoken?: Session;
   private pendingWords?: NodeJS.Timeout;
+  private stops = 0;
   private mood: Mood = 'idle';
   private control?: 'waiting' | 'taken' | 'typing' | 'pointing';
   private userWindow?: WindowTarget;
@@ -436,6 +437,8 @@ export class Conductor {
   stop() {
     this.session?.stop();
     clearTimeout(this.pendingWords);
+    this.stops++;
+    if (this.setup.cancelPtt?.()) this.setup.bar.send({ type: 'words', text: '', final: true });
   }
 
   answerReview(go: boolean) {
@@ -460,9 +463,9 @@ export class Conductor {
       if (!final) return;
       try { this.steer(words); }
       catch {
-        const conversation = this.conversation;
+        const conversation = this.conversation, stops = this.stops;
         void this.finished?.promise.then(() => {
-          if (conversation === this.conversation) return this.request(words);
+          if (conversation === this.conversation && (mode !== 'ptt' || stops === this.stops)) return this.request(words);
         });
       }
     } else if (final) void this.request(words);
