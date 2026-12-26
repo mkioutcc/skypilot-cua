@@ -267,7 +267,7 @@ test('a page change before zoom cannot expose addresses embedded in off-crop tit
         { role: 'TabItem', selected: true, label: changed ? 'example.org/?token=PRIVATE' : 'Current',
           frame: { x: 0, y: 0, w: 100, h: 24 } },
         { role: 'Document', label: changed ? '報告 https://x/a?token=SECRET' : 'Report',
-          value: changed ? 'https://example.org/b?q=2&token=SECRET' : 'https://example.org/a' },
+          value: changed ? 'https://example.org/b?q=2&token=SECRET&next=https%3A%2F%2Fexample.org%2F%3Ftoken%3DPRIVATE' : 'https://example.org/a' },
       ],
     };
     return { ...frame, controls: controls(raw, 1, 2, reads, frame) };
