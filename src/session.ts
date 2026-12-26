@@ -1379,6 +1379,11 @@ export class Session {
           }
         }
       }
+      // A click on the active tab doesn't have to navigate. Check only the frames we already have.
+      if (readback && reselected && !revision.aborted && !assisted && final && !selected(reselected, seen, frame)) {
+        readback = undefined;
+        fact = 'Selection unconfirmed for number readback. Inspect the result here. Do not repeat the click.';
+      }
       if (draft && !revision.aborted && (!interrupted || uncertainDelivery)) {
         const message = draft;
         const confirmed = (f: Frame) => fieldChanged(message.item,message,seen,f);
@@ -1406,16 +1411,13 @@ export class Session {
           this.stats.verifiedFields++;
         }
       }
-      // Clicking the active tab isn't a navigation. Check its identity without waiting for a transition.
-      const numberTarget = expected ?? reselected;
-      if (readback && reselected && !revision.aborted && !assisted && final && !selected(reselected, seen, frame)) {
-        fact = 'Selection unconfirmed for number readback. Inspect the result here. Do not repeat the click.';
-      } else if (readback && !revision.aborted && !assisted && final) {
+      if (readback && !revision.aborted && !assisted && final) {
         const start = performance.now();
         const number = await readNumber(readback, seen, frame, async () => frame = await see(), signal);
         this.stats.readbackMs += Math.round(performance.now() - start);
         if (await this.hasPendingSteers()) continue;
         if (number && !revision.aborted) {
+          const numberTarget = expected ?? reselected;
           if (numberTarget && !selected(numberTarget, seen, frame)) {
             fact = 'The selection changed or became unavailable during readback. The number is unconfirmed. Do not repeat the click.';
           } else {
