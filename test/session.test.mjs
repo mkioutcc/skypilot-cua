@@ -307,6 +307,37 @@ test('post-action changes accompany the next image but not the durable conversat
   assert.doesNotMatch(JSON.stringify(session.talk),/UI diff/);
 });
 
+test('locate respects a standalone title and checks all hinted windows of the same app for ambiguity', async t => {
+  const url = 'https://example.org/report';
+  const app = 'Browser';
+  const rows = ['Alpha','Beta','Other'].map((title,i) => ({pid:10,window_id:i+1,app_name:app,title}));
+  const hints = rows.slice(0,2).map(({title}) => ({app,title}));
+  const visited = [];
+  let matches = [1,2,3];
+  t.mock.method(Driver.prototype,'windows', async () => rows);
+  t.mock.method(Driver.prototype,'tools', async () => []);
+  t.mock.method(Driver.prototype,'call', async (name,{window_id}) => {
+    visited.push([name,window_id]);
+    return {structuredContent:{status:'ok',binding_quality:'exact',target_id:'one',
+      tabs:[{tab_id:'1',active:true,url:matches.includes(window_id) ? url : url+'-old'}]}};
+  });
+  const locate = async (scope,apps,expected,windows) => {
+    const {requests} = await play([[{locate:url,...scope}],[{ask:'Check the view'}]],new Fake('window'),{options:{computer:{apps}}});
+    assert.deepEqual(visited.splice(0),windows.map(id => ['get_browser_state',id]));
+    const observation = told(requests[1]);
+    if (expected) assert.ok(observation.includes('"verified":true') && observation.includes('"window_id":'+expected));
+    else assert.match(observation,/"verified":false/);
+  };
+  await locate({title:'Ｂｅｔａ'},undefined,2,[2]);
+  await locate({title:'Missing'},undefined,null,[]);
+  await locate({app},hints,null,[1,2]);
+  matches = [2,3];
+  await locate({app:'browser.exe'},hints,2,[1,2]);
+  await locate({},hints.toReversed(),2,[1,2]);
+  await locate({app,title:'Beta'},hints,2,[2]);
+  await locate({title:'Alpha'},undefined,null,[1]);
+});
+
 test('locate supplies the verified URL and the exact window image in one observation', async t => {
   const world = new Fake('window');
   const target = {pid:10,window_id:20};
