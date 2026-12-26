@@ -255,6 +255,29 @@ test('zoom shows the current page only for a crop of the observed image and keep
   }
 });
 
+test('a page change before zoom cannot expose addresses embedded in off-crop titles', async () => {
+  const { world, frame, view } = visualWindow();
+  let reads = 0;
+  view.observe = async () => {
+    const changed = ++reads > 1;
+    const raw = {
+      app_name: 'Browser', window_title: 'Workspace', pid: 1, window_id: 2, elements_complete: true, truncated: false,
+      window_bounds: { x: 0, y: 0, width: 800, height: 600 },
+      elements: [
+        { role: 'TabItem', selected: true, label: changed ? 'example.org/?token=PRIVATE' : 'Current',
+          frame: { x: 0, y: 0, w: 100, h: 24 } },
+        { role: 'Document', label: changed ? '報告 https://x/a?token=SECRET' : 'Report',
+          value: changed ? 'https://example.org/b?q=2&token=SECRET' : 'https://example.org/a' },
+      ],
+    };
+    return { ...frame, controls: controls(raw, 1, 2, reads, frame) };
+  };
+  const { requests } = await play([[{ zoom: [100,100,300,260] }], [{ ask: 'Inspect' }]], world);
+  assert.match(told(requests[0]), /Document: "Report"\nTabs: "Current"/);
+  assert.match(told(requests[1]), /url="https:\/\/example\.org\/b\?q=2"/);
+  assert.doesNotMatch(told(requests[1]), /Document:|Tabs:|PRIVATE|SECRET/);
+});
+
 test('a requested zoom is discarded when a different window replaces the view', async () => {
   const {world,view,frame} = visualWindow();
   const {result,requests} = await play([res => {
