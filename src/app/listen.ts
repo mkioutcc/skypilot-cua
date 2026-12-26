@@ -72,7 +72,9 @@ export class Listener {
     // Chinese can come out with gaps between characters.
     const { text } = this.recognizer.getResult(this.stream);
     const lower = text.toLowerCase().replace(/(?<=[\u3400-\u9fff])\s+(?=[\u3400-\u9fff])/gu, '').replace(/\s+/g, ' ').trim();
-    return this.convert(lower);
+    // Keep the original characters across PTT pauses. A word such as 头发
+    // can span decoder endpoints and needs both halves to become 頭髮.
+    return this.mode === 'ptt' ? lower : this.convert(lower);
   }
 
   hear(samples: Float32Array, id: number) {
@@ -83,7 +85,7 @@ export class Listener {
       // An endpoint restarts the decoder, not the user's sentence.
       const combined = joinSpeech(this.buffered, text);
       if (ended && text) this.buffered = combined;
-      if (combined && combined !== this.last) this.words(combined, false, 'ptt', id);
+      if (combined && combined !== this.last) this.words(this.convert(combined), false, 'ptt', id);
       this.last = combined;
     } else {
       if (text && (ended || text !== this.last)) this.words(text, ended, 'open', id);
@@ -96,7 +98,7 @@ export class Listener {
     if (id !== this.activeId) return this.flushed(id);
     // Give the streaming decoder enough right context to emit the final syllables.
     const text = joinSpeech(this.buffered, this.decode(new Float32Array(6400)));
-    if (text) this.words(text, true, 'ptt', id);
+    if (text) this.words(this.convert(text), true, 'ptt', id);
     this.activeId = 0;
     this.reset();
     this.flushed(id);

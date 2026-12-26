@@ -106,6 +106,22 @@ async function microphone(t) {
   return { voice, states, words, sent, receive };
 }
 
+test('Traditional Chinese PTT uses context across pauses, never across presses', async () => {
+  const { listener, events, say, release } = recording();
+  await listener.useTraditional();
+  listener.setMode('ptt', 1);
+  say('看看头', true);
+  say('发');
+  release('发的颜色');
+  listener.setMode('ptt', 2);
+  say('开', true, 2);
+  release('发工具', 2);
+  assert.deepEqual(events, [
+    ['看看頭', false, 'ptt', 1], ['看看頭髮', false, 'ptt', 1], ['看看頭髮的顏色', true, 'ptt', 1], ['flushed', 1],
+    ['開', false, 'ptt', 2], ['開發工具', true, 'ptt', 2], ['flushed', 2],
+  ]);
+});
+
 test('a second press starts immediately and both releases finish before open mic resumes', async t => {
   const { voice, states, words, sent, receive } = await microphone(t);
   const samples = new Float32Array(1600);
