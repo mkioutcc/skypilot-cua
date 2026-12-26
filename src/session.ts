@@ -846,6 +846,7 @@ export class Session {
       if (draftOnly && !continuation) return {kind:'blocked',reason:'未能確認完整草稿，已停止，未送出。'};
       let condition = continuation;
       let expected: Control | undefined;
+      let reselected: Control | undefined;
       const batch = new Set<Control>();
       const batchedToggles: Control[] = [];
       const edits: { item: Control; text: string }[] = [];
@@ -1132,7 +1133,10 @@ export class Session {
               this.stats.flowSteps++;
               if (local && direct && task) this.stats.directSteps++;
             }
-            if (step.kind === 'click' && resolved.item?.selectable && !resolved.item.selected) expected = resolved.item;
+            if (step.kind === 'click' && resolved.item?.selectable) {
+              if (!resolved.item.selected) expected = resolved.item;
+              else if (read) reselected = resolved.item;
+            }
             if (canBatch && resolved.item && target) {
               if (batch.size) this.stats.batchedRefs++;
               batch.add(resolved.item);
@@ -1402,13 +1406,17 @@ export class Session {
           this.stats.verifiedFields++;
         }
       }
-      if (readback && !revision.aborted && !assisted && final) {
+      // Clicking the active tab isn't a navigation. Check its identity without waiting for a transition.
+      const numberTarget = expected ?? reselected;
+      if (readback && reselected && !revision.aborted && !assisted && final && !selected(reselected, seen, frame)) {
+        fact = 'Selection unconfirmed for number readback. Inspect the result here. Do not repeat the click.';
+      } else if (readback && !revision.aborted && !assisted && final) {
         const start = performance.now();
         const number = await readNumber(readback, seen, frame, async () => frame = await see(), signal);
         this.stats.readbackMs += Math.round(performance.now() - start);
         if (await this.hasPendingSteers()) continue;
         if (number && !revision.aborted) {
-          if (expected && !selected(expected, seen, frame)) {
+          if (numberTarget && !selected(numberTarget, seen, frame)) {
             fact = 'The selection changed or became unavailable during readback. The number is unconfirmed. Do not repeat the click.';
           } else {
             this.stats.verifiedNumbers++;
