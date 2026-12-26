@@ -113,6 +113,10 @@ export function pngGrid(file: Buffer): Grid & { size: Size } {
     at += length + 12;
   }
   const pixels = pngPixels(parts, width, height, channels, 'grid');
+  return pixelGrid(width, height, channels, pixels);
+}
+
+export function pixelGrid(width: number, height: number, channels: number, pixels: Buffer) {
   const columns = Math.ceil(width / cell), rows = Math.ceil(height / cell);
   const available = width ? pixels.length / (width * channels) : 0;
   if (available < height && columns * rows > 64 * 1024 * 1024) throw new Error('Unsupported PNG layout.');

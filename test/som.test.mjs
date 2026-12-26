@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { annotateFrame, decodePng, encodePng } from '../dist/som.js';
+import { annotateFrame, decodePng, encodePng, WindowPixels } from '../dist/som.js';
 import { zoomImage } from '../dist/lens.js';
 import { isGuidance, isInput, parseStep, StepError } from '../dist/contract.js';
 import { pngGrid } from '../dist/view.js';
@@ -50,6 +50,34 @@ test('verification accepts irregular rows that cannot safely be annotated', () =
 const data = screenshot(1024,768);
 const grid = pngGrid(Buffer.from(data, 'base64'));
 const frame = {width:1024,height:768,mimeType:'image/png',data,grid};
+
+test('window marks stay on the correct image and never accumulate across observations', () => {
+  const source = new WindowPixels();
+  const controls = {items:[{ref:'v1.1',rect:{x:20,y:12,width:28,height:18}}]};
+  for (const channels of [3,4]) {
+    const original = screenshot(80,48,channels);
+    const {grid} = source.read(original);
+    const seen = {width:80,height:48,mimeType:'image/png',data:original,grid,controls};
+    assert.deepEqual(annotateFrame(seen,{source}),annotateFrame(seen));
+    const moved = {...seen,controls:{items:[{ref:'v2.1',rect:{x:42,y:30,width:16,height:15}}]}};
+    assert.deepEqual(annotateFrame(moved,{source}),annotateFrame(moved));
+    assert.deepEqual(grid,pngGrid(Buffer.from(original,'base64')));
+
+    const changed = decodePng(original);
+    changed.pixels.fill(0);
+    const next = {...seen,grid:source.read(original).grid,data:encodePng(changed)};
+    assert.deepEqual(annotateFrame(next,{source}),annotateFrame(next));
+
+    // The verification grid tolerates a missing scanline. Never send a
+    // fabricated bottom row to the model just because the grid was usable.
+    const short = Buffer.from(original,'base64');
+    short.writeUInt32BE(49,20);
+    const data = short.toString('base64');
+    const partial = source.read(data);
+    assert.deepEqual(partial.grid,pngGrid(short));
+    assert.equal(annotateFrame({...seen,data,height:49,grid:partial.grid},{source}),undefined);
+  }
+});
 
 test('60 toolbar and window marks stay legible, bounded and independent of verification pixels', t => {
   const items = Array.from({length:60}, (_,i) => ({ ref:`v17.${i+1}`, rect: i < 30 ?
