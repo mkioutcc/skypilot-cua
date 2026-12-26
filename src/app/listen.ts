@@ -29,7 +29,7 @@ function cpuProvider() {
   if (/\.asar[\\/]/i.test(file) || (process.platform === 'win32' && file.length >= 260)) return 'cpu';
   try {
     const info = lstatSync(file);
-    if (info.isFile() && info.size <= 128 && readFileSync(file, 'utf8').trim() === 'SessionConfig.session.force_spinning_stop=1') {
+    if (info.isFile() && info.size <= 128 && readFileSync(file, 'utf8').replace(/\r?\n$/, '') === 'SessionConfig.session.force_spinning_stop=1') {
       return `cpu:${file}`;
     }
   } catch { /* Optional tuning file missing or unreadable. */ }
