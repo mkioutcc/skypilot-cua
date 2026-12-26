@@ -857,6 +857,42 @@ test('HTTP done and ask cannot end a task with undelivered corrections, even bef
   }
 });
 
+test('a revised number request gets one click and a fresh view for the model to check', async () => {
+  for (const [correction, prefix] of [
+    ['Read Confirmed instead of Verified.', 'Confirmed'],
+    ['Read Confirmed instead of Verified.', 'Verified'],
+    ['Also give me the label.', 'Verified'],
+  ]) {
+    const world = new Fake('window');
+    const { result, requests } = await play([
+      (res, session) => { session.steer(correction); return stream(res, [{ wait: 0 }]); },
+      [{ click: [5, 5], readNumber: { prefix } }],
+      [{ done: 'Checked', proof: 'revised view' }],
+    ], world, { goal: 'Click once and read Verified.' });
+    assert.deepEqual(sent(world), ['click']);
+    assert.equal(result.answer, 'Checked');
+    assert.match(told(requests[2]), /revised request.*Do not repeat the click/);
+  }
+});
+
+test('pending and superseded corrections cannot supply the label for a click', async () => {
+  const click = { click: [5, 5], readNumber: { prefix: 'Confirmed' } };
+  for (const pending of [true, false]) {
+    const world = new Fake('window');
+    const { requests } = await play([
+      (res, session) => {
+        session.steer('Read Confirmed.');
+        if (!pending) session.steer('Read Total instead.');
+        return stream(res, [pending ? click : { wait: 0 }]);
+      },
+      ...(pending ? [] : [[click]]),
+      [{ ask: 'Which label?' }],
+    ], world, { goal: 'Click once and read Verified.' });
+    assert.deepEqual(sent(world), []);
+    assert.match(told(requests.at(-1)), /exact label.*Nothing was sent/);
+  }
+});
+
 test('a correction during read-only verification goes to the main model instead of accepting the old verdict', async () => {
   const { result, requests } = await play([
     [{ click: [5, 5] }, verified],

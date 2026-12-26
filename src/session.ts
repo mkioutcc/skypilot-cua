@@ -1046,7 +1046,9 @@ export class Session {
             fact = 'Inspect the new tool, selection or popup first. The drag and later actions were not sent.';
             break;
           }
-          const read = parseReadback(raw, text);
+          // Pending corrections were not part of this reply, even if a live steer was attempted.
+          const delivered = this.corrections.length - this.pendingSteers.length;
+          const read = parseReadback(raw, text, this.corrections[delivered - 1]);
           if (read && (step.kind !== 'click' || written.length || !final)) throw new StepError('Use readNumber on a single click.');
           if (!local) this.timing.mark('validStepMs');
           steps.push(step);
@@ -1290,6 +1292,7 @@ export class Session {
           continue;
         }
       }
+      const requestedNumber = !!readback;
       // A question written together with steps is often answered by what those steps show.
       if (finish?.kind === 'ask' && final && !acted && !revision.aborted && !await this.hasPendingSteers()) {
         this.navigation?.cancel();
@@ -1383,6 +1386,12 @@ export class Session {
           this.stats.verifiedFields++;
           fact = 'The message field contains the draft. Later steps were not sent. Check the recipient and whether sending was requested.';
         }
+      }
+      // A correction can replace the label or add work. Keep the control receipt, but let the model check the result.
+      if (requestedNumber && this.corrections.length) {
+        fact += (fact ? ' ' : '') + 'Check the result against the revised request.';
+        if (readback) fact += ' Do not repeat the click.';
+        readback = undefined;
       }
       if (writing && condition && 'field' in condition && !revision.aborted) {
         const field = condition;
@@ -1524,7 +1533,7 @@ export class Session {
         if (!fact) this.tell('user', `[Sent: ${acted} ${acted === 1 ? 'step' : 'steps'}, and the view changed. The result is not verified yet; do not send them again. Check the new image for errors and the requested result.]`);
       }
       const click = steps.length === 1 && steps[0];
-      if (click && click.kind === 'click' && !click.hold.length && acted && !assisted && !interrupted && !batchedToggles.length && !readback &&
+      if (click && click.kind === 'click' && !click.hold.length && acted && !assisted && !interrupted && !batchedToggles.length && !requestedNumber &&
           !expected && !reuse && initialView === this.active && sameView(seen, frame) && sameWindow(seen, frame) &&
           this.surface(world).assist && pixelArea(seen.controls, click.at) && pixelArea(frame.controls, click.at) &&
           !changedCells(seen.grid, frame.grid, { at: click.at, reach: 2 }, 3)) {
