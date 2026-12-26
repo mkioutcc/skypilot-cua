@@ -47,7 +47,7 @@ export function selected(item: Control, before: Frame, after: Frame) {
 }
 
 const result = z.strictObject({ prefix: title.max(48), digits: z.int().min(1).max(18).optional() });
-export type Readback = z.infer<typeof result>;
+export type Readback = z.infer<typeof result> & { checkToggle?: (frame: Frame) => boolean };
 
 export function parseReadback(raw: unknown, goal: string) {
   if (!raw || typeof raw !== 'object' || !('readNumber' in raw)) return;
@@ -77,6 +77,7 @@ export async function readNumber(spec: Readback, before: Frame, after: Frame, re
   const lines = await readLines(after, signal);
   if (matching(lines, spec) !== number) return;
   const current = await refresh();
+  if (spec.checkToggle && !spec.checkToggle(current)) return;
   if (current.controls?.app === b.app && current.controls.title === b.title &&
       matching(current.controls.texts, spec) === number && identical(current.grid, after.grid)) return number;
 }

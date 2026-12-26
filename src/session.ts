@@ -1307,7 +1307,7 @@ export class Session {
       if (batchedToggles.length && !revision.aborted) {
         const state = (f: Frame, item: Control) => {
           if (initialView !== this.active || !sameView(seen, f) || !sameWindow(seen, f)) return;
-          const current = toggleState(f.controls, item);
+          const current = toggleState(f.controls, item, readback ? seen.controls : undefined);
           if (current !== undefined || (item.toggle && batch.size < 2)) return current;
           const match = unique(f.controls, item.label, item.role);
           // Windows can include a DWM border in the final tree but not the
@@ -1321,8 +1321,11 @@ export class Session {
         for (const [index, item] of batchedToggles.entries()) {
           const current = item.selected === undefined ? undefined : state(frame, item);
           if (current !== undefined && !assisted && !revision.aborted) {
-            if (current === item.selected) this.surface(world).unchangedToggle?.(item);
-            this.surface(world).feedback?.(item, current !== item.selected);
+            // Readback-only rounding must not teach a different input route.
+            if (!readback || toggleState(frame.controls, item) === current) {
+              if (current === item.selected) this.surface(world).unchangedToggle?.(item);
+              this.surface(world).feedback?.(item, current !== item.selected);
+            }
             if (current !== item.selected) this.stats.verifiedActions++;
           }
           const result = current === undefined ? 'Click sent once. Toggle state unavailable. Inspect the new view. Do not replay uncertain input.' :
@@ -1330,6 +1333,15 @@ export class Session {
             `Control state verified: now ${current ? 'selected' : 'unselected'}. Check the actual result before reporting completion.`;
           const prefix = batchedToggles.length > 1 ? `Toggle ${index + 1}: ` : '';
           fact += (fact ? ' ' : '') + prefix + result;
+          if (readback && item.toggle) {
+            if (current === undefined || current === item.selected) {
+              readback = undefined;
+              if (current !== undefined) fact += ' Do not repeat the click.';
+            } else {
+              // A number can stay visible even when the toggle reverts during OCR.
+              readback.checkToggle = next => state(next, item) === current;
+            }
+          }
         }
       }
       if (edits.length && !revision.aborted) {
