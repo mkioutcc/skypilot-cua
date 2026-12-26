@@ -14,7 +14,10 @@ export type FromListener =
   | { type: 'flushed'; id: number }
   | { type: 'failed' };
 
-type Stream = { acceptWaveform(input: { samples: Float32Array; sampleRate: number }): void };
+type Stream = {
+  acceptWaveform(input: { samples: Float32Array; sampleRate: number }): void;
+  setOption(name: string, value: string): void;
+};
 type Recognizer = {
   createStream(): Stream; isReady(stream: Stream): boolean; decode(stream: Stream): void; isEndpoint(stream: Stream): boolean;
   reset(stream: Stream): void; getResult(stream: Stream): { text: string };
@@ -94,6 +97,9 @@ export class Listener {
 
   flush(id: number) {
     if (id !== this.activeId) return this.flushed(id);
+    // Paraformer otherwise waits for a full chunk, even after inputFinished().
+    // This stream is discarded on release, so a later press starts in streaming mode.
+    this.stream.setOption('is_final', '1');
     // Give the streaming decoder enough right context to emit the final syllables.
     const text = joinSpeech(this.buffered, this.decode(new Float32Array(6400)));
     if (text) this.words(text, true, 'ptt', id);
