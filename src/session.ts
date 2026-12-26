@@ -1298,8 +1298,9 @@ export class Session {
       }
       const settle = (acted > 0 && !writing && !submitted) || waited;
       // Overlap process startup with the post-click observation. Only readNumber can send the image.
-      using reader = readback && seen.controls && !revision.aborted && !assisted && final && !this.pendingSteers.length
-        ? prepareReadback(signal) : undefined;
+      const canRead = readback && seen.controls && !revision.aborted && !assisted && final && !this.pendingSteers.length;
+      const deferred = canRead && this.corrections.length > 0;
+      using reader = canRead && !deferred ? prepareReadback(signal) : undefined;
       frame = checkpoint && !interrupted && !revision.aborted ? checkpoint : await see(settle || interrupted);
       editCandidate = undefined;
       // An observation neither confirms previous input nor counts as a failed action.
@@ -1405,7 +1406,8 @@ export class Session {
       if (readback && !revision.aborted && !assisted && final) {
         if (await this.hasPendingSteers()) continue;
         const start = performance.now();
-        const number = await readNumber(readback, seen, frame, async () => frame = await see(), reader);
+        using late = deferred ? prepareReadback(signal) : undefined;
+        const number = await readNumber(readback, seen, frame, async () => frame = await see(), reader ?? late);
         this.stats.readbackMs += Math.round(performance.now() - start);
         if (await this.hasPendingSteers()) continue;
         if (number && !revision.aborted) {
