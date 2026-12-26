@@ -4,6 +4,7 @@ import { AgentError, brief, isGuidance, isInput, parseStep, StepError, type Inpu
 import { Computer, computerAction, type ComputerHints } from './computer.js';
 import { modelSocket, RelayError, steerCapability, SteeredInterruptedError, think, type Message, type RelayConfig } from './model.js';
 import { parseFlow, parseReadback, readNumber, resolveCondition, selected, type Condition, type Readback } from './flow.js';
+import { prepareReadback } from './ocr.js';
 import { center, contains, describe, diffControls, fieldPurpose, matchesValue, ground, partialSummary, pixelArea, sameControl, sanitizeLabel, toggleAt, toggleState, unique, type Control } from './controls.js';
 import { localIntent, pageHint, queryHint, toggleHint, type Intent } from './intent.js';
 import { windowRequest } from './targets.js';
@@ -1296,6 +1297,9 @@ export class Session {
         return { kind: 'blocked', reason: finish.text };
       }
       const settle = (acted > 0 && !writing && !submitted) || waited;
+      // Overlap process startup with the post-click observation. Only readNumber can send the image.
+      using reader = readback && seen.controls && !revision.aborted && !assisted && final && !this.pendingSteers.length
+        ? prepareReadback(signal) : undefined;
       frame = checkpoint && !interrupted && !revision.aborted ? checkpoint : await see(settle || interrupted);
       editCandidate = undefined;
       // An observation neither confirms previous input nor counts as a failed action.
@@ -1399,8 +1403,9 @@ export class Session {
         }
       }
       if (readback && !revision.aborted && !assisted && final) {
+        if (await this.hasPendingSteers()) continue;
         const start = performance.now();
-        const number = await readNumber(readback, seen, frame, async () => frame = await see(), signal);
+        const number = await readNumber(readback, seen, frame, async () => frame = await see(), reader);
         this.stats.readbackMs += Math.round(performance.now() - start);
         if (await this.hasPendingSteers()) continue;
         if (number && !revision.aborted) {

@@ -155,9 +155,15 @@ export function lineReader(signal: AbortSignal) {
   } };
 }
 
-export async function readLines(frame: Pick<Frame, 'data'>, signal: AbortSignal): Promise<string[]> {
-  const worker = lineReader(signal);
-  if (!worker) return [];
-  try { return await worker.read({ image: frame.data, full: true }); }
-  finally { worker.close(); }
+/** One click owns this worker until its turn ends, even if no image qualifies. */
+export function prepareReadback(signal: AbortSignal) {
+  try {
+    const worker = lineReader(signal);
+    if (worker) return {
+      [Symbol.dispose]: worker.close,
+      read: (frame: Pick<Frame, 'data'>) => worker.read({ image: frame.data, full: true }),
+    };
+  } catch {
+    signal.throwIfAborted(); // Optional OCR startup must not turn a sent click into a failed task.
+  }
 }
