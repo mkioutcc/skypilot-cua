@@ -133,6 +133,26 @@ test('dense tool palettes keep the original ref numbers and leave even unmarked 
   }
 });
 
+test('quoted repeated labels past the badge limit retain their original three-digit refs', () => {
+  const items = Array.from({length:120}, (_,i) => ({
+    ref:`v8.${i+1}`, label:i%10 === 9 ? '檢視' : '更多',
+    rect:{x:10+i%10*100, y:24+Math.floor(i/10)*60, width:84, height:32},
+  }));
+  const dense = {...frame,controls:{items}};
+  const original = structuredClone(items);
+  const plain = annotateFrame(dense);
+  assert.deepEqual(annotateFrame(dense, {goal:'檢視這份表格'}), plain);
+  assert.deepEqual(annotateFrame(dense, {goal:'點「檢視全部」'}), plain);
+  const {badges} = annotateFrame(dense, {goal:'點最後一列的「檢視」'});
+  assert.equal(badges.length, 60);
+  assert.deepEqual(badges.filter(b => b.index%10 === 0).map(b => b.ref), items.filter(i => i.label==='檢視').map(i => i.ref));
+  for (const badge of badges) {
+    assert.equal(badge.ref, items[badge.index-1].ref);
+    assert.ok(badge.width >= (3 + 6*String(badge.index).length) * (badge.height===20 ? 2 : 1));
+  }
+  assert.deepEqual(items, original);
+});
+
 test('zoom is read-only, requires visible ordered corners, and allows the bottom and right edges', () => {
   const step = parseStep({zoom:[1000,744,1024,768]},frame);
   assert.deepEqual(step,{kind:'zoom',area:[1000,744,1024,768]});

@@ -90,12 +90,28 @@ const digits = [
 const clamp = (n: number, max: number) => Math.max(0, Math.min(max, Math.round(n)));
 
 /** Only the outgoing model image is painted. Neither the frame nor its verification grid is writable here. */
-export function annotateFrame(frame: Frame, { maxItems = 60, project = p => p, source }: {
-  maxItems?: number; project?: (p: Point) => Point; source?: WindowPixels;
+export function annotateFrame(frame: Frame, { maxItems = 60, project = p => p, source, goal }: {
+  maxItems?: number; project?: (p: Point) => Point; source?: WindowPixels; goal?: string;
 } = {}) {
   const measured = source?.take(frame);
   if (frame.screen || frame.mimeType !== 'image/png' || !frame.data || !frame.controls?.items.length) return;
-  const items = frame.controls.items.slice(0, Math.max(0, Math.min(60, maxItems)));
+  const all = frame.controls.items;
+  const limit = Math.max(0, Math.min(60, maxItems));
+  let items = all.slice(0, limit);
+  // Keep exact names from the request together, even when several rows
+  // have that label. Keep the original ref order and fill spare slots from the front.
+  if (goal && all.length > limit) {
+    const names = new Set(Array.from(goal.matchAll(/「([^「」]+)」|“([^“”]+)”|"([^"]+)"/gu), m => m[1] ?? m[2] ?? m[3]));
+    if (names.size) {
+      const matched = all.filter(item => names.has(item.label));
+      const keep = new Set(matched.slice(0, limit));
+      for (const item of all) {
+        if (keep.size >= limit) break;
+        keep.add(item);
+      }
+      items = all.filter(item => keep.has(item));
+    }
+  }
   if (!items.length) return;
   const image = measured ?? decodePng(frame.data);
   if (!image || image.width !== frame.width || image.height !== frame.height) return;
@@ -118,12 +134,13 @@ export function annotateFrame(frame: Frame, { maxItems = 60, project = p => p, s
   for (const [i, { l, t, r, b }] of boxes.entries()) {
     for (let x = l; x <= r; x++) { paint(x, t, 0x5498b3); paint(x, b, 0x5498b3); }
     for (let y = t; y <= b; y++) { paint(l, y, 0x5498b3); paint(r, y, 0x5498b3); }
-    const index = i + 1;
+    const index = all[i] === items[i] ? i + 1 : all.indexOf(items[i]!) + 1;
     // Prefer the large digits for roomy targets. Small tools can share a
     // staggered strip above or below their row without hiding one another.
     const large = width >= 900 && height >= 20 && (r-l+1 >= 30 || b-t+1 >= 20);
     place: for (let scale = large ? 2 : 1; scale >= 1; scale--) {
-      const h = scale === 2 ? 20 : 11, w = (index < 10 ? 9 : 15) * scale;
+      const h = scale === 2 ? 20 : 11, w = (3 + 6 * String(index).length) * scale;
+      if (w > width) continue;
       for (const top of [t-h+1, b, t+1, b-h, t-2*h+1, b+h, t-3*h+1, b+2*h, t-4*h+1, b+3*h]) {
         const y = clamp(top, height-h);
         for (const left of [l, r-w+1]) {

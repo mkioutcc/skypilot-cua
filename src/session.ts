@@ -448,7 +448,9 @@ export class Session {
     const others = Array.from(world.views.keys()).filter(name => name !== this.active);
     const size = lens ?? frame;
     const native = this.active === '@cua' && this.computer;
-    const marks = !lens && !native && this.options.visualMarks !== false ? annotateFrame(frame, { source: this.pixels }) : undefined;
+    const marks = !lens && !native && this.options.visualMarks !== false ? annotateFrame(frame, {
+      source: this.pixels, goal: this.corrections.length ? undefined : this.words.text,
+    }) : undefined;
     this.pixels = undefined;
     const image = lens?.image ?? marks ?? frame;
     const badge = marks?.badges[0];
