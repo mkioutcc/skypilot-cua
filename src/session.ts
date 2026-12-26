@@ -1407,14 +1407,18 @@ export class Session {
         const number = await readNumber(readback, seen, frame, async () => frame = await see(), signal);
         this.stats.readbackMs += Math.round(performance.now() - start);
         if (await this.hasPendingSteers()) continue;
-        // The selection can also change during OCR, before the final observation.
-        if (number && !revision.aborted && (!expected || selected(expected, seen, frame))) {
-          this.stats.verifiedNumbers++;
-          const proof = readback.prefix + ': ' + number;
-          this.tell('assistant', brief({ done: number, proof }));
-          return { kind: 'done', answer: number, evidence: proof };
+        if (number && !revision.aborted) {
+          if (expected && !selected(expected, seen, frame)) {
+            fact = 'The selection changed or became unavailable during readback. The number is unconfirmed. Do not repeat the click.';
+          } else {
+            this.stats.verifiedNumbers++;
+            const proof = readback.prefix + ': ' + number;
+            this.tell('assistant', brief({ done: number, proof }));
+            return { kind: 'done', answer: number, evidence: proof };
+          }
+        } else {
+          fact = 'Automatic readback was inconclusive. Inspect the result here. Do not repeat the click.';
         }
-        fact = 'Automatic readback was inconclusive. Inspect the result here. Do not repeat the click.';
       }
       if (this.navigation && !revision.aborted && !writing) {
         const start = performance.now();
@@ -1426,12 +1430,14 @@ export class Session {
             remaining.push(...task.fields);
             fromMemory = true;
           }
-          fact = 'The navigation target is now selected. Verify the requested content in the new image before reporting success.';
+          fact = 'The navigation target is now selected. ' +
+            (readback && fact ? fact : 'Verify the requested content in the new image before reporting success.');
         } else if (selection === 'unexpected') {
           this.stats.unexpectedSelections++;
           remaining = [];
           task = undefined;
-          fact = 'Selection unconfirmed. Check the new image for an error or an unexpected view. Do not repeat the click.';
+          fact = 'Selection unconfirmed. ' +
+            (readback && fact ? fact : 'Check the new image for an error or an unexpected view. Do not repeat the click.');
         }
       }
       const next = remaining[0];
