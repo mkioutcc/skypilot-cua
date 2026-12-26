@@ -1158,6 +1158,29 @@ test('global PTT wakes without focus and sends one request only after release', 
   }, { settings: { pushToTalk: 'F24' }, switches: ['--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream', `--use-file-for-fake-audio-capture=${wav}`] });
 });
 
+test('muting drops a partial sentence both before and after speculative work starts', { ...options, skip: options.skip || (!(existsSync(speech) && existsSync(wav)) && 'Needs the speech model and a recording.') }, async () => {
+  await withApp(res => stream(res, [{ wait: 0 }]), async ({ env, requests, dir, bar }) => {
+    await mkdir(join(dir, 'speech'));
+    await symlink(speech, join(dir, 'speech', 'paraformer-zh-en'), 'junction');
+    const toggle = () => bar("document.getElementById('mic').click()");
+    const idle = async () => (await invoke(['status'], env)).output.includes('idle');
+
+    await toggle();
+    await until(async () => await bar("document.querySelector('.live')?.textContent.length >= 4"), 'the first partial sentence');
+    await toggle();
+    await delay(700);
+    assert.ok(await idle());
+    assert.equal(requests.length, 0);
+
+    await toggle();
+    await until(async () => requests.some(r => told(r).includes('still speaking')), 'a speculative request');
+    await toggle();
+    await until(idle, 'the unfinished request to stop', 5000);
+    assert.ok(requests.every(r => told(r).includes('still speaking')));
+    assert.equal(await bar("document.querySelectorAll('.live').length"), 0);
+  }, { settings: { hidden: true }, switches: ['--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream', `--use-file-for-fake-audio-capture=${wav}`] });
+});
+
 test('speech becomes a request while the user is still talking', { ...options, skip: options.skip || (!(existsSync(speech) && existsSync(wav)) && 'Needs the speech model and a recording.') }, async () => {
   await withApp((res, _n, data) => stream(res, told(data).includes('still speaking') ? [{ wait: 0 }] : [{ done: '聽到了。' }]), async ({ env, requests, dir, bar }) => {
     await mkdir(join(dir, 'speech'));

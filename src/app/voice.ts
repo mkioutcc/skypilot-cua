@@ -40,9 +40,15 @@ export class Voice {
     else if (this.mode === 'off') this.activate('open');
   }
 
+  // An empty final cancels only an unfinished open-mic request, including its start timer.
+  private interruptOpen() {
+    if (this.mode === 'open' && this.activeId) this.events.words('', true, 'open');
+  }
+
   stop() {
     this.returnToOpen = false;
     if (this.mode !== 'open') return;
+    this.interruptOpen();
     this.loading?.abort();
     this.loading = undefined;
     this.idle();
@@ -50,10 +56,8 @@ export class Voice {
 
   startPtt() {
     if (this.mode === 'ptt' && (this.activeId || !this.ready)) return;
-    if (this.mode === 'open') {
-      this.returnToOpen = true;
-      this.events.words('', true, 'open');
-    }
+    if (this.mode === 'open') this.returnToOpen = true;
+    this.interruptOpen();
     // Queue the previous decode before switching the listener to this press.
     if (this.flushing.has(this.audioTargetId)) this.flushedAudio(this.audioTargetId);
     this.activate('ptt');
@@ -179,6 +183,7 @@ export class Voice {
   }
 
   close() {
+    this.interruptOpen();
     this.loading?.abort();
     this.loading = undefined;
     clearTimeout(this.rest);
