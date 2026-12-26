@@ -259,6 +259,11 @@ let captureId = 0;
 let micState: Microphone['state'] = 'off';
 async function showMic(mic: Microphone, keepOpen: boolean) {
   if (mic.state === 'on') {
+    // A pending final is delivered separately. Its live preview belongs to the old press.
+    if (micState === 'flushing' && mic.mode === 'ptt' && mic.id !== captureId) {
+      live?.remove();
+      live = undefined;
+    }
     captureId = mic.id;
     sound?.start(captureId);
   }
