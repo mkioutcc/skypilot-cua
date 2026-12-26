@@ -283,6 +283,30 @@ test('a standalone follow-up verifies Preview locally, but a continuation still 
   assert.deepEqual(sent(world),['click']);
 });
 
+test('a number on the wrong tab leaves the selection failure visible to the agent without another click', async () => {
+  const world = new Fake('window');
+  const view = world.views.get('notepad'), observe = view.observe;
+  view.observe = async () => {
+    const active = world.sent.length ? 'Details' : 'Start';
+    const map = toolbar(['Start','Overview','Details'].map((label,i) => ({
+      role:'TabItem',label,enabled:true,actions:['select'],selected:label===active,frame:{x:i*100,y:0,w:100,h:30},
+    })));
+    if (active === 'Details') map.texts.push('Verified 963142');
+    return {...await observe(),window:2,controls:map};
+  };
+  const {result,requests} = await play([
+    [{click:{ref:'v1.2'},readNumber:{prefix:'Verified',digits:6}}],
+    [{ask:'The app selected Details. Should I continue?'}],
+  ],world,{goal:'Click Overview once and read the six digits next to Verified there.'});
+  assert.deepEqual(sent(world),['click']);
+  assert.equal(result.kind,'blocked');
+  assert.equal(requests.length,2);
+  const feedback = requests[1].input.map(m => m.content[0].text).join('\n');
+  assert.match(feedback,/selection (?:was not confirmed|unconfirmed)/i);
+  assert.match(feedback,/do not repeat the click/i);
+  assert.match(told(requests[1]),/"Details" selected/);
+});
+
 test('a quoted tab name on a follow-up is literal, but standing instructions still govern input', async () => {
   for (const instructions of ['', 'Do not switch tabs.']) {
     const world = new Fake('window');

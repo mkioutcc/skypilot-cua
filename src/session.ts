@@ -1369,6 +1369,10 @@ export class Session {
           remaining = [];
           task = undefined;
           fact = 'The expected selection was not confirmed. Remaining steps were not sent. Inspect this frame.';
+          if (readback) {
+            readback = undefined;
+            fact += ' The number may belong to another selection. Do not repeat the click.';
+          }
         }
       }
       if (draft && !revision.aborted && (!interrupted || uncertainDelivery)) {
@@ -1403,7 +1407,8 @@ export class Session {
         const number = await readNumber(readback, seen, frame, async () => frame = await see(), signal);
         this.stats.readbackMs += Math.round(performance.now() - start);
         if (await this.hasPendingSteers()) continue;
-        if (number && !revision.aborted) {
+        // The selection can also change during OCR, before the final observation.
+        if (number && !revision.aborted && (!expected || selected(expected, seen, frame))) {
           this.stats.verifiedNumbers++;
           const proof = readback.prefix + ': ' + number;
           this.tell('assistant', brief({ done: number, proof }));
