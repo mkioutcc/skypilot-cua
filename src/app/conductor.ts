@@ -17,6 +17,7 @@ import { egoRequest, EgoWorld } from '../ego.js';
 import { belongsTo, desktopReachable, device, foreground, identify, ownedBy, raise, refusesInput, windowAt, windowRect, wake } from '../win32.js';
 import type { Stage, WindowTarget, World } from '../world.js';
 import { LiveEye } from './eye.js';
+import { FocusHistory, startingWindows } from './focus.js';
 import type { Mood, VoiceMode } from './messages.js';
 import type { Text } from './text.js';
 import type { Bar, Overlay } from './windows.js';
@@ -40,6 +41,7 @@ export class Conductor {
   private mood: Mood = 'idle';
   private control?: 'waiting' | 'taken' | 'typing' | 'pointing';
   private userWindow?: WindowTarget;
+  private readonly focus = new FocusHistory(() => this.busy);
   private approve?: () => void;
   private task?: Request;
   private target?: WindowTarget;
@@ -55,7 +57,7 @@ export class Conductor {
 
   constructor(private readonly setup: Setup) {
     // WM_MOUSEACTIVATE precedes the click that gives a pinned bar the keyboard.
-    setup.bar.window.hookWindowMessage(0x0021, () => { this.lastUserWindow(); });
+    setup.bar.window.hookWindowMessage(0x0021, () => this.captureOrigin());
     this.eye = new LiveEye(() => this.lastUserWindow());
     this.hand = new Hand(device, (paused, taken) => {
       if (this.lease?.asking) {
@@ -93,8 +95,15 @@ export class Conductor {
   }
 
   /** Remembers which app the user came from before the bar took the keyboard. */
-  lastUserWindow() {
+  captureOrigin() {
     const now = foreground();
+    if (!this.busy && now && !this.ours(now)) this.focus.remember(now);
+    this.lastUserWindow(now);
+  }
+
+  clearFocusHistory() { this.focus.clear(); }
+
+  lastUserWindow(now = foreground()) {
     if (now && !this.ours(now) && !this.lease?.owns(now)) this.userWindow = identify(now);
     const w = this.userWindow;
     return w && belongsTo(w.window_id, w.pid) ? w.window_id : 0;
@@ -180,6 +189,7 @@ export class Conductor {
   private stage(conversation: string): Stage {
     const { bar, overlay } = this.setup;
     return {
+      isForeground: target => foreground() === target.window_id && belongsTo(target.window_id, target.pid),
       activity: name => {
         const start = performance.now();
         bar.send({ type: 'activity', name });
@@ -235,10 +245,14 @@ export class Conductor {
     };
   }
 
-  private async arrive({ goal, apps: named, foreground: visible, backgroundOnly, plan, speaking }: Request, signal: AbortSignal, origin?: WindowTarget): Promise<World> {
+  private async arrive({ goal, apps: named, foreground: visible, backgroundOnly, plan, speaking, from }: Request, signal: AbortSignal, origin?: WindowTarget): Promise<World> {
     const auto = !plan && !backgroundOnly && this.lease && { hand: this.hand, lease: this.lease, shield: this.body.shell.shield };
     const displays = this.eye.screens();
     const requestedDisplay = requestedScreen(goal, displays);
+    const manual = from === undefined && !plan && !backgroundOnly && !named?.length;
+    const recent = manual ? this.focus.snapshot() : [];
+    let candidates: WindowInfo[] = [];
+    let reason = 'not requested';
     let initial: WindowInfo | undefined;
     let destination;
     // Someone who stayed where they were is still talking about the last window. Otherwise they mean the one they went to.
@@ -248,28 +262,48 @@ export class Conductor {
     let before: WindowInfo | undefined;
     // A named background app can be found directly even on a single display.
     const findNamed = auto && !visible && !named?.length && !speaking;
-    if (current || usual || findNamed || (!plan && displays.length > 1 && (requestedDisplay || (auto && (visible || !named?.length))))) {
+    const lookup = current || usual || findNamed || (!plan && displays.length > 1 && (requestedDisplay || (auto && (visible || !named?.length))));
+    if (lookup) {
       try {
         const rows = await this.driver.windows(signal);
         if (requestedDisplay) destination = displayLaunch(goal, rows, displays, this.body.shell);
-        const candidates = requestedDisplay ? rows.filter(w => screenFor(displays, windowRect(w.window_id)) === requestedDisplay) : rows;
+        candidates = requestedDisplay ? rows.filter(w => screenFor(displays, windowRect(w.window_id)) === requestedDisplay) : rows;
         initial = (current ? startTarget(goal, candidates, current) : undefined) ??
           soleTarget(goal, candidates, named?.length ? named : undefined, !visible && !requestedDisplay) ??
           (usual ? startTarget(goal, candidates, usual) : undefined);
         before = last && rows.find(w => w.window_id === last.target.window_id && w.pid === last.target.pid);
-      } catch { signal.throwIfAborted(); }
+        const row = candidates.find(w => w.pid === origin?.pid && w.window_id === origin.window_id);
+        reason = initial ? initial === row ? 'origin' : initial === before ? 'previous' : 'matched' :
+          !origin ? 'no origin' : !row ? 'origin not listed' : row.minimized ? 'minimized' :
+          !row.is_on_screen ? 'off screen' : 'no match';
+      } catch { signal.throwIfAborted(); reason = 'window lookup failed'; }
     }
+    const context = (world: World, overview: boolean) => {
+      if (manual) {
+        const bar = recent.find(w => w.source === 'bar');
+        world.startContext = startingWindows(this.driver, signal, {
+          rows: lookup || requestedDisplay ? candidates : undefined, origin, recent, overview,
+        });
+        this.trace?.('context', { reason, overview, hooks: this.focus.hooks, recent: recent.length,
+          source: recent[0]?.source, origin: !!origin, listed: candidates.length, app: initial?.app_name,
+          changedSinceBar: bar && !!origin && (bar.pid !== origin.pid || bar.window_id !== origin.window_id) });
+      }
+      return world;
+    };
     const apps = new Apps(this.driver, destination);
     if (visible && !plan) {
-      return new DesktopWorld({ ...this.body, apps }, goal, initial);
+      return context(new DesktopWorld({ ...this.body, apps }, goal, initial), true);
     }
 
     const requested = named ?? [];
     const first = requestedDisplay ?? (initial && screenFor(displays, windowRect(initial.window_id)));
     if (first) displays.sort((a, b) => Number(b === first) - Number(a === first));
     // Annotations need screen coordinates, not pixels relative to a background window.
-    if (/圈出|標註|標示|指出|在哪裡|在哪裏|怎么|怎麼|where is|show me|point (?:at|to)|highlight/i.test(goal)) initial = undefined;
-    const known = initial?.window_id === before?.window_id;
+    if (initial && /圈出|標註|標示|指出|在哪裡|在哪裏|怎么|怎麼|where is|show me|point (?:at|to)|highlight/i.test(goal)) {
+      initial = undefined;
+      reason = 'screen coordinates';
+    }
+    const known = !!initial && initial === before;
     const place = known ? 'the window the previous request worked in' : initial?.window_id === origin?.window_id ? 'the window the user is in now' : '';
     const note = [initial && place && `This is ${place}. It is only a starting point: open or switch to another app if this request needs one.`,
       before && !known && `The previous request worked in ${JSON.stringify({ app: before.app_name.replace(/\.exe$/i, ''), title: before.title, pid: before.pid, window_id: before.window_id })}. Go back to it with open, "existing":true and its title only if this request continues that work.`]
@@ -277,6 +311,8 @@ export class Conductor {
     const options = { launch: !plan, wake: plan ? undefined : wake, auto: auto || false, initial, note };
     const world = auto ? await WindowWorld.start(apps, goal, requested, options, signal)
       : await WindowWorld.forApps(apps, goal, requested, options, signal);
+    const overview = !world.views.size;
+    if (initial && overview) reason = 'window connection failed';
     // An overview can answer questions and locate apps, but has no access to Hand.
     if (!requested.length) {
       for (const screen of displays) world.views.set(screen.name, {
@@ -289,7 +325,7 @@ export class Conductor {
         perform: async () => { throw new StepError('This screen is read-only. Use open with the app name to control its window in the background.'); },
       });
     }
-    return world;
+    return context(world, overview);
   }
 
   private async run(request: Request, ledger: ConversationLedger, gone: AbortSignal): Promise<Result> {
@@ -450,6 +486,7 @@ export class Conductor {
   }
 
   async close() {
+    this.focus.close();
     this.stop();
     this.hand.release();
     this.hand.restoreLanguage();

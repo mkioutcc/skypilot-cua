@@ -84,6 +84,8 @@ export interface World {
   readonly destination?: { app: string; screen: string; nativeLaunch(args: Record<string, unknown>): boolean };
   /** How this start relates to the previous request. */
   readonly note?: string;
+  /** Live discovery hints for the first request only. Never an input target. */
+  startContext?(): string;
   readonly views: ReadonlyMap<string, Surface>;
   follow?(alias: string): string;
   select?(alias: string, signal: AbortSignal): Promise<void>;
@@ -100,6 +102,7 @@ export interface Stage {
   /** Only a known action name crosses into the UI, never arguments or tool output. */
   activity?(name: string): (returned: boolean) => void;
   view?(target?: WindowTarget, screen?: string): void;
+  isForeground?(target: WindowTarget): boolean;
   foreground?(active: boolean, keyboard?: boolean): void;
   taken?(): void;
   /** A deliberate wait. The user may use the computer when it is a long one. */

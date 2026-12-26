@@ -90,7 +90,7 @@ async function begin(background: boolean) {
   });
 
   const show = (force = false) => {
-    conductor.lastUserWindow();
+    conductor.captureOrigin();
     if (preferences.hidden) update({ hidden: false });
     bar.show(true, 'expanded', force);
   };
@@ -124,6 +124,7 @@ async function begin(background: boolean) {
   };
   const onPttDown = (vks: readonly KeySpec[]) => {
     if (pttTimer) return;
+    conductor.captureOrigin();
     if (!bar.isSuspended) {
       if (!bar.visible) bar.show(false, 'compact');
       else bar.promote();
@@ -304,7 +305,7 @@ async function begin(background: boolean) {
     { label: text.stop, click: () => conductor.stop() }, { label: text.clear, click: () => overlay.erase() }, { label: text.remove, click: remove }, { type: 'separator' },
     { label: text.quit, click: () => app.quit() },
   ]));
-  const pause = () => { conductor.stop(); silence(); };
+  const pause = () => { conductor.stop(); conductor.clearFocusHistory(); silence(); };
   powerMonitor.on('suspend', pause);
   powerMonitor.on('lock-screen', pause);
 

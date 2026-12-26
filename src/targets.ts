@@ -546,7 +546,7 @@ export class WindowWorld implements World {
       signal.throwIfAborted();
       if (!(error instanceof AgentError || error instanceof StepError)) throw error;
       if (hints.some(h => h.title)) throw new AgentError(error.message);
-      return new WindowWorld(apps, goal, options);
+      return new WindowWorld(apps, goal, { ...options, note: undefined });
     }
   }
 

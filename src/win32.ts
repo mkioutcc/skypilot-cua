@@ -38,6 +38,9 @@ const GetAncestor = user32.func('intptr_t __stdcall GetAncestor(intptr_t window,
 const GetWindow = user32.func('intptr_t __stdcall GetWindow(intptr_t window, uint32 command)');
 const GetWindowLongW = user32.func('uint32 __stdcall GetWindowLongW(intptr_t window, int index)');
 const GetForegroundWindow = user32.func('intptr_t __stdcall GetForegroundWindow()');
+const winEvent = koffi.proto('void __stdcall SkyWinEvent(intptr_t, uint32, intptr_t, int32, int32, uint32, uint32)');
+const SetWinEventHook = user32.func('intptr_t __stdcall SetWinEventHook(uint32, uint32, intptr_t, SkyWinEvent *, uint32, uint32, uint32)');
+const UnhookWinEvent = user32.func('bool __stdcall UnhookWinEvent(intptr_t)');
 const SetForegroundWindow = user32.func('bool __stdcall SetForegroundWindow(intptr_t window)');
 const ShowWindow = user32.func('bool __stdcall ShowWindow(intptr_t window, int command)');
 const IsIconic = user32.func('bool __stdcall IsIconic(intptr_t window)');
@@ -241,6 +244,22 @@ export const device: Device = {
 };
 
 export const foreground = () => Number(GetForegroundWindow());
+
+/** Observe activation on Electron's message loop. No polling, keyboard hook or injected DLL. */
+export function watchForeground(observe: (window: number, source: 'foreground' | 'switch') => void) {
+  const callback = koffi.register((_handle: number, event: number, window: number) => {
+    if (window) observe(Number(window), event === 0x15 ? 'switch' : 'foreground');
+  }, koffi.pointer(winEvent));
+  // EVENT_SYSTEM_FOREGROUND and EVENT_SYSTEM_SWITCHEND, out of context, skip own process.
+  const hooks = [3, 0x15].map(id => SetWinEventHook(id, id, 0, callback, 0, 0, 2)).filter(Boolean);
+  return {
+    enabled: hooks.length,
+    close() {
+      // Never free a callback that Windows could still invoke.
+      if (hooks.map(handle => UnhookWinEvent(handle)).every(Boolean)) koffi.unregister(callback);
+    },
+  };
+}
 export const windowAt = ([x, y]: Point) => physical(() => Number(GetAncestor(WindowFromPoint({ x, y }), 2)));
 export const windowExists = (window: number) => Boolean(IsWindow(window));
 export const nonActivating = (window: number) => !!(GetWindowLongW(window, -20) & 0x08000000); // WS_EX_NOACTIVATE

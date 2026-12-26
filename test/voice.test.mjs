@@ -12,7 +12,7 @@ const hooks = registerHooks({
   resolve(name, context, next) {
     const stub = name === 'electron' ? 'export let shell, BrowserWindow, desktopCapturer, screen; export const utilityProcess = {};' :
       name.endsWith('/speech-model.js') ? 'export const speechReady = async () => true; export let fetchSpeech, speechFolder;' :
-      name.endsWith('/win32.js') ? 'export let belongsTo, captureRect, desktopReachable, device, foreground, identify, nonActivating, ownedBy, raise, refusesInput, standaloneWindow, toolWindow, windowAt, windowRect, wake;' : undefined;
+      name.endsWith('/win32.js') ? 'export const watchForeground = () => ({enabled:0,close(){}}); export let belongsTo, captureRect, desktopReachable, device, foreground, identify, nonActivating, ownedBy, raise, refusesInput, standaloneWindow, toolWindow, windowAt, windowRect, wake;' : undefined;
     return stub ? { url: `data:text/javascript,${encodeURIComponent(stub)}`, shortCircuit: true } : next(name, context);
   },
 });

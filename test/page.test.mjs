@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { Apps } from '../dist/targets.js';
-import { controls, describe, diffControls, sanitizeLabel } from '../dist/controls.js';
+import { controls, describe, diffControls, partialSummary, sanitizeLabel } from '../dist/controls.js';
 import { findPage } from '../dist/page.js';
 
 const signal = new AbortController().signal;
@@ -33,6 +33,23 @@ test('an unknown browser with no native route can be found by document URL, not 
   assert.ok(map.items.find(e=>e.label==='Location').addressBar);
   assert.ok(!map.items.find(e=>e.label==='Address').addressBar);
   assert.ok(!JSON.stringify(map).includes(url));
+});
+
+test('a workspace caption, active document and nested tab lists stay distinct in the observation', () => {
+  const w = row(12), raw = tree(w,url);
+  raw.window_title = 'Project workspace';
+  raw.elements[2] = {...raw.elements[2], depth: 3, label: 'Untitled diagram'};
+  const tab = raw.elements[0];
+  raw.elements.push({...tab, depth: 6, label: 'All', frame: {x:10,y:240,w:55,h:28}},
+    {...tab, depth: 3, label: 'More', selected: false, frame: {x:220,y:0,w:100,h:30}},
+    {...tab, in_web_content: true, label: 'Today', frame: {x:70,y:240,w:55,h:28}});
+  const summary = () => describe(controls(raw,w.pid,w.window_id,1),'');
+  const info = summary();
+  assert.match(info,/title="Project workspace".*\nDocument: "Untitled diagram"\nTabs: "Tools" \[active\], "More"\n/);
+  assert.match(info,/TabItem .* "All" selected/);
+  assert.match(info,/TabItem .* "Today" selected/);
+  raw.elements[2].is_password = true;
+  assert.doesNotMatch(summary(),/Untitled diagram|https:/);
 });
 
 test('page summaries fence and shorten untrusted names and URLs without exposing field values', () => {
@@ -126,6 +143,15 @@ test('partial trees identify the toolbar but never expose page controls or value
   assert.ok(map.items[0].addressBar);
   assert.equal(map.blankTab,undefined);
   assert.ok(!JSON.stringify(map).includes('PRIVATE DRAFT'));
+  // A partial read can miss the entire toolbar while still identifying the document.
+  const frame = {width:800,height:600,grid:{columns:100}};
+  partial.elements.shift();
+  partial.elements[0].label = 'Untitled document';
+  assert.equal(controls(partial,w.pid,w.window_id,2,frame),undefined);
+  assert.match(partialSummary(frame), /Document: "Untitled document"\nPartial accessibility tree/);
+  assert.doesNotMatch(partialSummary(frame),/PRIVATE|v2\./);
+  controls(undefined,w.pid,w.window_id,3,frame);
+  assert.equal(partialSummary(frame),'');
 });
 
 test('native exact binding works without a renderer document; ignore inactive and heuristic matches',async()=>{

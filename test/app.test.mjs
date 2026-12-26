@@ -616,6 +616,34 @@ test('a pinned bar and an unsent draft survive idle time; foreground is a one-ta
   });
 });
 
+test('a screen overview identifies the original window so the agent can select it without another discovery turn', options, async () => {
+  await keepingFocus(async ({ foreground, raise }) => withPanel(async ({pid, events}) => {
+    const { Driver } = await import('../dist/cua.js');
+    const driver = new Driver();
+    try {
+      const [row] = await driver.windows(AbortSignal.timeout(5000), {pid});
+      await withApp((res,n,data) => {
+        const view = told(data);
+        if (n === 1 && view.includes('SkyPilotFixture.exe')) return stream(res,[{open:'SkyPilotFixture',existing:true}]);
+        const button = /Button (\d+),(\d+) "MINT"/.exec(view);
+        if (n === 2 && button && view.includes('View: skypilotfixture')) return stream(res,[{click:button.slice(1).map(Number)}]);
+        return stream(res,[{done:'checked',proof:'Observed'}]);
+      }, async ({env,bar,requests}) => {
+        raise(row.window_id);
+        await until(async () => foreground() === row.window_id, 'foreground test panel');
+        await invoke(['app'],env);
+        await bar(submit('按一下目前視窗標示 MINT 的按鈕'));
+        await until(async () => bar('document.querySelector("#lines").textContent.includes("checked")'), 'the result');
+        assert.match(told(requests[0]), /read-only screen overview/);
+        assert.ok(told(requests[0]).includes(`"pid":${pid},"window_id":${row.window_id}`));
+        assert.equal(requests.length,3);
+        assert.doesNotMatch(told(requests[1]), /Task start, untrusted window hints/);
+        assert.deepEqual(events.filter(e=>e.startsWith('click ')).map(e=>e.split(' ')[1]), ['MINT']);
+      });
+    } finally { await driver.close(); }
+  }));
+});
+
 test('an agent question is answered with marks at the right place on the visible screen', options, async () => {
   await withApp((res, _n, data) => {
     const [, width, height] = /(\d+)×(\d+)/.exec(told(data)).map(Number);

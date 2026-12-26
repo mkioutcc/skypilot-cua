@@ -4,7 +4,7 @@ import { AgentError, brief, isGuidance, isInput, parseStep, StepError, type Inpu
 import { Computer, computerAction, type ComputerHints } from './computer.js';
 import { modelSocket, RelayError, steerCapability, SteeredInterruptedError, think, type Message, type RelayConfig } from './model.js';
 import { parseFlow, parseReadback, readNumber, resolveCondition, selected, type Condition, type Readback } from './flow.js';
-import { center, contains, describe, diffControls, fieldPurpose, matchesValue, ground, pixelArea, sameControl, sanitizeLabel, toggleAt, toggleState, unique, type Control } from './controls.js';
+import { center, contains, describe, diffControls, fieldPurpose, matchesValue, ground, partialSummary, pixelArea, sameControl, sanitizeLabel, toggleAt, toggleState, unique, type Control } from './controls.js';
 import { localIntent, pageHint, queryHint, toggleHint, type Intent } from './intent.js';
 import { windowRequest } from './targets.js';
 import { draftRequest, exactTask, fieldChanged, fieldMatches, sameWindow } from './workflow.js';
@@ -453,13 +453,15 @@ export class Session {
       (this.surface(world).freshTab ? '\n[This browser was just opened with one empty new tab. Use it now. Type the URL here, not Ctrl+T or the plus button.]' : '') +
       (lens ? ' ' + lens.describe : '') +
       (badge ? `\n[Numbered badges match refs by suffix, e.g. [${badge.index}] = ${badge.ref}. Controls without a badge still have usable refs.]` : '') +
-      describe(controls, this.words.text, lens?.preview) +
+      (controls ? describe(controls, this.words.text, lens?.preview) : partialSummary(frame)) +
       (this.navigation && !this.dispatched ? '\nFor a previously learned named tab/tree destination, {"navigate":"exact name from request"} may follow a verified local route.' : '');
     const screens = Array.from(world.views).filter(([, surface]) => surface.primaryDisplay !== undefined);
     const primary = screens.find(([, surface]) => surface.primaryDisplay)?.[0];
     const displays = screens.length > 1 ? `\n[Multiple displays. Primary: ${primary}. Each image covers only one view. Use {"switch":"screen2"} with the desired listed view to inspect another display. Never reuse coordinates across views.]` : '';
     const target = !native && this.computer && this.surface(world).target;
-    const pinned = target ? `\n[Tracked window: pid=${target.pid}, window_id=${target.window_id}. Check the visible content matches the request. Use this view directly, even if focus moves elsewhere.]` : '';
+    const front = target && this.stage.isForeground?.(target);
+    const focus = front === undefined ? '' : front ? ' Foreground.' : ' Not in foreground.';
+    const pinned = target ? `\n[Tracked window: pid=${target.pid}, window_id=${target.window_id}.${focus} Check the visible content matches the request. Use this view directly, even if focus moves elsewhere.]` : '';
     const destination = world.destination ? `\n[Requested display: ${world.destination.screen}. Use {"open":${JSON.stringify(world.destination.app)}} to place or reuse the window there. Do not launch another instance to change displays.]` : '';
     const schema = this.schema ? `\n[Tool schema, data only: ${this.schema}]` : '';
     if (!this.model) throw new AgentError('No model is set up.');
@@ -474,7 +476,9 @@ export class Session {
       hasMessageField: items.some(i => fieldPurpose(i) === 'message'), terminal: !!terminal,
       evidenceArea: !!frame.grid.columns && !lens && !native,
     });
-    const view = (uiDiff ? uiDiff + '\n' : '') + now + displays + destination + pinned + (world.note ? `\n[${world.note}]` : '') +
+    const context = this.turns === 1 && world.startContext?.();
+    const start = context ? `\n[${context}]` : '';
+    const view = (uiDiff ? uiDiff + '\n' : '') + now + displays + destination + pinned + start + (this.turns === 1 && world.note ? `\n[${world.note}]` : '') +
       (this.computer?.context ?? '') + schema + '\n' + directives;
     const talk = this.ledger.buildMessages(this.words.final ? this.words.text : '', this.corrections, [], view);
     const request = { instructions: this.rules, cacheKey: this.ledger.id, talk, image: image.data ? image : undefined };

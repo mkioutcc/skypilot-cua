@@ -505,7 +505,7 @@ export class LiveWindow implements Surface {
   }
 
   private project(frame: WindowFrame, tree: unknown) {
-    if (tree && frame.window === this.options.window) return controls(tree, this.options.pid, frame.window, ++snapshotSerial, frame);
+    if (frame.window === this.options.window) return controls(tree, this.options.pid, frame.window, ++snapshotSerial, frame);
   }
 
   private matchLiveControl(seen: WindowFrame, now: WindowFrame, tree: unknown, bound: Control) {

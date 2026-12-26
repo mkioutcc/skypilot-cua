@@ -39,12 +39,29 @@ export function activeDocument(raw: unknown, pid: number, window: number) {
   return documentValue(tree.elements);
 }
 
-export function documentValue(elements: z.infer<typeof snapshot>['elements']) {
+export function documentRoot<T extends z.infer<typeof snapshot>['elements'][number]>(elements: T[]) {
   const documents = elements.filter(e => e.role === 'Document' && !e.offscreen);
   const depth = Math.min(...documents.map(e => e.depth ?? 0));
   const roots = documents.filter(e => (e.depth ?? 0) === depth);
   const root = roots.length === 1 ? roots[0] : undefined;
-  if (root && !root.password && !root.is_password && typeof root.value === 'string') return root.value;
+  if (root && !root.password && !root.is_password) return root;
+}
+
+export function documentValue(elements: z.infer<typeof snapshot>['elements']) {
+  const value = documentRoot(elements)?.value;
+  if (typeof value === 'string') return value;
+}
+
+// A page can have its own tab lists. Keep these as ordinary controls, separate
+// from the window's tabs, even when the driver returns only part of the tree.
+export function windowTabs<T extends { role: string; depth?: number; in_web_content?: boolean }>(elements: T[]) {
+  let documentDepth: number | undefined;
+  return elements.filter(element => {
+    const { depth, role } = element;
+    if (documentDepth !== undefined && depth !== undefined && depth <= documentDepth) documentDepth = undefined;
+    if (role === 'Document') documentDepth ??= depth;
+    return role === 'TabItem' && !element.in_web_content && documentDepth === undefined;
+  });
 }
 
 export const samePage = (value: string | undefined, url: string) => !!value && URL.canParse(value) && new URL(value).href === new URL(url).href;
@@ -74,6 +91,7 @@ const tabTree = z.object({
   elements_complete:z.literal(true), truncated:z.literal(false),
   elements:z.array(z.object({
     role:z.string(), label:z.string().nullish(), offscreen:z.boolean().optional(),
+    depth:z.number().optional(), in_web_content:z.boolean().optional(),
     selected:z.boolean().nullish(), enabled:z.boolean().optional(), element_token:z.string().optional(),
     actions:z.array(z.string()).optional(), frame:z.object({y:z.number(),h:z.number()}).nullish(),
   })),
@@ -91,7 +109,7 @@ async function searchStrip(driver: Driver, w: WindowInfo, url: string, signal: A
     const doc = tree.elements.find(e => e.role === 'Document' && !e.offscreen);
     const top = doc?.frame?.y;
     if (top === undefined) return;
-    const tabs = tree.elements.filter(e => e.role === 'TabItem' && e.frame && e.frame.y + e.frame.h <= top);
+    const tabs = windowTabs(tree.elements).filter(e => e.frame && e.frame.y + e.frame.h <= top);
     if (tabs.filter(e => e.selected).length !== 1 || tabs.some(e => !e.enabled || !e.label || !e.actions?.includes('select') ||
         !e.element_token?.startsWith(tree.snapshot_id + ':'))) return;
     return {tabs, active:tabs.findIndex(e => e.selected), revision:tree.ui_tree_revision};
