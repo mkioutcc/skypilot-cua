@@ -2,7 +2,7 @@ import { z } from 'zod';
 import { StepError } from './contract.js';
 import { matchesValue, unique, type Control } from './controls.js';
 import { literalFields, sameWindow } from './workflow.js';
-import { readLines } from './ocr.js';
+import type { prepareReadback } from './ocr.js';
 import { identical, type Frame } from './view.js';
 
 const title = z.string().trim().min(1).max(100).regex(/^[^\p{Cc}]+$/u);
@@ -69,12 +69,12 @@ function matching(lines: string[], spec: Readback) {
 
 /** Only a new, unique static label confirmed independently in pixels is eligible.
  * Never accept UIA alone, an edit value, a changed focus border, or a guessed answer. */
-export async function readNumber(spec: Readback, before: Frame, after: Frame, refresh: () => Promise<Frame>, signal: AbortSignal) {
+export async function readNumber(spec: Readback, before: Frame, after: Frame, refresh: () => Promise<Frame>, reader: ReturnType<typeof prepareReadback>) {
   const a = before.controls, b = after.controls;
-  if (!a || !b || a.app !== b.app || a.title !== b.title || identical(before.grid, after.grid)) return;
+  if (!reader || !a || !b || a.app !== b.app || a.title !== b.title || identical(before.grid, after.grid)) return;
   const number = matching(b.texts, spec);
   if (!number || matching(a.texts, spec) === number) return;
-  const lines = await readLines(after, signal);
+  const lines = await reader.read(after);
   if (matching(lines, spec) !== number) return;
   const current = await refresh();
   if (current.controls?.app === b.app && current.controls.title === b.title &&
