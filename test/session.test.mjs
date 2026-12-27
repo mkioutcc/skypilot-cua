@@ -446,6 +446,26 @@ test('a named item past the last badge remains usable inside nested lists, but i
   }
 });
 
+test('reading a number cannot hide an unchanged or ambiguous toggle from the next decision', async () => {
+  const changed = {...toggle, selected:true};
+  const shifted = {...changed, frame:{...toggle.frame, x:toggle.frame.x + 1}};
+  const other = {...changed, frame:{...toggle.frame, x:200}};
+  for (const after of [[toggle], [], [shifted], [changed, other]]) {
+    const world = new Fake('window'), view = world.views.get('notepad'), observe = view.observe;
+    view.observe = async () => {
+      const map = toolbar([pane, ...(world.sent.length ? after : [toggle])]);
+      if (world.sent.length) map.texts.push('Verified 475723');
+      return {...await observe(), window:2, controls:map};
+    };
+    const {result, requests} = await play([[{click:{ref:'v1.1'},readNumber:{prefix:'Verified',digits:6}}],
+      [{ask:'Check Preview?'}]], world, {goal:'Enable Preview and report the number next to Verified for the enabled state.'});
+    assert.equal(result.kind, 'blocked');
+    assert.deepEqual(sent(world), ['click']);
+    assert.match(told(requests[1]), after[0] === toggle ? /still unselected/ : /Toggle state unavailable/);
+    assert.match(told(requests[1]), /Do not (?:repeat the click|replay uncertain input)/);
+  }
+});
+
 test('a delayed, unchanged or missing toggle readback cancels dependent input and never replays the click', async () => {
   for (const outcome of ['delayed','unchanged','missing','different window','lost receipt']) {
     const world = new Fake('window');

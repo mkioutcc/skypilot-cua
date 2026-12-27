@@ -44,6 +44,7 @@ export const contains = (r: Rect, [x, y]: Point) => x >= r.x && x < r.x + r.widt
 // is eligible. Every write uses a new, revision-bound snapshot (not the model's ref).
 type ElementHandle = { token: string; revision: number };
 const clickable = new WeakMap<Control, ElementHandle>();
+const toggleFrames = new WeakMap<Control, z.infer<typeof bounds>>();
 export const clickHandle = (control: Control) => clickable.get(control);
 // Local evidence only. A document body or a site URL must not become an instruction,
 // a log entry or a persistent identifier in cleartext.
@@ -141,7 +142,10 @@ export function controls(raw: unknown, pid: number, window: number, view: number
     const item: Control = { ref: `v${view}.${items.length + 1}`, role: e.role, label: e.label.trim(), rect, selected: e.selected ?? undefined, selectable };
     // Candidate only. Verify the focused control again at input time.
     if (e === bar) item.addressBar = true;
-    if (toggle) item.toggle = true;
+    if (toggle) {
+      item.toggle = true;
+      toggleFrames.set(item, e.frame);
+    }
     items.push(item);
     if (!complete || tree.ui_tree_revision === undefined || !e.element_token ||
         !/^s[0-9a-f]{8}:[0-9]+$/.test(e.element_token) || e.element_token.split(':')[0] !== tree.snapshot_id) continue;
@@ -302,10 +306,22 @@ export function toggleAt(map: Controls | undefined, at: Point) {
   if (hits?.length === 1 && item?.toggle && center(item.rect).every((v, axis) => Math.abs(v - at[axis]!) <= 2)) return item;
 }
 
-export function toggleState(map: Controls | undefined, item: Control) {
-  const hits = map?.items.filter(c => sameTarget(c, item));
-  const match = hits?.[0];
-  if (hits?.length === 1 && match?.toggle && center(match.rect).every((v, axis) => v === center(item.rect)[axis])) return match.selected;
+/** A change in screenshot projection can shift the rounded centre by a pixel.
+ * Only the same physical UIA rectangle can establish a numeric result. */
+function sameToggleFrame(a: Control, b: Control) {
+  const before = toggleFrames.get(a), after = toggleFrames.get(b);
+  return !!before && !!after && before.x === after.x && before.y === after.y && before.w === after.w && before.h === after.h;
+}
+
+export function toggleState(map: Controls | undefined, item: Control, readbackSource?: Controls) {
+  if (!map) return;
+  const hits = map.items.filter(c => sameTarget(c, item));
+  const match = hits[0];
+  if (hits.length !== 1 || !match?.toggle) return;
+  if (readbackSource && (unique(readbackSource, item.label, item.role) !== item ||
+      unique(map, item.label, item.role) !== match || !sameToggleFrame(item, match))) return;
+  const rounding = readbackSource && (map.width !== readbackSource.width || map.height !== readbackSource.height) ? 1 : 0;
+  if (center(match.rect).every((v, axis) => Math.abs(v - center(item.rect)[axis]!) <= rounding)) return match.selected;
 }
 
 const reference = z.strictObject({ ref: z.string().regex(/^v[0-9]+\.[0-9]+$/) });
