@@ -208,6 +208,7 @@ export const wantsNew = (goal: string, app: string) => {
 };
 
 type OpenOptions = WindowMatch & { goal: string; fresh: boolean; launch: boolean; initial?: boolean };
+type PageScope = Partial<App> & { hints?: App[] };
 type Binding = { pid: number; window: number; owner: string; prepared: boolean };
 const identity = (w: WindowInfo) => w.pid + ':' + w.window_id;
 const boundTo = (b: Binding, w: WindowInfo) => w.pid === b.pid && w.window_id === b.window && windowName(w) === b.owner;
@@ -406,13 +407,23 @@ export class Apps {
     return [...names].map(app => ({app}));
   }
 
-  async page(url: string, wanted: App | undefined, signal: AbortSignal, beforeSelect?: (window: number) => Promise<void>) {
+  async page(url: string, wanted: PageScope | undefined, signal: AbortSignal, beforeSelect?: (window: number) => Promise<void>) {
+    const { app, title, hints = [] } = wanted ?? {};
+    const first = app ?? hints[0]?.app;
+    const key = first && family(first).names[0];
+    const related = hints.filter(h => family(h.app).names[0] === key);
+    const requested = app ?? (related.length === hints.length ? first : undefined);
     let rows = await this.driver.windows(signal);
-    if (wanted) {
-      const name = await this.resolveName(wanted.app, rows);
-      rows = rows.filter(w => matchesApp(name, w) && (!wanted.title || normalize(w.title).includes(normalize(wanted.title))));
+    if (requested) {
+      const name = await this.resolveName(requested, rows);
+      rows = rows.filter(w => matchesApp(name, w));
     }
-    const row = await findPage(this.driver, rows, url, signal, wanted && beforeSelect);
+    // Several hints for one app describe alternatives, never a preferred first window.
+    const titles = title ? [title] : requested ? related.map(h => h.title) : [];
+    if (titles.length) rows = rows.filter(w => titles.some(t => !t || normalize(w.title).includes(normalize(t))));
+    // A title-only search or a group of hints must not enable tab switching by itself.
+    const maySelect = !!app || hints.length === 1;
+    const row = await findPage(this.driver, rows, url, signal, maySelect ? beforeSelect : undefined);
     return this.bind(windowName(row), row);
   }
 

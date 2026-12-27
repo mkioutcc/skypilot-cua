@@ -242,8 +242,7 @@ Use {"cua":"tool_name","args":{...}}. Use list_windows only to find a different 
     if ('locate' in step) {
       this.target = undefined;
       this.session = undefined;
-      const app = step.app ?? (this.hints.apps?.length === 1 ? this.hints.apps[0]?.app : undefined);
-      const title = step.title ?? this.hints.apps?.find(a => a.app === app)?.title;
+      const scope = { app: step.app, title: step.title, hints: this.hints.apps };
       let dispatched = false;
       const finish = this.stage?.activity?.('locate');
       const beforeSelect = async (window: number) => {
@@ -251,7 +250,7 @@ Use {"cua":"tool_name","args":{...}}. Use list_windows only to find a different 
         dispatched = true;
       };
       try {
-        const row = await this.apps.page(step.locate, app ? {app,title} : undefined, turn, step.searchTabs ? beforeSelect : undefined);
+        const row = await this.apps.page(step.locate, scope, turn, step.searchTabs ? beforeSelect : undefined);
         this.observed = true;
         this.target = identity.parse(row);
         this.result = bounded({verified:true, url:summaryUrl(step.locate), app:sanitizeLabel(row.app_name), pid:row.pid, window_id:row.window_id});
