@@ -365,6 +365,31 @@ test('locate supplies the verified URL and the exact window image in one observa
   assert.doesNotMatch(requests[0].instructions,/press_key\(/);
 });
 
+test('locate does not attach a different document to an earlier URL verification in the same window', async t => {
+  const target = {pid:10,window_id:20};
+  const url = 'https://example.org/report?auth=PRIVATE#first';
+  const data = encodePng({width:20,height:20,channels:3,pixels:Buffer.alloc(1200,99)});
+  const calls = [];
+  t.mock.method(Driver.prototype,'windows',async () => [{...target,app_name:'Browser',title:'Report'}]);
+  t.mock.method(Driver.prototype,'tools',async () => [{name:'get_window_state',annotations:{readOnlyHint:true},
+    inputSchema:{type:'object',required:['pid','window_id']}}]);
+  t.mock.method(Driver.prototype,'call',async name => {
+    calls.push(name);
+    if (name === 'get_browser_state') return {structuredContent:{status:'ok',binding_quality:'exact',target_id:'one',tabs:[{tab_id:'1',active:true,url}]}};
+    return {content:[{type:'image',mimeType:'image/png',data}],structuredContent:{...target,app_name:'Browser',window_title:'Report',
+      elements_complete:true,truncated:false,window_bounds:{x:0,y:0,width:800,height:600},snapshot_id:'s12345678',ui_tree_revision:42,
+      elements:[{role:'Document',depth:2,value:url.replace('#first','#second')},{role:'Document',depth:4,value:url},
+        {...toggle,label:'Wrong page',element_token:'s12345678:1'}]}};
+  });
+  const {requests,session} = await play([[{locate:url}],[{cua:'get_window_state',args:{query:'Report'}}],[{ask:'Which page?'}]],
+    new Fake('window'),{options:{computer:{}}});
+  assert.deepEqual(calls,['get_browser_state','get_window_state']);
+  assert.equal(requests.length,3);
+  assert.match(told(requests[1]),/"verified":false/);
+  assert.doesNotMatch(told(requests[1]),/Tracked window:|"verified":true/);
+  assert.doesNotMatch(JSON.stringify([requests[1].input,requests[2].input,session.talk]),/Wrong page|s12345678|image_url|PRIVATE|#second/);
+});
+
 test('only a centered plain toggle inside its own scroll pane is inferred, never a neighboring or covered action', () => {
   const map = toolbar([pane,toggle]);
   assert.equal(toggleAt(map,[29,31]).selectable,false);

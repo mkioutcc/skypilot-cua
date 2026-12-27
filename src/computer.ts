@@ -6,7 +6,7 @@ import { Driver } from './cua.js';
 import { access, batchName, foregroundArgs, nativeInput, type Access } from './input.js';
 import type { Lease } from './lease.js';
 import { clickHandle, controls, pageSummary, sanitizeLabel } from './controls.js';
-import { pageUrl, summaryUrl } from './page.js';
+import { activeDocument, pageUrl, samePage, summaryUrl } from './page.js';
 import { toolGuide } from './prompt.js';
 import { Apps } from './targets.js';
 import type { Frame } from './view.js';
@@ -175,7 +175,7 @@ Use {"cua":"tool_name","args":{...}}. Use list_windows only to find a different 
   }
 
   // Unlike an explicit native query, an automatic lookup must not forward raw field values.
-  private async locatedView({pid,window_id}: WindowTarget, signal: AbortSignal) {
+  private async locatedView({pid,window_id}: WindowTarget, url: string, signal: AbortSignal) {
     if (!this.tools.has('get_window_state')) return;
     this.calls++;
     try {
@@ -184,6 +184,10 @@ Use {"cua":"tool_name","args":{...}}. Use list_windows only to find a different 
       const data = reply.structuredContent;
       const target = identity.safeParse(data).data;
       if (reply.isError || target?.pid !== pid || target.window_id !== window_id || uncertain(data)) return;
+      // A redirect or tab switch can keep both identifiers. Compare the full
+      // document address before exposing this capture or its control tokens.
+      const document = activeDocument(data, pid, window_id);
+      if (document && URL.canParse(document) && !samePage(document, url)) return { changed: true };
       this.capture(z.array(z.unknown()).parse(reply.content));
       const map = controls(data, pid, window_id, this.captures);
       if (!map) return;
@@ -194,7 +198,7 @@ Use {"cua":"tool_name","args":{...}}. Use list_windows only to find a different 
         return {role:item.role, label:sanitizeLabel(item.label), selected:item.selected,
           element_token:handle?.token, ui_tree_revision:handle?.revision};
       });
-      this.result = pageSummary(map) + '\n' + bounded({controls:items});
+      return { summary: pageSummary(map) + '\n' + bounded({controls:items}) };
     } catch {
       signal.throwIfAborted(); // The URL verification still stands if the optional capture failed.
     }
@@ -253,9 +257,13 @@ Use {"cua":"tool_name","args":{...}}. Use list_windows only to find a different 
         const row = await this.apps.page(step.locate, scope, turn, step.searchTabs ? beforeSelect : undefined);
         this.observed = true;
         this.target = identity.parse(row);
+        const view = await this.locatedView(this.target, step.locate, turn);
+        if (view?.changed) throw new AgentError('The active document changed during lookup. Inspect the current page before continuing.');
         this.result = bounded({verified:true, url:summaryUrl(step.locate), app:sanitizeLabel(row.app_name), pid:row.pid, window_id:row.window_id});
-        await this.locatedView(this.target, turn);
+        if (view?.summary) this.result = view.summary;
       } catch (error) {
+        this.observed = false;
+        this.track();
         signal.throwIfAborted();
         if (!(error instanceof AgentError)) throw error;
         this.result = bounded({verified:false, reason:error.message});
