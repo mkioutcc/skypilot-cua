@@ -1,7 +1,7 @@
 import { crc32, deflateSync } from 'node:zlib';
 import { pngPixels } from './png.js';
 import type { Point, Rect, Size } from './contract.js';
-import type { Frame } from './view.js';
+import { pixelGrid, pngGrid, type Frame } from './view.js';
 import { center } from './controls.js';
 
 export type SomBadge = Rect & { index: number; ref: string };
@@ -11,21 +11,52 @@ const signature = Buffer.from('89504e470d0a1a0a', 'hex');
 /** The driver's non-interlaced 8-bit RGB/RGBA screenshots. Keep the original
  * channel count: expanding opaque windows just to paint a few pixels is costly. */
 export function decodePng(data: string): Bitmap | undefined {
-  const file = Buffer.from(data, 'base64');
+  return decodeBitmap(Buffer.from(data, 'base64'));
+}
+
+function decodeBitmap(file: Buffer, forGrid = false): Bitmap | undefined {
   if (!file.subarray(0, 8).equals(signature) || file.length < 33 || file.toString('ascii', 12, 16) !== 'IHDR') return;
   const width = file.readUInt32BE(16), height = file.readUInt32BE(20);
   const channels = file[25] === 6 ? 4 : file[25] === 2 ? 3 : 0;
   if (!channels || !width || !height || width * height > 16_000_000 || file[24] !== 8 || file[28]) return;
+  // Only share a canonical header. Keep at most 8 MiB of window pixels.
+  if (forGrid && (file.readUInt32BE(8) !== 13 || file.toString('latin1', 12, 16) !== 'IHDR' || width * height > 2_097_152)) return;
   const chunks: Buffer[] = [];
+  let ended = false;
   for (let at = 33; at + 12 <= file.length;) {
     const length = file.readUInt32BE(at), type = file.toString('ascii', at + 4, at + 8);
+    if (forGrid && (type === 'IHDR' || type !== file.toString('latin1', at + 4, at + 8))) return;
     if (at + 12 + length > file.length) return;
     if (type === 'IDAT') chunks.push(file.subarray(at + 8, at + 8 + length));
-    if (type === 'IEND') break;
+    if (type === 'IEND') { ended = true; break; }
     at += 12 + length;
   }
+  if (forGrid && !ended) return;
   try { return { width, height, channels, pixels: pngPixels(chunks, width, height, channels, 'marks') }; }
   catch { return; }
+}
+
+/** One pending image per session. Once measured, its pixels may be painted
+ * exactly once. Repeated annotations decode afresh from the untouched PNG. */
+export class WindowPixels {
+  private pending?: { data: string; grid: Frame['grid']; image: Bitmap };
+
+  read(data: string) {
+    this.pending = undefined;
+    const file = Buffer.from(data, 'base64');
+    const image = decodeBitmap(file, true);
+    // Grid-only layouts and irregular rows retain their original decoder.
+    if (!image) return { file, grid: pngGrid(file) };
+    const grid = pixelGrid(image.width, image.height, image.channels, image.pixels);
+    this.pending = { data, grid, image };
+    return { file, grid };
+  }
+
+  take(frame: Frame) {
+    const pending = this.pending;
+    this.pending = undefined;
+    if (pending && pending.grid === frame.grid && pending.data === frame.data) return pending.image;
+  }
 }
 
 function chunk(type: string, body: Buffer) {
@@ -59,11 +90,14 @@ const digits = [
 const clamp = (n: number, max: number) => Math.max(0, Math.min(max, Math.round(n)));
 
 /** Only the outgoing model image is painted. Neither the frame nor its verification grid is writable here. */
-export function annotateFrame(frame: Frame, { maxItems = 60, project = p => p }: { maxItems?: number; project?: (p: Point) => Point } = {}) {
+export function annotateFrame(frame: Frame, { maxItems = 60, project = p => p, source }: {
+  maxItems?: number; project?: (p: Point) => Point; source?: WindowPixels;
+} = {}) {
+  const measured = source?.take(frame);
   if (frame.screen || frame.mimeType !== 'image/png' || !frame.data || !frame.controls?.items.length) return;
   const items = frame.controls.items.slice(0, Math.max(0, Math.min(60, maxItems)));
   if (!items.length) return;
-  const image = decodePng(frame.data);
+  const image = measured ?? decodePng(frame.data);
   if (!image || image.width !== frame.width || image.height !== frame.height) return;
   const { width, height, pixels, channels } = image;
   if (width < (items.length >= 10 ? 15 : 9) || height < 11) return;

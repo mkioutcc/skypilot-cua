@@ -11,6 +11,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { center, clickHandle, contains, controls, editOf, pixelArea, sameControl, toggleAt, unique, type Control } from './controls.js';
 import { Methods } from './methods.js';
 import { lineReader } from './ocr.js';
+import type { WindowPixels } from './som.js';
 import { navigationMap } from './navigation.js';
 import { version } from './version.js';
 import { changedCells, identical, mostlySame, pngGrid, sameView, targetMoved, type Frame } from './view.js';
@@ -520,7 +521,7 @@ export class LiveWindow implements Surface {
 
   /** A bounded HWND read can return pixels and UIA before a live stream starts.
    * Never pass its capture id as a packed view, or reuse it for a later input. */
-  private async snapshot(signal: AbortSignal) {
+  private async snapshot(signal: AbortSignal, pixels?: WindowPixels) {
     const { driver, pid, window, foreground, launched, title } = this.options;
     if (this.liveStarted || !driver || !window || foreground || launched || this.options.input || process.platform !== 'win32') return;
     const { standaloneWindow } = await import('./win32.js');
@@ -533,7 +534,7 @@ export class LiveWindow implements Surface {
       const image = z.array(z.unknown()).parse(result.content).map(b => imageBlock.safeParse(b).data).find(Boolean);
       if (image?.mimeType !== 'image/png') return;
       const decode = performance.now();
-      const grid = pngGrid(Buffer.from(image.data, 'base64'));
+      const grid = pixels?.read(image.data).grid ?? pngGrid(Buffer.from(image.data, 'base64'));
       this.totals.decodeMs += Math.round(performance.now() - decode);
       if (grid.size.width !== meta.screenshot_width || grid.size.height !== meta.screenshot_height) return;
       const frame: WindowFrame = { ...grid.size, window, data: image.data, mimeType: image.mimeType, grid };
@@ -577,8 +578,8 @@ export class LiveWindow implements Surface {
     return { window, controls:map, width:seen?.width ?? map.width, height:seen?.height ?? map.height };
   }
 
-  async observe(signal: AbortSignal, settle = false, preferSnapshot = false) {
-    try { return await this.readFrame(signal, settle, preferSnapshot); }
+  async observe(signal: AbortSignal, settle = false, preferSnapshot = false, pixels?: WindowPixels) {
+    try { return await this.readFrame(signal, settle, preferSnapshot, pixels); }
     catch (error) {
       const { driver, pid, window } = this.options;
       if (!(error instanceof NeedsDesktop) || !driver || !window || this.options.foreground) throw error;
@@ -608,10 +609,10 @@ export class LiveWindow implements Surface {
     }
   }
 
-  private async readFrame(signal: AbortSignal, settle: boolean, preferSnapshot = false): Promise<WindowFrame> {
+  private async readFrame(signal: AbortSignal, settle: boolean, preferSnapshot = false, marks?: WindowPixels): Promise<WindowFrame> {
     let pending: Promise<unknown> | undefined;
     if (!this.liveStarted) {
-      const attempt = this.snapshot(signal);
+      const attempt = this.snapshot(signal, marks);
       // Do not serialize a slow accessibility walk ahead of live capture.
       // Only the initial read can race. A post-action observation must finish.
       const preview = this.seen || preferSnapshot ? await attempt : await Promise.race([attempt, delay(160, 'slow' as const, { ref: false })]);
@@ -630,7 +631,7 @@ export class LiveWindow implements Surface {
       current.window === this.seen.window && !identical(this.seen.grid, current.grid));
     // Reuse only an action receipt that already shows a change and has not been superseded.
     const read = async () => {
-      if (!current && this.options.window !== undefined) return this.capture({ window: this.options.window }, signal);
+      if (!current && this.options.window !== undefined) return this.capture({ window: this.options.window }, signal, marks);
       // A notification can describe the very receipt we just got. Only coalesce it
       // for a known selection; its independent fresh UIA check must also pass below.
       if (answered && (!this.dirty || (this.receiptVersion === this.updates && this.seen?.controls?.items.some(c => c.selectable)))) {
@@ -646,9 +647,9 @@ export class LiveWindow implements Surface {
         if (left > 0) await delay(left, undefined, { signal });
       }
       const wait = afterInput ? (this.dirty || afterInput.submit ? 0 : this.responseMs) : answered ? 40 : 700;
-      let frame = await this.capture(settle && wait ? { wait_for: 'change', wait_ms: wait } : {}, signal);
+      let frame = await this.capture(settle && wait ? { wait_for: 'change', wait_ms: wait } : {}, signal, marks);
       for (let i = 0; settle && this.dirty && i < 4; i++) {
-        const next = await this.capture({ wait_for: 'change', wait_ms: 60 + i * 40 }, signal);
+        const next = await this.capture({ wait_for: 'change', wait_ms: 60 + i * 40 }, signal, marks);
         const stable = identical(next.grid, frame.grid);
         frame = next;
         if (stable) break;
@@ -923,7 +924,7 @@ export class LiveWindow implements Surface {
     this.address?.sent(step, seen);
   }
 
-  private async capture(args: { window?: number; view?: number; actions?: Action[]; wait_for?: string; wait_ms?: number }, signal: AbortSignal): Promise<LiveFrame> {
+  private async capture(args: { window?: number; view?: number; actions?: Action[]; wait_for?: string; wait_ms?: number }, signal: AbortSignal, pixels?: WindowPixels): Promise<LiveFrame> {
     signal.throwIfAborted();
     if (!this.liveStarted && this.options.window !== undefined) args = { window: this.options.window, ...args };
     this.liveStarted = true;
@@ -980,9 +981,10 @@ export class LiveWindow implements Surface {
     const started = performance.now();
     const previous = this.current;
     const cached = previous?.mimeType === image.mimeType && previous.data === image.data ? previous : undefined;
-    const file = cached ? undefined : Buffer.from(image.data, 'base64');
+    const measured = !cached && image.mimeType === 'image/png' ? pixels?.read(image.data) : undefined;
+    const file = cached ? undefined : measured?.file ?? Buffer.from(image.data, 'base64');
     const { width, height } = cached ?? imageSize(file!);
-    const grid = cached?.grid ?? (image.mimeType === 'image/png' ? pngGrid(file!) : { columns: 0, rows: 0, light: new Uint8Array() });
+    const grid = cached?.grid ?? measured?.grid ?? (image.mimeType === 'image/png' ? pngGrid(file!) : { columns: 0, rows: 0, light: new Uint8Array() });
     this.totals.decodeMs += Math.round(performance.now() - started);
     this.current = { window: meta.window, view: meta.view, width, height, data: image.data, mimeType: image.mimeType, grid };
     return this.current;

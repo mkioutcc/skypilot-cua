@@ -3,6 +3,7 @@ import type { Control } from './controls.js';
 import type { Query, TerminalResult } from './terminal.js';
 import type { NavigationMap } from './navigation.js';
 import type { Frame, Grid, Observation } from './view.js';
+import type { WindowPixels } from './som.js';
 
 /** Safe for traces. Never derive these values from exception text or screen contents. */
 type Interruption = 'target changed' | 'window changed' | 'window moved' | 'target covered'
@@ -36,7 +37,7 @@ export interface Surface {
   /** First pixels are available, but the live change subscription still needs a read. */
   readonly previewOnly?: boolean;
   /** What it returns is what the model plans on until the next call. */
-  observe(signal: AbortSignal, settle?: boolean, preferSnapshot?: boolean): Promise<Frame>;
+  observe(signal: AbortSignal, settle?: boolean, preferSnapshot?: boolean, pixels?: WindowPixels): Promise<Frame>;
   /** A fresh read without pixels. Never used for a model turn or pointer input. */
   readState?(signal: AbortSignal): Promise<Observation | undefined>;
   /** Can re-resolve an element or viewport directly, without pixel coordinates from a model. */

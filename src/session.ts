@@ -11,7 +11,7 @@ import { windowRequest } from './targets.js';
 import { draftRequest, exactTask, fieldChanged, fieldMatches, sameWindow } from './workflow.js';
 import { ConversationLedger } from './ledger.js';
 import { focusImage, zoomImage, type Lens } from './lens.js';
-import { annotateFrame } from './som.js';
+import { annotateFrame, WindowPixels } from './som.js';
 import type { ResponsesSocket } from './socket.js';
 import { diagnostics, parseQuery, type Query } from './terminal.js';
 import { Timing, type RequestEvent } from './timing.js';
@@ -74,6 +74,7 @@ function batchMatch(seen: Frame, state: Observation, step: Input, item: Control)
 export class Session {
   private readonly start = performance.now();
   private readonly timing = new Timing(this.start);
+  private pixels?: WindowPixels;
   private readonly stopping = new AbortController();
   private revision = new AbortController();
   private words: { text: string; final: boolean };
@@ -221,6 +222,7 @@ export class Session {
       else if (error instanceof NeedsDesktop) outcome = { kind: 'blocked', reason: `${error.message} Check any input already sent. No unconfirmed input was repeated in the foreground.` };
       else outcome = { kind: 'failed', reason: error instanceof AgentError ? error.message : `Unexpected problem: ${error instanceof Error ? error.message : 'unknown'}` };
     }
+    this.pixels = undefined;
     this.socket?.close();
     this.enter('closing');
     await this.computer?.close().catch(() => {});
@@ -394,7 +396,10 @@ export class Session {
     if (this.active !== '@cua' && world.follow) this.active = world.follow(this.active);
     const surface = this.surface(world);
     try {
-      const frame = await surface.observe(signal, settle, preferSnapshot);
+      this.pixels = undefined;
+      const pixels = this.options.visualMarks !== false && this.active !== '@cua' ? new WindowPixels() : undefined;
+      const frame = await surface.observe(signal, settle, preferSnapshot, pixels);
+      if (frame.controls?.items.length) this.pixels = pixels;
       if (frame.controls && !frame.screen && this.active !== '@cua') {
         const { app, title } = frame.controls;
         this.ledger.anchoredWindow = { app:sanitizeLabel(app), title:sanitizeLabel(title, 120) };
@@ -444,7 +449,8 @@ export class Session {
     const others = Array.from(world.views.keys()).filter(name => name !== this.active);
     const size = lens ?? frame;
     const native = this.active === '@cua' && this.computer;
-    const marks = !lens && !native && this.options.visualMarks !== false ? annotateFrame(frame) : undefined;
+    const marks = !lens && !native && this.options.visualMarks !== false ? annotateFrame(frame, { source: this.pixels }) : undefined;
+    this.pixels = undefined;
     const image = lens?.image ?? marks ?? frame;
     const badge = marks?.badges[0];
     const region = lens?.region;
