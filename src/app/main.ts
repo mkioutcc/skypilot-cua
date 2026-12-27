@@ -279,8 +279,8 @@ async function begin(background: boolean) {
     if (message?.type === 'erase') overlay.erase(message.id);
     else if (message?.type === 'touch') overlay.touch(event.sender.id, message.on);
   });
-  ipcMain.on('audio', (event, samples: unknown) => {
-    if (event.sender === bar.window.webContents && samples instanceof Float32Array) voice.hear(samples);
+  ipcMain.on('audio', (event, samples: unknown, id: unknown) => {
+    if (event.sender === bar.window.webContents && samples instanceof Float32Array && typeof id === 'number') voice.hear(samples, id);
   });
   ipcMain.handle('ask', async (event, message: ToMain): Promise<Reply> => {
     if (event.sender !== settings?.webContents) return { ok: false, detail: 'Not allowed.' };

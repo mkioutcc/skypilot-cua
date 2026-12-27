@@ -1,5 +1,6 @@
 import { find } from './bridge.js';
 import type { BarMode, Look, Microphone, Mood, ToBar } from './messages.js';
+import type { CapturePacket } from './worklet.js';
 import { explain, fill, texts } from './text.js';
 
 const card = find('card', HTMLElement);
@@ -215,28 +216,33 @@ async function listen() {
     const context = new AudioContext({ sampleRate: 16000 });
     await context.audioWorklet.addModule(new URL('worklet.js', import.meta.url));
     const collector = new AudioWorkletNode(context, 'collector', { numberOfOutputs: 0 });
-    // Worklet replies arrive in order, even if the next press has already started.
-    const flushes: { id: number; finish: () => void }[] = [];
-    collector.port.onmessage = ({ data }: MessageEvent<Float32Array | { type: 'flushed' }>) => {
-      if (!(data instanceof Float32Array)) return flushes.shift()?.finish();
-      if (flushes.length && flushes[0]?.id !== captureId) return;
+    const flushes = new Map<number, () => void>();
+    collector.port.onmessage = ({ data }: MessageEvent<CapturePacket>) => {
+      if (!('samples' in data)) return flushes.get(data.id)?.();
+      if (data.id !== captureId) return;
       let power = 0;
-      for (const value of data) power += value * value;
-      document.documentElement.style.setProperty('--level', Math.min(1, Math.sqrt(power / data.length) * 9).toFixed(2));
-      sky.audio(data);
+      for (const value of data.samples) power += value * value;
+      document.documentElement.style.setProperty('--level', Math.min(1, Math.sqrt(power / data.samples.length) * 9).toFixed(2));
+      sky.audio(data.samples, data.id);
     };
+    const start = (id: number) => collector.port.postMessage({ type: 'start', id });
+    // Opening the device can outlive the press that requested it.
+    if (micState === 'on') start(captureId);
     context.createMediaStreamSource(stream).connect(collector);
     const [track] = stream.getAudioTracks();
     // Unplugging the headset ends the track.
     track?.addEventListener('ended', () => sky.send({ type: 'mic-failed', reason: 'missing' }));
     return {
+      start,
       flush: (id: number) => new Promise<void>(resolve => {
-        const timer = setTimeout(resolve, 150);
-        flushes.push({ id, finish: () => { clearTimeout(timer); resolve(); } });
-        collector.port.postMessage({ type: 'flush' });
+        const finish = () => { clearTimeout(timer); flushes.delete(id); resolve(); };
+        const timer = setTimeout(finish, 150);
+        flushes.set(id, finish);
+        collector.port.postMessage({ type: 'flush', id });
       }),
       stop() {
         collector.port.close();
+        for (const finish of flushes.values()) finish();
         for (const t of stream?.getTracks() ?? []) t.stop();
         void context.close();
         document.documentElement.style.setProperty('--level', '0');
@@ -252,7 +258,10 @@ async function listen() {
 let captureId = 0;
 let micState: Microphone['state'] = 'off';
 async function showMic(mic: Microphone, keepOpen: boolean) {
-  if (mic.state === 'on') captureId = mic.id;
+  if (mic.state === 'on') {
+    captureId = mic.id;
+    sound?.start(captureId);
+  }
   micState = mic.state;
   openMic = keepOpen;
   card.dataset.mic = mic.state === 'on' ? mic.mode : mic.state;
