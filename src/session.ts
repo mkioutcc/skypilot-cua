@@ -853,6 +853,7 @@ export class Session {
       if (draftOnly && !continuation) return {kind:'blocked',reason:'未能確認完整草稿，已停止，未送出。'};
       let condition = continuation;
       let expected: Control | undefined;
+      let reselected: Control | undefined;
       const batch = new Set<Control>();
       const batchedToggles: Control[] = [];
       const edits: { item: Control; text: string }[] = [];
@@ -1139,7 +1140,10 @@ export class Session {
               this.stats.flowSteps++;
               if (local && direct && task) this.stats.directSteps++;
             }
-            if (step.kind === 'click' && resolved.item?.selectable && !resolved.item.selected) expected = resolved.item;
+            if (step.kind === 'click' && resolved.item?.selectable) {
+              if (!resolved.item.selected) expected = resolved.item;
+              else if (read) reselected = resolved.item;
+            }
             if (canBatch && resolved.item && target) {
               if (batch.size) this.stats.batchedRefs++;
               batch.add(resolved.item);
@@ -1380,7 +1384,16 @@ export class Session {
           remaining = [];
           task = undefined;
           fact = 'The expected selection was not confirmed. Remaining steps were not sent. Inspect this frame.';
+          if (readback) {
+            readback = undefined;
+            fact += ' The number may belong to another selection. Do not repeat the click.';
+          }
         }
+      }
+      // A click on the active tab doesn't have to navigate. Check only the frames we already have.
+      if (readback && reselected && !revision.aborted && !assisted && final && !selected(reselected, seen, frame)) {
+        readback = undefined;
+        fact = 'Selection unconfirmed for number readback. Inspect the result here. Do not repeat the click.';
       }
       if (draft && !revision.aborted && (!interrupted || uncertainDelivery)) {
         const message = draft;
@@ -1417,12 +1430,18 @@ export class Session {
         this.stats.readbackMs += Math.round(performance.now() - start);
         if (await this.hasPendingSteers()) continue;
         if (number && !revision.aborted) {
-          this.stats.verifiedNumbers++;
-          const proof = readback.prefix + ': ' + number;
-          this.tell('assistant', brief({ done: number, proof }));
-          return { kind: 'done', answer: number, evidence: proof };
+          const numberTarget = expected ?? reselected;
+          if (numberTarget && !selected(numberTarget, seen, frame)) {
+            fact = 'The selection changed or became unavailable during readback. The number is unconfirmed. Do not repeat the click.';
+          } else {
+            this.stats.verifiedNumbers++;
+            const proof = readback.prefix + ': ' + number;
+            this.tell('assistant', brief({ done: number, proof }));
+            return { kind: 'done', answer: number, evidence: proof };
+          }
+        } else {
+          fact = 'Automatic readback was inconclusive. Inspect the result here. Do not repeat the click.';
         }
-        fact = 'Automatic readback was inconclusive. Inspect the result here. Do not repeat the click.';
       }
       if (this.navigation && !revision.aborted && !writing) {
         const start = performance.now();
@@ -1434,12 +1453,14 @@ export class Session {
             remaining.push(...task.fields);
             fromMemory = true;
           }
-          fact = 'The navigation target is now selected. Verify the requested content in the new image before reporting success.';
+          fact = 'The navigation target is now selected. ' +
+            (readback && fact ? fact : 'Verify the requested content in the new image before reporting success.');
         } else if (selection === 'unexpected') {
           this.stats.unexpectedSelections++;
           remaining = [];
           task = undefined;
-          fact = 'Selection unconfirmed. Check the new image for an error or an unexpected view. Do not repeat the click.';
+          fact = 'Selection unconfirmed. ' +
+            (readback && fact ? fact : 'Check the new image for an error or an unexpected view. Do not repeat the click.');
         }
       }
       const next = remaining[0];
