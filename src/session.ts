@@ -1054,7 +1054,9 @@ export class Session {
             fact = 'Inspect the new tool, selection or popup first. The drag and later actions were not sent.';
             break;
           }
-          const read = parseReadback(raw, text);
+          // Pending corrections were not part of this reply, even if a live steer was attempted.
+          const delivered = this.corrections.length - this.pendingSteers.length;
+          const read = parseReadback(raw, text, this.corrections[delivered - 1]);
           if (read && (step.kind !== 'click' || written.length || !final)) throw new StepError('Use readNumber on a single click.');
           if (!local) this.timing.mark('validStepMs');
           steps.push(step);
@@ -1301,6 +1303,7 @@ export class Session {
           continue;
         }
       }
+      const requestedNumber = !!readback;
       // A question written together with steps is often answered by what those steps show.
       if (finish?.kind === 'ask' && final && !acted && !revision.aborted && !await this.hasPendingSteers()) {
         this.navigation?.cancel();
@@ -1408,6 +1411,12 @@ export class Session {
           fact = 'The message field contains the draft. Later steps were not sent. Check the recipient and whether sending was requested.';
         }
       }
+      // A correction can replace the label or add work. Keep the control receipt, but let the model check the result.
+      const revisedReadback = 'Click sent once. Check the result against the revised request. Do not repeat the click.';
+      if (requestedNumber && this.corrections.length) {
+        fact += (fact ? ' ' : '') + (readback ? revisedReadback : 'Check the result against the revised request.');
+        readback = undefined;
+      }
       if (writing && condition && 'field' in condition && !revision.aborted) {
         const field = condition;
         frame = await this.until(world, frame, f => fieldChanged(writing!, field, seen, f), revision, signal, [50, 120, 240]);
@@ -1428,7 +1437,11 @@ export class Session {
         using late = deferred ? prepareReadback(signal) : undefined;
         const number = await readNumber(readback, seen, frame, async () => frame = await see(), reader ?? late);
         this.stats.readbackMs += Math.round(performance.now() - start);
-        if (await this.hasPendingSteers()) continue;
+        if (await this.hasPendingSteers()) {
+          // The control state may have changed during OCR or the final observation.
+          this.tell('user', `[${revisedReadback}]`);
+          continue;
+        }
         if (number && !revision.aborted) {
           const numberTarget = expected ?? reselected;
           if (numberTarget && !selected(numberTarget, seen, frame)) {
@@ -1558,7 +1571,7 @@ export class Session {
         if (!fact) this.tell('user', `[Sent: ${acted} ${acted === 1 ? 'step' : 'steps'}, and the view changed. The result is not verified yet; do not send them again. Check the new image for errors and the requested result.]`);
       }
       const click = steps.length === 1 && steps[0];
-      if (click && click.kind === 'click' && !click.hold.length && acted && !assisted && !interrupted && !batchedToggles.length && !readback &&
+      if (click && click.kind === 'click' && !click.hold.length && acted && !assisted && !interrupted && !batchedToggles.length && !requestedNumber &&
           !expected && !reuse && initialView === this.active && sameView(seen, frame) && sameWindow(seen, frame) &&
           this.surface(world).assist && pixelArea(seen.controls, click.at) && pixelArea(frame.controls, click.at) &&
           !changedCells(seen.grid, frame.grid, { at: click.at, reach: 2 }, 3)) {

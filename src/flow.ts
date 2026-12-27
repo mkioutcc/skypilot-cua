@@ -49,10 +49,11 @@ export function selected(item: Control, before: Frame, after: Frame) {
 const result = z.strictObject({ prefix: title.max(48), digits: z.int().min(1).max(18).optional() });
 export type Readback = z.infer<typeof result>;
 
-export function parseReadback(raw: unknown, goal: string) {
+export function parseReadback(raw: unknown, goal: string, correction?: string) {
   if (!raw || typeof raw !== 'object' || !('readNumber' in raw)) return;
   const spec = result.safeParse(raw.readNumber).data;
-  if (!spec || !goal.toLowerCase().includes(spec.prefix.toLowerCase()) || !/[\p{L}]/u.test(spec.prefix)) {
+  if (!spec || !/[\p{L}]/u.test(spec.prefix) ||
+      ![goal, correction].some(text => text?.toLowerCase().includes(spec.prefix.toLowerCase()))) {
     throw new StepError('Read a number only after an exact label given by the user.');
   }
   return spec;
