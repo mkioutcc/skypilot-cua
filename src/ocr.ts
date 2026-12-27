@@ -101,9 +101,15 @@ if ($request.full) { return $result.Lines | ForEach-Object { $_.Text } }
 $count = if ($request.area) { 1 } else { 400 }
 $last = @($result.Lines | ForEach-Object { $_.Text } | Select-Object -Last $count)
 [void][Windows.Globalization.Language, Windows.Globalization, ContentType=WindowsRuntime]
-$english = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage([Windows.Globalization.Language]::new('en-US'))
-if ($english) {
-  $alt = WaitResult ($english.RecognizeAsync($bitmap)) ([Windows.Media.Ocr.OcrResult])
+# Preserve both output passes, but recognize this bitmap only once for en-US.
+$alt = $null
+if ($engine.RecognizerLanguage.LanguageTag -eq 'en-US') {
+  $alt = $result
+} else {
+  $english = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage([Windows.Globalization.Language]::new('en-US'))
+  if ($english) { $alt = WaitResult ($english.RecognizeAsync($bitmap)) ([Windows.Media.Ocr.OcrResult]) }
+}
+if ($alt) {
   $last += if ($count -gt 1) { [string][char]12 }
   $last += @($alt.Lines | ForEach-Object { $_.Text } | Select-Object -Last $count)
 }
