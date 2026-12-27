@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
+import { existsSync } from 'node:fs';
 import { registerHooks } from 'node:module';
+import { homedir } from 'node:os';
+import { join, resolve } from 'node:path';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { ConversationLedger } from '../dist/ledger.js';
@@ -44,7 +47,7 @@ function recording() {
   const events = [], chunks = [];
   let result;
   const recognizer = {
-    createStream: () => ({ acceptWaveform: input => chunks.push(input) }),
+    createStream: () => ({ acceptWaveform: input => chunks.push(input), setOption() {} }),
     isReady: () => false, getResult: () => result, isEndpoint: () => result.ended,
     reset: () => { result = { text: '' }; },
   };
@@ -71,6 +74,28 @@ test('PTT accumulates across endpoints and sends one complete sentence including
   listener.setMode('open', 2);
   say('HELLO', true, 2);
   assert.deepEqual(events.at(-1), ['hello', true, 'open', 2]);
+});
+
+// Reuse the optional "打開小畫家畫一隻貓" WAV from the desktop speech test.
+// Release on the last syllable instead of waiting for the live transcript.
+if (process.env.SKYPILOT_TEST_WAV) test('releasing PTT immediately after the last syllable still submits it once', async t => {
+  const wav = resolve(process.env.SKYPILOT_TEST_WAV);
+  const folder = process.env.SKYPILOT_TEST_SPEECH ?? join(homedir(), '.skypilot', 'speech', 'paraformer-zh-en');
+  if (!existsSync(wav) || !['encoder.int8.onnx', 'decoder.int8.onnx', 'tokens.txt'].every(file => existsSync(join(folder, file))))
+    return t.skip('Needs the speech model and a recording.');
+  const { readWave } = (await import('sherpa-onnx-node')).default;
+  const { sampleRate, samples } = readWave(wav);
+  if (sampleRate !== 16000) return t.skip('Needs a 16 kHz mono recording.');
+  const end = samples.findLastIndex(value => Math.abs(value) > .004) + 1;
+  assert.ok(end > 0);
+  const finals = [];
+  const listener = new Listener(folder, (text, final) => { if (final) finals.push(text); });
+  await listener.useTraditional();
+  listener.setMode('ptt', 1);
+  for (let i = 0; i < end; i += 1600) listener.hear(samples.subarray(i, Math.min(i + 1600, end)), 1);
+  assert.equal(finals.length, 0);
+  listener.flush(1);
+  assert.deepEqual(finals, ['打開小畫家畫一隻貓']);
 });
 
 test('stale audio and flushes cannot change the next PTT utterance', () => {
