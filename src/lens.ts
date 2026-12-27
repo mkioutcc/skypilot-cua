@@ -1,5 +1,5 @@
 import { createRequire } from 'node:module';
-import { center } from './controls.js';
+import { center, type CropSource } from './controls.js';
 import { parseStep, StepError, type Point, type Rect, type Size } from './contract.js';
 import { decodePng, encodePng } from './som.js';
 import { mostlySame, pngGrid, targetMoved, type Frame } from './view.js';
@@ -8,7 +8,7 @@ import type { Surface } from './world.js';
 /** A single image works even with gateways that reject multiple input_image parts.
  * The driver, UIA and postconditions always use the original window, never this atlas. */
 export type Lens = {
-  image: { data: string; mimeType: string }; width: number; height: number; detail: Rect; region?: Rect;
+  image: { data: string; mimeType: string }; width: number; height: number; detail: Rect; region?: Rect & { source: CropSource };
   describe: string; preview: (point: Point) => Point; restore: (raw: unknown) => unknown;
 };
 
@@ -65,7 +65,8 @@ export async function zoomImage(frame: Frame, area: [number, number, number, num
     if (x < 0 || y < 0 || x >= width || y >= height) throw new StepError('Point outside the zoomed image.');
     return [left + Math.floor((Math.floor(x)+0.5)*region.width/width), top + Math.floor((Math.floor(y)+0.5)*region.height/height)];
   });
-  return { image:{ data, mimeType:'image/png' }, width, height, detail, region, preview, restore,
+  return { image:{ data, mimeType:'image/png' }, width, height, detail, preview, restore,
+    region: { ...region, source: native == null ? 'frame' : 'native' },
     describe: `Zoomed detail of [${left},${top},${right},${bottom}] in the SAME window (${width}×${height} pixels). Coordinates map directly back to this region.` };
 }
 
