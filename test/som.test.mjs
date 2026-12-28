@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { crc32, deflateSync } from 'node:zlib';
 import { annotateFrame, decodePng, encodePng, WindowPixels } from '../dist/som.js';
 import { zoomImage } from '../dist/lens.js';
 import { isGuidance, isInput, parseStep, StepError } from '../dist/contract.js';
@@ -33,6 +34,51 @@ test('verification averages clipped cells after filtering and ignores alpha', ()
   // A missing row contributes zero to the clipped bottom cells.
   file.writeUInt32BE(10, 20);
   assert.deepEqual([...pngGrid(file).light], [63, 72, 67, 72]);
+  // RGBA8 all-Paeth reconstruction covering flat runs, vertical stripes, gradients and alpha.
+  const w = 13, h = 9, ch = 4, stride = w * ch;
+  const expected = Buffer.alloc(w * h * ch);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    const i = (y * w + x) * ch;
+    const flat = y < 3, stripe = y >= 3 && y < 6;
+    expected[i] = flat ? 200 : stripe ? (x * 41) & 255 : (x * 29 + y * 53) & 255;
+    expected[i + 1] = flat ? 200 : stripe ? (x * 17) & 255 : (x * 71 ^ y * 19) & 255;
+    expected[i + 2] = flat ? 200 : stripe ? 90 : (255 - x * 13 + y * 11) & 255;
+    expected[i + 3] = y === 7 ? (x * 23) & 255 : 255;
+  }
+  const filtered = Buffer.alloc((stride + 1) * h);
+  const predictor = (l, u, c) => {
+    const p = l + u - c, a = Math.abs(p - l), b = Math.abs(p - u), d = Math.abs(p - c);
+    return a <= b && a <= d ? l : b <= d ? u : c;
+  };
+  for (let y = 0; y < h; y++) {
+    const row = y * (stride + 1);
+    filtered[row] = 4;
+    for (let x = 0; x < stride; x++) {
+      const at = y * stride + x;
+      const l = x >= ch ? expected[at - ch] : 0;
+      const u = y ? expected[at - stride] : 0;
+      const c = y && x >= ch ? expected[at - stride - ch] : 0;
+      filtered[row + 1 + x] = (expected[at] - predictor(l, u, c)) & 255;
+    }
+  }
+  const chunk = (type, body) => {
+    const out = Buffer.alloc(body.length + 12);
+    out.writeUInt32BE(body.length);
+    out.write(type, 4);
+    body.copy(out, 8);
+    out.writeUInt32BE(crc32(out.subarray(4, -4)), out.length - 4);
+    return out;
+  };
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(w, 0); ihdr.writeUInt32BE(h, 4); ihdr[8] = 8; ihdr[9] = 6;
+  const paethPng = Buffer.concat([
+    Buffer.from('89504e470d0a1a0a', 'hex'),
+    chunk('IHDR', ihdr),
+    chunk('IDAT', deflateSync(filtered)),
+    chunk('IEND', Buffer.alloc(0)),
+  ]);
+  const decoded = decodePng(paethPng.toString('base64'));
+  assert.deepEqual(decoded?.pixels, expected);
 });
 
 test('verification accepts irregular rows that cannot safely be annotated', () => {
