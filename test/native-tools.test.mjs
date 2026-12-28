@@ -127,6 +127,35 @@ test('native click receipts need a post-action observation, including clicks ins
   assert.deepEqual(calls,['click','run_steps','get_window_state','run_steps']);
 });
 
+test('advertised JPEG observation format is used on read-only checks, and window hover stays background', async()=>{
+  const signal=AbortSignal.timeout(2000), calls=[];
+  const target={pid:10,window_id:40};
+  const tools=[
+    {name:'list_windows',annotations:{readOnlyHint:true},inputSchema:{type:'object',required:[]}},
+    {name:'get_window_state',annotations:{readOnlyHint:true},inputSchema:{type:'object',required:['pid','window_id'],properties:{screenshot_format:{type:'string'}}}},
+    {name:'hover',annotations:{readOnlyHint:false},inputSchema:{type:'object',required:['x','y'],properties:{delivery_mode:{type:'string'}}}},
+  ];
+  const lease={prefers:()=>false,admit:async()=>false,uncertain(){},sent(){}};
+  const computer=new Computer({lease},{
+    tools:async()=>tools,
+    windows:async()=>[{...target,minimized:false,is_on_screen:true,app_name:'app.exe',title:'Demo'}],
+    call:async(name,args)=>{
+      calls.push([name,args]);
+      if (name==='hover') return {content:[],structuredContent:{delivery:{mode:'not_applicable'},effect:'unverifiable'}};
+      return {content:[],structuredContent:{...target,ok:true}};
+    },
+  });
+  await computer.start(signal);
+  await computer.execute({cua:'get_window_state',args:target},signal,signal);
+  await computer.execute({cua:'hover',args:{...target,x:12,y:24}},signal,signal);
+  assert.equal(calls[1][1].delivery_mode,undefined);
+  await computer.checkInput(signal);
+  assert.equal(calls[2][1].screenshot_format,'jpeg');
+  assert.equal(calls[2][1].screenshot_quality,85);
+  assert.equal(await computer.recover(signal),true);
+  assert.equal(calls[3][1].screenshot_format,'jpeg');
+});
+
 test('recovery checks both window identifiers, respects refusals and never repeats an input', async () => {
   const target = {pid:123,window_id:456};
   const signal = AbortSignal.timeout(4000);

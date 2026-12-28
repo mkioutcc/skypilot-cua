@@ -42,7 +42,7 @@ function native(m) {
   const sent = [], modes = [], pauses = [];
   const hand = new Hand(m.device, (active, taken) => pauses.push({active, taken}));
   const computer = new Computer({ yieldInput: hand.yield.bind(hand) }, {
-    tools: async () => ['click', 'run_steps', 'type_text', 'get_window_state', 'custom'].map(name =>
+    tools: async () => ['click', 'hover', 'browser_cdp', 'run_steps', 'type_text', 'get_window_state', 'custom'].map(name =>
       ({name, annotations: {readOnlyHint: name === 'get_window_state'}})),
     call: async (name, args) => {
       sent.push([name, args]);
@@ -61,11 +61,13 @@ test('CUA background batches run during mouse movement and typing in another win
   try {
     const batch = {delivery_mode:'background',foreground_fallback:false,steps:[{tool:'click',args:{x:15,y:10}}]};
     await run('run_steps',batch,AbortSignal.timeout(400));
+    await run('browser_cdp',{target_id:'t1',tab_id:'tab1',method:'Runtime.evaluate',delivery_mode:'background'},AbortSignal.timeout(400));
     m.press();
     await run('click',{pid:20,window_id:2,x:1,y:2},AbortSignal.timeout(400));
-    await run('run_steps',{...batch,window_id:2,steps:[{click:{name:'OK'}},{tool:'type_text',text:'x'}]},AbortSignal.timeout(400));
+    await run('hover',{pid:20,window_id:2,x:10,y:20,delivery_mode:'background'},AbortSignal.timeout(400));
+    await run('run_steps',{...batch,window_id:2,steps:[{hover:{x:5,y:5}},{click:{name:'OK'}},{tool:'type_text',text:'x'}]},AbortSignal.timeout(400));
     await run('get_window_state',{window_id:1});
-    assert.equal(sent.length,4);
+    assert.equal(sent.length,6);
     assert.deepEqual(pauses,[]);
     assert.ok(modes.every(mode=>mode==='background'));
   } finally { clearInterval(moving); }
@@ -125,6 +127,8 @@ test('CUA rechecks explicit foreground targets after motion; uncertain input sta
     ['run_steps',{foreground_fallback:true,steps:[{tool:'click',x:1,y:1}]}],
     ['run_steps',{steps:[{tool:'click',args:{target:{kind:'desktop'}}}]}],
     ['click',{scope:'desktop',x:12,y:10}],
+    ['hover',{scope:'desktop',x:12,y:10}],
+    ['browser_cdp',{target_id:'t1',tab_id:'tab1',method:'Page.navigate',delivery_mode:'foreground'}],
     ['custom',{}],
   ]) {
     move();

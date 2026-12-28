@@ -7,6 +7,7 @@ const bounds = z.object({ x: z.number(), y: z.number(), w: z.number(), h: z.numb
 const snapshot = z.object({
   pid: z.int(), window_id: z.int(), app_name: z.string().min(1).max(180), window_title: z.string(),
   elements_complete: z.boolean(), truncated: z.boolean(),
+  degraded_reason: z.string().nullish(),
   snapshot_id: z.string().optional(), ui_tree_revision: z.int().optional(),
   window_bounds: z.object({ x: z.number(), y: z.number(), width: z.number().positive(), height: z.number().positive() }),
   elements: z.array(z.object({ role: z.string(), label: z.string().nullish(), selected: z.boolean().nullish(),
@@ -53,7 +54,7 @@ const documents = new WeakMap<Controls, (text: string) => boolean>();
 const scopes = new WeakMap<Controls, string>();
 // A visible tab can be disabled or have an overlapping close button. Its name isn't a click target.
 const visibleTabs = new WeakMap<Controls, { label: string; selected?: boolean }[]>();
-const details = new WeakMap<Controls, { document?: string; partial: boolean; focus?: string }>();
+const details = new WeakMap<Controls, { document?: string; partial: boolean; uipiBlocked: boolean; focus?: string }>();
 // Partial metadata belongs to this exact image. Keep it out of input routing and history.
 const partial = new WeakMap<Frame, Controls>();
 export function partialSummary(image: Frame, crop?: CropSource) {
@@ -180,6 +181,7 @@ export function controls(raw: unknown, pid: number, window: number, view: number
   details.set(map, {
     document: title,
     partial: !complete,
+    uipiBlocked: tree.degraded_reason?.startsWith('uia_uipi_blocked:') === true,
     focus: focused.length === 1 ? focused[0]?.role : undefined,
   });
   if (pageUrl) Object.defineProperty(map, 'pageUrl', { value: pageUrl });
@@ -258,7 +260,8 @@ export function pageSummary(map: Controls, crop?: CropSource) {
     (document ? '\nDocument: ' + quoted(document, 120) : '') +
     (names.length ? '\nTabs: ' + names.join(', ') : '') +
     (info?.focus ? '\nFocused control role: ' + quoted(info.focus) : '') +
-    (info?.partial ? '\nPartial accessibility tree. Missing controls or tabs may still exist.' : '');
+    (info?.uipiBlocked ? '\nWindow runs at a higher privilege level (UIPI blocked). Windows blocks both accessibility reads and synthetic input to it.' :
+      info?.partial ? '\nPartial accessibility tree. Missing controls or tabs may still exist.' : '');
 }
 
 export function describe(map: Controls | undefined, _goal: string, project: (p: Point) => Point = p => p,

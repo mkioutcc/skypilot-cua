@@ -150,7 +150,10 @@ test('partial trees identify the toolbar but never expose page controls or value
   assert.equal(controls(partial,w.pid,w.window_id,2,frame),undefined);
   assert.match(partialSummary(frame), /Document: "Untitled document"\nPartial accessibility tree/);
   assert.doesNotMatch(partialSummary(frame),/PRIVATE|v2\./);
-  controls(undefined,w.pid,w.window_id,3,frame);
+  assert.equal(controls({...partial, elements:[], degraded_reason:'uia_uipi_blocked: higher integrity'}, w.pid, w.window_id, 3, frame), undefined);
+  assert.match(partialSummary(frame), /UIPI blocked/);
+  assert.doesNotMatch(partialSummary(frame), /Partial accessibility tree/);
+  controls(undefined,w.pid,w.window_id,4,frame);
   assert.equal(partialSummary(frame),'');
 });
 

@@ -63,13 +63,16 @@ Only use the capabilities enabled in the latest observation. Never transfer coor
 - Only when the terminal shortcut is enabled:${terminalHint}`;
 
 const coreTools = new Map([
-  ['get_window_state', 'pid, window_id, query?, tree_format:"elements", include_screenshot?, max_elements?'],
+  ['get_window_state', 'pid, window_id, query?, tree_format:"elements", include_screenshot?, screenshot_format?:"png"|"jpeg", max_elements?'],
+  ['get_desktop_state', 'max_image_dimension?, screenshot_format?:"png"|"jpeg", display_only?, metadata_only?'],
   ['list_windows', 'pid?, app?, on_screen_only?'],
-  ['click', 'pid, window_id, element_token + ui_tree_revision OR x + y'],
+  ['click', 'pid, window_id, element_token + ui_tree_revision OR x + y, button?, count?, action?'],
+  ['hover', 'x, y, pid + window_id OR scope:"desktop"'],
   ['type_text', 'pid, window_id, text, element_token?'],
   ['press_key', 'pid, window_id, key, modifiers?'],
   ['hotkey', 'pid, window_id, keys:[...]'],
   ['run_steps', 'pid, window_id, steps:[{tool,args}], observe:{}'],
+  ['browser_cdp', 'target_id, tab_id, method, params?'],
   ['bring_to_front', 'pid, window_id'],
 ]);
 

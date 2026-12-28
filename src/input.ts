@@ -14,9 +14,9 @@ export function channel(step: Input): Channel {
 type Args = Record<string, unknown>;
 const object = (value: unknown): value is Args => !!value && typeof value === 'object' && !Array.isArray(value);
 const id = (value: unknown) => typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : undefined;
-const pointer = new Set(['click', 'double_click', 'right_click', 'drag', 'move_cursor', 'scroll']);
+const pointer = new Set(['click', 'double_click', 'right_click', 'drag', 'hover', 'move_cursor', 'scroll']);
 const keyboard = new Set(['press_key', 'hotkey', 'type_text', 'set_value']);
-const page = new Set(['browser_click', 'browser_type', 'browser_pointer', 'browser_select', 'browser_navigate']);
+const page = new Set(['browser_cdp', 'browser_click', 'browser_type', 'browser_pointer', 'browser_select', 'browser_navigate']);
 const unknown: Access = { channel: 'pointer' };
 
 export function nativeInput(name: string) {

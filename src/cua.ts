@@ -177,9 +177,12 @@ const previewLimit = 1024;
 const treeLimit = 250;
 const normalWalk = { treeMs: 180, requestMs: 320 };
 const recoveryWalk = { treeMs: 700, requestMs: 1000 };
+const uipiBlocked = (tree: unknown) => typeof tree === 'object' && tree !== null &&
+  'degraded_reason' in tree && typeof tree.degraded_reason === 'string' && tree.degraded_reason.startsWith('uia_uipi_blocked:');
 // A timed-out walk can return a few elements. An oversized tree at the cap
 // will stay truncated, so don't repeat it. Never use a partial list to select a tab.
 const interruptedWalk = (tree: unknown) => tree == null || (typeof tree === 'object' &&
+  !uipiBlocked(tree) &&
   'elements_complete' in tree && tree.elements_complete === false &&
   'elements' in tree && Array.isArray(tree.elements) && tree.elements.length < treeLimit);
 const windowSnapshot = z.object({
