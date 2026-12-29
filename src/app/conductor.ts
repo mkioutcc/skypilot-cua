@@ -14,7 +14,7 @@ import { Session, type Limits, type Result } from '../session.js';
 import { openTrace, type Trace } from '../trace.js';
 import { Apps, displayLaunch, refersToCurrent, soleTarget, startTarget, WindowWorld } from '../targets.js';
 import { egoRequest, EgoWorld } from '../ego.js';
-import { belongsTo, desktopReachable, device, foreground, identify, ownedBy, raise, refusesInput, windowAt, windowRect, wake } from '../win32.js';
+import { belongsTo, desktopReachable, device, foreground, identify, ownedBy, raise, refusesInput, windowAt, windowRect, windowVisible, wake } from '../win32.js';
 import type { Stage, WindowTarget, World } from '../world.js';
 import { LiveEye } from './eye.js';
 import { FocusHistory, startingWindows } from './focus.js';
@@ -98,16 +98,20 @@ export class Conductor {
   /** Remembers which app the user came from before the bar took the keyboard. */
   captureOrigin() {
     const now = foreground();
-    if (!this.busy && now && !this.ours(now)) this.focus.remember(now);
+    if (!this.busy && now && !this.ours(now) && windowVisible(now)) this.focus.remember(now);
     this.lastUserWindow(now);
   }
 
   clearFocusHistory() { this.focus.clear(); }
 
   lastUserWindow(now = foreground()) {
-    if (now && !this.ours(now) && !this.lease?.owns(now)) this.userWindow = identify(now);
+    if (now && !this.ours(now) && !this.lease?.owns(now)) this.userWindow = windowVisible(now) ? identify(now) : undefined;
     const w = this.userWindow;
-    return w && belongsTo(w.window_id, w.pid) ? w.window_id : 0;
+    if (!w || !belongsTo(w.window_id, w.pid) || !windowVisible(w.window_id)) {
+      this.userWindow = undefined;
+      return 0;
+    }
+    return w.window_id;
   }
 
   acknowledgeBarClick() {
@@ -116,7 +120,8 @@ export class Conductor {
 
   returnFocus() {
     if (!this.ours(foreground())) return;
-    const window = this.lease?.target || this.lastUserWindow();
+    const target = this.lease?.target;
+    const window = target && windowVisible(target) ? target : this.lastUserWindow();
     if (!window || !raise(window)) this.setup.bar.window.blur();
   }
 
@@ -257,13 +262,15 @@ export class Conductor {
     let initial: WindowInfo | undefined;
     let destination;
     // Someone who stayed where they were is still talking about the last window. Otherwise they mean the one they went to.
-    const last = origin && this.last && belongsTo(this.last.target.window_id, this.last.target.pid) ? this.last : undefined;
-    const usual = auto && !visible && !named?.length && !requestedDisplay ? last && last.user === origin?.window_id ? last.target : origin : undefined;
+    const last = origin && this.last && belongsTo(this.last.target.window_id, this.last.target.pid) &&
+      windowVisible(this.last.target.window_id) ? this.last : undefined;
+    const autoStart = auto && !visible && !named?.length && !requestedDisplay;
+    const preferred = autoStart && last && last.user === origin?.window_id ? last.target : undefined;
     const current = auto && !named?.length && !requestedDisplay && refersToCurrent(goal) && origin;
     let before: WindowInfo | undefined;
     // A named background app can be found directly even on a single display.
     const findNamed = auto && !visible && !named?.length && !speaking;
-    const lookup = current || usual || findNamed || (!plan && displays.length > 1 && (requestedDisplay || (auto && (visible || !named?.length))));
+    const lookup = current || (autoStart && origin) || findNamed || (!plan && displays.length > 1 && (requestedDisplay || (auto && (visible || !named?.length))));
     if (lookup) {
       try {
         const rows = await this.driver.windows(signal);
@@ -271,8 +278,9 @@ export class Conductor {
         candidates = requestedDisplay ? rows.filter(w => screenFor(displays, windowRect(w.window_id)) === requestedDisplay) : rows;
         initial = (current ? startTarget(goal, candidates, current) : undefined) ??
           soleTarget(goal, candidates, named?.length ? named : undefined, !visible && !requestedDisplay) ??
-          (usual ? startTarget(goal, candidates, usual) : undefined);
-        before = last && rows.find(w => w.window_id === last.target.window_id && w.pid === last.target.pid);
+          (preferred ? startTarget(goal, candidates, preferred) : undefined) ??
+          (autoStart && origin ? startTarget(goal, candidates, origin) : undefined);
+        before = last && rows.find(w => w.window_id === last.target.window_id && w.pid === last.target.pid && w.is_on_screen && !w.minimized);
         const row = candidates.find(w => w.pid === origin?.pid && w.window_id === origin.window_id);
         reason = initial ? initial === row ? 'origin' : initial === before ? 'previous' : 'matched' :
           !origin ? 'no origin' : !row ? 'origin not listed' : row.minimized ? 'minimized' :
@@ -283,7 +291,7 @@ export class Conductor {
       if (manual) {
         const bar = recent.find(w => w.source === 'bar');
         world.startContext = startingWindows(this.driver, signal, {
-          rows: lookup || requestedDisplay ? candidates : undefined, origin, recent, overview,
+          rows: lookup || requestedDisplay ? candidates : undefined, origin, initial, recent, overview,
         });
         this.trace?.('context', { reason, overview, hooks: this.focus.hooks, recent: recent.length,
           source: recent[0]?.source, origin: !!origin, listed: candidates.length, app: initial?.app_name,
@@ -376,7 +384,7 @@ export class Conductor {
       this.lease = undefined;
       unlock?.();
       // The bar keeps the keyboard if the user is in it. Leaving it leads back to where they started.
-      if (home && this.ours(foreground())) this.userWindow = identify(home);
+      if (home && this.ours(foreground()) && windowVisible(home)) this.userWindow = identify(home);
       // A reset may already have put the next request in the pill while this task drained.
       if (conversation === this.conversation) {
         if (request.from === undefined && this.target) this.last = { target: this.target, user: this.lastUserWindow() };

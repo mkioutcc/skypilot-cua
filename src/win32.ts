@@ -262,6 +262,7 @@ export function watchForeground(observe: (window: number, source: 'foreground' |
 }
 export const windowAt = ([x, y]: Point) => physical(() => Number(GetAncestor(WindowFromPoint({ x, y }), 2)));
 export const windowExists = (window: number) => Boolean(IsWindow(window));
+export const windowVisible = (window: number) => Boolean(IsWindowVisible(window) && !IsIconic(window));
 export const nonActivating = (window: number) => !!(GetWindowLongW(window, -20) & 0x08000000); // WS_EX_NOACTIVATE
 export const toolWindow = (window: number) => !!(GetWindowLongW(window, -20) & 0x00000080); // WS_EX_TOOLWINDOW
 
