@@ -10,7 +10,7 @@ type TurnPhase =
   | { kind: 'active'; responseId: string }
   | { kind: 'steering'; responseId: string; buffered: string[]; resolver: PromiseWithResolvers<SteerResult> }
   | { kind: 'switching'; prevId: string };
-type Turn = { model: string; phase: TurnPhase; enqueue: (line: string) => void; steered?: boolean };
+type Turn = { model: string; phase: TurnPhase; enqueue: (line: string) => void; steered?: boolean; draining?: NodeJS.Timeout };
 
 const unsupportedSteer = /steering_not_supported|steer.*not.*support|unsupported.*steer|unknown.*(?:event|type)|invalid.*type/i;
 const rejectedSteer = /response\.steer|response_not_active|already completed/i;
@@ -22,6 +22,7 @@ export class ResponsesSocket {
   private readonly streams = new WeakMap<Response, Turn>();
   private activeTurn?: Turn;
   private connecting?: Promise<WebSocket | undefined>;
+  private completed = false;
 
   constructor(private config: RelayConfig) {}
 
@@ -29,6 +30,13 @@ export class ResponsesSocket {
   wasSteered(response: Response) { return this.streams.get(response)?.steered; }
   get awaitingHandshake(): boolean { return this.socket?.readyState === WebSocket.CONNECTING; }
   get currentModel() { return this.activeTurn?.model ?? this.config.model; }
+
+  readyFor(config: RelayConfig, parking = false) {
+    const finished = this.completed && !this.activeTurn;
+    return (finished || (parking && !!this.activeTurn?.draining)) && this.socket?.readyState === WebSocket.OPEN &&
+      config.url === this.config.url && config.apiKey === this.config.apiKey &&
+      config.model === this.config.model && config.transport === this.config.transport && useWebSocket(config);
+  }
 
   async steer(input: string): Promise<SteerResult> {
     const turn = this.activeTurn;
@@ -56,6 +64,7 @@ export class ResponsesSocket {
   private endTurn(turn: Turn) {
     if (this.activeTurn !== turn) return;
     this.activeTurn = undefined;
+    clearTimeout(turn.draining);
     const { phase } = turn;
     if (phase.kind === 'starting') phase.pending?.resolver.resolve('failed');
     if (phase.kind === 'steering') phase.resolver.resolve('failed');
@@ -113,6 +122,7 @@ export class ResponsesSocket {
     };
     const events = new ReadableStream<Uint8Array>({
       start: controller => {
+        this.completed = false;
         turn = { model: body.model ?? this.config.model, phase: { kind: 'starting' }, enqueue: line => controller.enqueue(encode.encode(line)) };
         this.activeTurn = turn;
         let size = 0;
@@ -121,7 +131,9 @@ export class ResponsesSocket {
           connection.off('message', message);
           connection.off('close', closed);
           this.endTurn(turn);
-          if (error) { controller.error(error); connection.terminate(); }
+          if (error) connection.terminate();
+          if (turn.draining) return;
+          if (error) controller.error(error);
           else controller.close();
         };
         const closed = () => complete(new Error('Response stream closed.'));
@@ -143,6 +155,11 @@ export class ResponsesSocket {
             }
             const steered = item.type === 'response.incomplete' && incompleteReason(item) === 'steered';
             const terminal = !steered && ['response.completed', 'response.incomplete', 'response.failed', 'error'].includes(item.type);
+            if (terminal && this.activeTurn === turn) this.completed = item.type === 'response.completed';
+            if (turn.draining) {
+              if (terminal) complete();
+              return;
+            }
             const line = 'data: ' + JSON.stringify(item) + '\n\n';
             if (phase.kind === 'steering') {
               const { responseId, resolver, buffered } = phase;
@@ -178,7 +195,15 @@ export class ResponsesSocket {
         connection.once('close', closed);
         connection.send(JSON.stringify({ type: 'response.create', ...body }), err => { if (err) terminate(); });
       },
-      cancel: terminate,
+      cancel: () => {
+        if (this.activeTurn !== turn) return;
+        if (signal.aborted || turn.phase.kind === 'steering' ||
+            (turn.phase.kind === 'starting' && turn.phase.pending)) return terminate();
+        // A complete JSON line often precedes response.completed by one packet.
+        // Discard the tail while the app observes the result. Never wait for
+        // it to start new work or reuse this connection before the terminal.
+        turn.draining = setTimeout(terminate, 450).unref();
+      },
     });
     const response = new Response(events, { headers: { 'Content-Type': 'text/event-stream' } });
     this.streams.set(response, turn);
@@ -186,6 +211,7 @@ export class ResponsesSocket {
   }
 
   close() {
+    this.completed = false;
     this.socket?.terminate();
     this.socket = undefined;
     this.connecting = undefined;

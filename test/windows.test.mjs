@@ -158,6 +158,35 @@ test('planning sends no input, by PID or by app name and title', windows, async 
   });
 });
 
+test('steer and stop interrupt a local window wait without dispatching later input', windows, async () => {
+  await withPanel(async ({events}) => {
+    await withRouter((res, _n, request) => {
+      if (told(request).includes('Check again now')) return json(res,[{ask:'Ready to continue?'}]);
+      json(res,[{waitFor:'Does not appear', timeout:10000},{click:[100,250]}]);
+    }, async (env, requests) => {
+      await withMcp(['--background','--timeout','30'], env, async (_client, call) => {
+        for (const redirect of [true,false]) {
+          const pending = call('desktop_run',{goal:'Wait for this label.',apps:[{app:'SkyPilotFixture'}]});
+          const timeout = AbortSignal.timeout(8000);
+          while (!(await call('desktop_status')).structuredContent.conditionWaits) {
+            timeout.throwIfAborted();
+            await new Promise(resolve=>setTimeout(resolve,40));
+          }
+          const start = performance.now();
+          if (redirect) assert.ok((await call('desktop_steer',{correction:'Check again now'})).structuredContent.accepted);
+          else await call('desktop_stop');
+          const result = (await pending).structuredContent;
+          assert.equal(result.kind,redirect?'blocked':'stopped',result.reason);
+          if (redirect) assert.equal(result.reason,'Ready to continue?');
+          assert.ok(performance.now()-start < 4000,'The ten-second wait must end promptly.');
+        }
+        assert.equal(requests.length,3);
+        assert.deepEqual(events.slice(1),[]);
+      });
+    });
+  });
+});
+
 test('while a task waits for the model, others are refused; steer and stop reach it', windows, async () => {
   await withPanel(async ({ pid, events }) => {
     const first = Promise.withResolvers();

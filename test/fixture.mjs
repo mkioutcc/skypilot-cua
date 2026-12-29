@@ -21,8 +21,8 @@ export async function withPanel(use, mode = '') {
     execFileSync(csc, ['/nologo', '/target:winexe', '/out:' + exe, fileURLToPath(new URL('Panel.cs', import.meta.url))], { windowsHide: true });
     app = spawn(exe, mode ? [mode] : [], { windowsHide: true, stdio: ['pipe', 'pipe', 'inherit'] });
     const lines = createInterface({ input: app.stdout });
-    const events = [];
-    lines.on('line', line => events.push(line));
+    const events = [], times = [];
+    lines.on('line', line => { events.push(line); times.push(performance.now()); });
     const [ready] = await once(lines, 'line', { signal: AbortSignal.timeout(10000) });
     if (!ready.startsWith('ready ')) throw new Error('Test window did not initialize.');
     const change = async () => {
@@ -30,7 +30,7 @@ export async function withPanel(use, mode = '') {
       app.stdin.write('change\n');
       if ((await response)[0] !== 'changed') throw new Error('Fixture update not acknowledged.');
     };
-    await use({ pid: app.pid, mint: Number(ready.split(' ')[1]), events, change });
+    await use({ pid: app.pid, mint: Number(ready.split(' ')[1]), events, times, change });
   } finally {
     if (app?.pid && app.exitCode === null && !app.signalCode) {
       const closed = once(app, 'close');

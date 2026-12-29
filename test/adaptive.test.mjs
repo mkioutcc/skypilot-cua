@@ -31,6 +31,43 @@ async function isolated(t) {
   return {home,run,memory};
 }
 
+const refFor = (request, name) => told(request).split('\n')
+  .find(line => /^v\d+\.\d+ /.test(line) && line.includes('"' + name + '"'))?.split(' ')[0];
+
+test('a button sequence uses current targets and drops the tail when a target moves or becomes ambiguous', windows, async t => {
+  const {run} = await isolated(t);
+  for (const mode of ['order', 'orderMove', 'orderDuplicate']) {
+    const result = await run(mode, 'Press Coral, Amber, Blue in order, then check the label.', (n, request) => {
+      if (n === 1) return ['Coral','Amber','Blue'].map(name => ({click:{ref:refFor(request,name)}}));
+      return mode === 'order' ? [{done:'CAB', proof:'The label reads CAB.'}] : [ask];
+    });
+    assert.equal(result.requests,2);
+    assert.equal(result.kind,mode === 'order' ? 'done' : 'blocked', result.reason);
+    assert.deepEqual(result.events,mode === 'order' ? ['press Coral','press Amber','press Blue'] : ['press Coral']);
+  }
+});
+
+test('window conditions return a fresh view after a delayed result, a change, or a timeout, without sending the tail', windows, async t => {
+  const {run} = await isolated(t);
+  for (const mode of ['waitFor', 'waitGone', 'watchRef', 'timeout']) {
+    let observation;
+    const result = await run(mode === 'watchRef' ? 'toggle' : 'delayed', 'Check the result in this panel.', (n, request) => {
+      if (n > 1) { observation = request; return [ask]; }
+      const ref = refFor(request,mode === 'watchRef' ? 'Preview' : 'MINT');
+      const step = mode === 'waitFor' ? {waitFor:'Verified|Failed'} : mode === 'waitGone' ? {waitGone:'Processing'} :
+        mode === 'watchRef' ? {watchRef:ref} : {waitFor:'Never shown',timeout:100};
+      return [...(mode === 'timeout' ? [] : [{click:{ref}}]),step,{click:[70,200]}];
+    });
+    assert.equal(result.requests,2);
+    assert.equal(result.kind,'blocked');
+    assert.match(told(observation),mode === 'timeout' ? /Window condition: timeout/ : /Window condition: observed/);
+    assert.ok(observation.input.at(-1).content.some(c => c.type === 'input_image'));
+    if (mode === 'timeout') assert.deepEqual(result.events,[]);
+    else if (mode === 'watchRef') assert.deepEqual(result.events,['preview True']);
+    else assert.match(result.events.join(','),/^click MINT \d{6},finished$/);
+  }
+});
+
 test('one reply fills two WinForms fields and toggles Preview without borrowing focus',windows,async t => {
   const {home} = await isolated(t);
   // Panel.cs exposes the profile and toggles in separate modes. Host its real profile

@@ -4,7 +4,7 @@ import { once } from 'node:events';
 import { WebSocketServer } from 'ws';
 import { setTimeout as delay } from 'node:timers/promises';
 import { Session } from '../dist/session.js';
-import { steerCapability } from '../dist/model.js';
+import { ConversationConnection, steerCapability } from '../dist/model.js';
 import { encodePng } from '../dist/som.js';
 import { pngGrid } from '../dist/view.js';
 import { ConversationLedger } from '../dist/ledger.js';
@@ -225,6 +225,27 @@ test('zoom ends a turn without input, maps a crop click once and then restores t
   assert.doesNotMatch(told(requests[1]),/Numbered badges|v1\.1 Button/);
   assert.deepEqual(pngGrid(Buffer.from(picture(requests[1]),'base64')).size,{width:768,height:614});
   assert.equal(picture(requests[2]),picture(requests[0]));
+});
+
+test('a zoomed stroke stays inside its source region, including interpolated points', async () => {
+  const {world} = visualWindow();
+  const zoom = {zoom:[100,100,300,260]};
+  const arc = {stroke:{arc:[384,307,192,154,0,180]}};
+  const {result} = await play([[zoom],[arc],[verified]],world);
+  assert.equal(result.kind,'done',result.reason);
+  assert.equal(world.sent.length,1);
+  const [stroke] = world.sent;
+  assert.deepEqual(stroke.path[0],[250,180]);
+  assert.deepEqual(stroke.path.at(-1),[150,180]);
+  assert.ok(stroke.path.some(([x,y])=>x===200 && y===220));
+  assert.ok(stroke.path.every(([x,y])=>x>=150 && x<=250 && y>=180 && y<=220));
+
+  const outside = visualWindow();
+  // Even with all knots inside, the smoothed segment would leave the top.
+  const crossing = {stroke:[[50,100],[120,0],[220,0],[310,100]],smooth:true};
+  const refused = await play([[zoom],[crossing,{click:[10,10]}],[{ask:'Check the path'}]],outside.world);
+  assert.equal(refused.result.kind,'blocked');
+  assert.deepEqual(outside.world.sent,[]);
 });
 
 test('zoom shows the current page only for a crop of the observed image and keeps page tabs separate', async () => {
@@ -750,6 +771,91 @@ test('steps run while the model is still writing, and done needs a later look', 
   assert.equal(world.closed, true);
 });
 
+test('a streamed plan starts at its first complete action and never replays the prefix after a cut-off', async () => {
+  for (const key of ['steps','actions']) {
+    const world = new Fake('window');
+    const first = Promise.withResolvers();
+    const original = world.views.get('notepad').perform;
+    world.views.get('notepad').perform = async (...args) => { await original(...args); first.resolve(); };
+    let early;
+    const {result,requests} = await play([async res => {
+      res.writeHead(200,{'Content-Type':'text/event-stream'});
+      const send = delta => res.write('data: ' + JSON.stringify({type:'response.output_text.delta',delta}) + '\n\n');
+      send('{"' + key + '":[{"click":[20,20]}');
+      early = await Promise.race([first.promise.then(()=>true), delay(1200,false,{ref:false})]);
+      send(',{"click":[30,30]');
+      if (key === 'steps') send('}]}');
+      res.end('data: [DONE]\n\n');
+    },[verified]],world);
+    assert.ok(early);
+    assert.equal(result.kind,'done');
+    assert.equal(requests.length,2);
+    assert.deepEqual(world.sent.map(step=>step.at),key === 'steps' ? [[20,20],[30,30]] : [[20,20]]);
+    if (key === 'actions') assert.match(told(requests[1]),/cut off.*steps before it were sent/i);
+  }
+});
+
+test('a Chat provider error after a click returns to the changed view without resending that click', async () => {
+  const world = new Fake('window');
+  await withRouter((res, n) => {
+    if (n > 1) return res.end(JSON.stringify({ choices: [{ message: { content: JSON.stringify(verified) } }] }));
+    res.writeHead(200, { 'Content-Type':'text/event-stream' });
+    res.write('data: ' + JSON.stringify({ choices: [{ delta: { content: '{"click":[20,20]}' } }] }) + '\n\n');
+    res.end('data: ' + JSON.stringify({ error: { message: 'generation stopped' } }) + '\n\n');
+  }, async (env, requests) => {
+    const model = async () => ({url:env.SKYPILOT_BASE_URL + '/chat/completions', model:'fixture', apiKey:env.SKYPILOT_API_KEY});
+    const session = new Session({model, instructions:'', execute:true, maxTurns:3}, 'Click the first button');
+    const result = await session.run(new AbortController().signal, async () => world);
+    assert.equal(result.kind,'done',result.reason);
+    assert.deepEqual(sent(world),['click']);
+    assert.equal(requests.length,2);
+    assert.match(requests[1].messages.at(-1).content[0].text, /generation stopped.*steps before it were sent/i);
+  });
+});
+
+test('consecutive desktop requests reuse a completed socket only for the same chat, key and model', async t => {
+  const server = new WebSocketServer({host:'127.0.0.1', port:0});
+  const connection = new ConversationConnection();
+  t.after(() => { connection.clear(); for (const s of server.clients) s.terminate(); server.close(); });
+  await once(server,'listening');
+  const url = 'http://127.0.0.1:' + server.address().port + '/responses';
+  const sent = [];
+  let connections = 0;
+  server.on('connection', (socket, req) => {
+    const n = ++connections;
+    socket.on('message', data => {
+      const request = JSON.parse(data);
+      sent.push([n,req.headers.authorization,request.model]);
+      socket.send(JSON.stringify({type:'response.output_text.delta',delta:'{"done":"Ready","proof":"Visible"}'}));
+      // Providers can finish a reply after the app has consumed the verdict.
+      setTimeout(() => {
+        socket.send(JSON.stringify({type:'response.output_text.delta',delta:'{"click":[5,5]}'}));
+        socket.send(JSON.stringify({type:'response.completed',response:complete([{done:'Ready'}])}));
+      }, 15);
+    });
+  });
+  const first = new ConversationLedger();
+  const run = async (ledger, apiKey = 'a', model = 'one') => {
+    const session = new Session({model:async()=>({url,model,apiKey,transport:'websocket'}),
+      instructions:'',execute:true,timeoutMs:4000,connection}, 'Read the current status', {ledger});
+    const result = await session.run(new AbortController().signal, async()=>new Fake());
+    assert.equal(result.kind,'done',result.reason);
+    assert.equal(result.metrics.dispatched,0);
+    assert.equal(result.metrics.requests,1);
+    await delay(60);
+  };
+  await run(first);
+  await run(first);
+  await run(first,'b');
+  await run(first,'b','two');
+  const second = new ConversationLedger();
+  await run(second,'b','two');
+  connection.clear();
+  await run(second,'b','two');
+  assert.deepEqual(sent, [[1,'Bearer a','one'],[1,'Bearer a','one'],[2,'Bearer b','one'],
+    [3,'Bearer b','two'],[4,'Bearer b','two'],[5,'Bearer b','two']]);
+});
+
 test('a correction refreshes the view during the shared WebSocket handshake and sends only the new request', async t => {
   const original = process.env.SKYPILOT_TRANSPORT;
   delete process.env.SKYPILOT_TRANSPORT;
@@ -1169,22 +1275,25 @@ test('a refused background step never gets replayed on the visible desktop', asy
   assert.equal(world.closed, true);
 });
 
-test('an unresponsive background window stops without touching the real desktop', async () => {
+test('an unchanged background window reports the repeated state and lets the agent ask without taking focus', async () => {
   const world = new Fake('window');
   world.effect = false;
-  const { result } = await play([[{ click: [5, 5] }]], world);
+  const { result, requests } = await play([[{ click: [5, 5] }], [{ click: [5, 5] }], [{ ask:'Is the control enabled?' }]], world);
   assert.equal(result.kind, 'blocked');
-  assert.match(result.reason, /foreground/i);
+  assert.equal(result.reason, 'Is the control enabled?');
+  assert.match(told(requests[2]), /same visible state/);
+  assert.equal(result.metrics.foregroundLoans, 0);
   assert.equal(result.metrics.dispatched, 2);
 });
 
-test('input without any visible effect ends as blocked instead of looping', async () => {
+test('the configured turn budget still applies to repeated input with no visible effect', async () => {
   const world = new Fake();
   world.effect = false;
-  const { result, requests } = await play([[{ click: [5, 5] }]], world);
+  const { result, requests } = await play([[{ click: [5, 5] }]], world, { options:{ maxTurns:5 } });
   assert.equal(result.kind, 'blocked');
+  assert.match(result.reason, /turn budget/i);
   assert.match(told(requests[1]), /looks the same as before/);
-  assert.equal(world.sent.length, 4);
+  assert.equal(world.sent.length, 5);
 });
 
 test('questions are answered on the screen without input', async () => {

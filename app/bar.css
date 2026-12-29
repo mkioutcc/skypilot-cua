@@ -97,6 +97,11 @@ textarea {
 #status i { display: flex; align-items: center; gap: 2px; height: 16px; }
 #status b { height: 12px; width: 2px; background: var(--accent); border-radius: 4px; &:first-child, &:last-child { height: 7px; } }
 #mood { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.model-elapsed {
+  flex: none; color: var(--sky); font-size: 12px; font-weight: 550;
+  font-variant-numeric: tabular-nums; white-space: nowrap;
+}
+#card:not(.pill, .compact) #tools .model-elapsed, #card:is([data-mic=open], [data-mic=ptt], [data-mic=flushing]) .model-elapsed { display: none; }
 #hint { margin-left: auto; white-space: nowrap; color: var(--muted); }
 #activity {
   flex: none; margin: 0 1px 8px; font-size: 12px; color: var(--soft); cursor: auto;
@@ -185,8 +190,11 @@ li {
   #orb { grid-area: 1/1; }
   &:has(#target:not([hidden])) {
     --width: 440px;
-    #input:placeholder-shown:not(:focus) { margin-bottom: 16px; }
+    #input:placeholder-shown:not(:focus), .model-elapsed { margin-bottom: 16px; }
   }
+  #tools .model-elapsed { grid-area: 1/2; justify-self: end; margin-right: 6px; pointer-events: none; }
+  &:has(#input:focus, #input:not(:placeholder-shown)) .model-elapsed { display: none; }
+  &:has(#tools .model-elapsed:not([hidden])) #input:placeholder-shown:not(:focus) { padding-right: 38px; }
   #target { grid-area: 1/2; align-self: end; margin: 0 0 1px 5px; font-size: 11.5px; }
   &:has(#input:focus, #input:not(:placeholder-shown)) #target { display: none; }
   #input { grid-area: 1/2; max-block-size: 80px; font-size: 14px; }

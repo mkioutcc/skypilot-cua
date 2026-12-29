@@ -1,5 +1,6 @@
 const zh = {
   activity: '動作紀錄', pending: '執行中', returned: '已回傳', uncertain: '未確認',
+  modelWait: '等候模型',
   activityHint: '只保留本次任務最近 50 筆。已回傳不代表任務成功。',
   display: '螢幕 {number}',
   placeholder: '想做什麼？打字或直接說', placeholderBusy: '補充或修正…', send: '送出', stop: '停止', mic: '開始聆聽', mute: '關閉麥克風',
@@ -28,6 +29,7 @@ const zh = {
 export type Text = typeof zh;
 const en: Text = {
   activity: 'Activity', pending: 'Running', returned: 'Returned', uncertain: 'Unconfirmed',
+  modelWait: 'Model',
   activityHint: 'Last 50 calls for this task only. A returned call does not prove task success.',
   display: 'Display {number}',
   placeholder: 'What should we do? Type or just speak', placeholderBusy: 'Add or correct…', send: 'Send', stop: 'Stop', mic: 'Start listening', mute: 'Mute microphone',

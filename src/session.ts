@@ -2,10 +2,11 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
 import { AgentError, brief, isGuidance, isInput, parseStep, StepError, type Input, type Point, type Step } from './contract.js';
 import { Computer, computerAction, type ComputerHints } from './computer.js';
-import { modelSocket, RelayError, steerCapability, SteeredInterruptedError, think, type Message, type RelayConfig } from './model.js';
-import { parseFlow, parseReadback, readNumber, resolveCondition, selected, type Condition, type Readback } from './flow.js';
+import { modelSocket, RelayError, steerCapability, SteeredInterruptedError, think, type ConversationConnection, type Message, type RelayConfig } from './model.js';
+import { matchingNumber, parseFlow, parseReadback, readNumber, resolveCondition, selected, type Condition, type Readback } from './flow.js';
+import { checkState, conditionCheck, waitForState, type ConditionCheck } from './condition.js';
 import { prepareReadback } from './ocr.js';
-import { center, contains, describe, diffControls, fieldPurpose, matchesValue, ground, partialSummary, pixelArea, sameControl, sanitizeLabel, toggleAt, toggleState, unique, type Control } from './controls.js';
+import { center, clickHandle, contains, describe, diffControls, fieldPurpose, matchesValue, ground, partialSummary, pixelArea, sameControl, sanitizeLabel, toggleAt, toggleState, unique, type Control } from './controls.js';
 import { localIntent, pageHint, queryHint, toggleHint, type Intent } from './intent.js';
 import { windowRequest } from './targets.js';
 import { draftRequest, exactTask, fieldChanged, fieldMatches, sameWindow } from './workflow.js';
@@ -21,12 +22,12 @@ import { staticInstructions, turnDirectives } from './prompt.js';
 import { cell, changedCells, dragEffect, identical, mostlySame, sameEvidence, sameView, type Frame, type Observation } from './view.js';
 import { AddressBlocked, opensTab } from './address.js';
 import { Progress } from './progress.js';
-import { Changed, NeedsDesktop, Taken, Unsent, followAction, type Phase, type Stage, type Surface, type World } from './world.js';
+import { Changed, NeedsDesktop, Taken, Unsent, followAction, type ButtonCheck, type Phase, type Stage, type Surface, type World } from './world.js';
 import { channel } from './input.js';
 import { InputLanguageError } from './language.js';
 
 export type Limits = { maxTurns?: number; timeoutMs?: number };
-export type Options = Limits & { visualMarks?: boolean; computer?: ComputerHints; model: () => Promise<RelayConfig>; execute: boolean; instructions: string; trace?: Trace };
+export type Options = Limits & { visualMarks?: boolean; computer?: ComputerHints; model: () => Promise<RelayConfig>; connection?: ConversationConnection; execute: boolean; instructions: string; trace?: Trace };
 
 type Outcome =
   | { kind: 'done'; answer: string; evidence: string }
@@ -47,14 +48,18 @@ function missingView(text: string) {
   return /(?:看不到|找不到|無法(?:看見|看到|取得|讀取|擷取|找到)|没有看到|无法(?:获取|读取|看到|找到)).{0,16}(?:視窗|窗口|螢幕|屏幕|畫面|画面|截圖|截图)|(?:cannot|can't|could not|unable to|couldn't) (?:see|find|capture|read|locate).{0,36}(?:window|display|screen|screenshot)/iu.test(text);
 }
 
-const submitLabel = /\b(?:send|submit|delete|remove|pay|buy|ok|confirm|save|close|cancel)\b|送出|傳送|刪除|移除|付款|購買|確定|儲存|關閉|取消/iu;
+const submitLabel = /\b(?:send|submit|delete|remove|pay|buy|ok|confirm|save|close|cancel|publish|post|order|purchase|share|transfer|sign in|approve|allow|install|launch|menu)\b|送出|傳送|刪除|移除|付款|購買|確定|儲存|關閉|取消|發佈|發布|分享|轉帳|核准|允許|安裝|選單|下單|提交|發送|登入/iu;
+
+function ordinaryButton(item: Control) {
+  return item.role === 'Button' && !item.toggle && !!clickHandle(item);
+}
 
 function batchableControl(step: Input, item: Control): boolean {
   if (item.selectable || item.addressBar) return false;
   if (step.kind === 'type') return item.role === 'Edit' && fieldPurpose(item) !== 'message' &&
     !/[\r\n]/u.test(step.text) && matchesValue(item, '');
   return step.kind === 'click' && !step.hold.length && !step.localEdit && !submitLabel.test(item.label) &&
-    (item.role === 'CheckBox' || item.role === 'RadioButton' || (item.role === 'Button' && !!item.toggle));
+    (item.role === 'CheckBox' || item.role === 'RadioButton' || (item.role === 'Button' && !!item.toggle) || ordinaryButton(item));
 }
 
 function batchMatch(seen: Frame, state: Observation, step: Input, item: Control) {
@@ -82,6 +87,7 @@ export class Session {
   private readonly corrections: string[] = [];
   private readonly pendingSteers: string[] = [];
   private steerPhase: 'idle' | 'pre-request' | 'thinking' | 'acting' = 'idle';
+  private waiting?: AbortController;
   private liveSteer?: Promise<void>;
   private liveSteerReset = false;
   private readonly ledger: ConversationLedger;
@@ -142,6 +148,7 @@ export class Session {
     this.corrections.push(correction);
     this.ledger.recordCorrection(correction);
     this.pendingSteers.push(correction);
+    this.waiting?.abort();
     if (this.steerPhase === 'pre-request') this.revise();
     else if (this.steerPhase === 'thinking' && this.socket && this.model &&
         steerCapability(this.model.url, this.socket.currentModel) !== 'unsupported') {
@@ -171,10 +178,19 @@ export class Session {
   /** Speech recognition refines the request while the first step is already under way. */
   hear(text: string, final: boolean) {
     if (this.words.final) return;
+    const extendsPreview = text.startsWith(this.words.text);
+    if (!final && extendsPreview) {
+      // The bar already shows every partial. Send a new full hypothesis only
+      // after about three more words. Never throttle revisions or the final.
+      const added = text.slice(this.words.text.length);
+      const words = added.match(/[\p{L}\p{N}]+/gu) ?? [];
+      const units = words.reduce((n, word) => n + (/\p{sc=Han}/u.test(word) ? Array.from(word).length / 2 : 1), 0);
+      if (units < 3) return;
+    }
     this.words = { text, final };
     this.moreWords.resolve();
     this.moreWords = Promise.withResolvers();
-    if (final) this.revise();
+    if (final || !extendsPreview) this.revise();
   }
 
   private revise() {
@@ -198,11 +214,16 @@ export class Session {
     const timeout = this.options.timeoutMs === undefined ? undefined : AbortSignal.timeout(this.options.timeoutMs);
     const signal = AbortSignal.any([caller, this.stopping.signal, ...(timeout ? [timeout] : [])]);
     let world: World | undefined;
+    let loan: Awaited<ReturnType<ConversationConnection['take']>> | undefined;
     let outcome: Outcome | { kind: 'stopped' | 'failed'; reason: string };
     try {
       this.enter('starting');
       this.model = await this.options.model();
       signal.throwIfAborted();
+      loan = await this.options.connection?.take(this.model, this.ledger.id);
+      this.socket = loan ? loan.socket : await modelSocket(this.model);
+      // The handshake needs no pixels or task text. Overlap it with locating the window.
+      void this.socket?.preconnect(signal);
       if (this.options.execute && this.options.computer) {
         this.computer = new Computer(this.options.computer, undefined, this.stage);
         // The tool catalogue and the visual window have independent driver sessions.
@@ -213,8 +234,6 @@ export class Session {
         if (catalogue.status === 'rejected') throw catalogue.reason;
       } else world = await arrive(signal);
       this.rules = staticInstructions(world, this.options.instructions, this.computer?.guide(false));
-      this.socket = await modelSocket(this.model);
-      void this.socket?.preconnect(signal);
       outcome = await this.loop(world, signal);
       signal.throwIfAborted();
     } catch (error) {
@@ -223,7 +242,9 @@ export class Session {
       else outcome = { kind: 'failed', reason: error instanceof AgentError ? error.message : `Unexpected problem: ${error instanceof Error ? error.message : 'unknown'}` };
     }
     this.pixels = undefined;
-    this.socket?.close();
+    if (loan) loan.release(!signal.aborted && (outcome.kind === 'done' || outcome.kind === 'blocked'));
+    else this.socket?.close();
+    this.socket = undefined;
     this.enter('closing');
     await this.computer?.close().catch(() => {});
     if (this.navigation?.finish(outcome.kind === 'done' && !!outcome.evidence && !this.corrections.length,
@@ -278,7 +299,8 @@ export class Session {
 
   /** Never transfer uncertain input. After a no-op the model must see the new frame and
    * choose a different approach before it can borrow focus. */
-  private async act(world: World, step: Input, signal: AbortSignal, receipt: AbortSignal, learned: boolean, previous: Input[], target?: Control, fill = false) {
+  private async act(world: World, step: Input, signal: AbortSignal, receipt: AbortSignal, learned: boolean, previous: Input[],
+    { target, fill, checkButton }: { target?: Control; fill: boolean; checkButton?: ButtonCheck }) {
     const surface = this.surface(world);
     this.enter('acting');
     const started = performance.now();
@@ -300,17 +322,18 @@ export class Session {
       // in the shell. For ordinary mouse/keyboard input use the focused pane.
       const changeMethod = !target && (step.kind === 'drag' || (previous.length && previous.every(input => input.kind !== step.kind)));
       const alternative = surface.assist && (surface.holding || (!learned && (surface.preferFocus?.(step, target) || changeMethod)));
+      if (checkButton && (alternative || !surface.checksButtons)) throw new Changed('The button needs a fresh view.', 'control changed');
       if (alternative) reason = surface.holding ? 'held' : channel(step) === 'keyboard' ? 'keyboard' : 'pointer';
       if (!alternative) {
         try {
           const checkRoute = learned ? () => {
             if (!this.navigation?.current) throw new Changed('The saved route is no longer active.');
           } : undefined;
-          await surface.perform(step, signal, checkRoute, target, receipt);
+          await surface.perform(step, signal, checkRoute, target, receipt, checkButton);
           delivered = true;
           return false;
         } catch (error) {
-          if (!(error instanceof Unsent) || !surface.assist || learned) throw error;
+          if (!(error instanceof Unsent) || !surface.assist || learned || checkButton) throw error;
           reason = 'refused';
         }
       }
@@ -555,6 +578,32 @@ export class Session {
     return frame;
   }
 
+  private async watch(world: World, seen: Frame, first: Frame, check: ConditionCheck, deadline: number, signal: AbortSignal) {
+    const current = checkState(seen, first, check);
+    if (current === undefined || this.pendingSteers.length) return { frame:first, result:'unavailable' };
+    if (current) return { frame:first, result:'observed' };
+    const surface = this.surface(world);
+    if (!surface.readState) return { frame:first, result:'unavailable' };
+    this.enter('settling');
+    this.stats.conditionWaits++;
+    const cancel = this.waiting = new AbortController();
+    const start = performance.now();
+    let result;
+    try {
+      result = await waitForState(surface, seen, check, deadline, AbortSignal.any([signal, cancel.signal]),
+        () => this.stats.eventWakeups++);
+    } catch {
+      signal.throwIfAborted();
+      result = cancel.signal.aborted ? 'interrupted' : 'unavailable';
+    } finally {
+      this.waiting = undefined;
+      this.stats.observeMs += Math.round(performance.now() - start);
+    }
+    const frame = await this.look(world, signal);
+    if (result === 'observed' && !checkState(seen, frame, check)) result = 'no longer observed';
+    return { frame, result };
+  }
+
   /** Pages keep loading while the model thinks. Resolves to true once the image it got is out of date and the view is calm again. */
   private async outdated(world: World, seen: Frame, signal: AbortSignal, lifetime: AbortSignal) {
     const surface = this.surface(world);
@@ -658,10 +707,7 @@ export class Session {
     let told = '';
     let toldAll = false;
     const said: string[] = [];
-    let still = 0;
     const progress = new Progress();
-    let pendingDrag: { alias: string; before: Frame; step: Extract<Input, { kind: 'drag' }> } | undefined;
-    let unsupportedClaims = 0;
     let unconfirmed: Input[] = [];
     let editCandidate: { frame: Frame; at: Point } | undefined;
     let pendingZoom: { alias: string; frame: Frame; area: Extract<Step, { kind: 'zoom' }>['area'] } | undefined;
@@ -779,8 +825,7 @@ export class Session {
     const resetCompletion = (priorSpeech: number) => {
       this.liveSteerReset = false;
       progress.clear();
-      pendingDrag = undefined;
-      still = unsupportedClaims = chatty = unsettled = 0;
+      chatty = unsettled = 0;
       said.splice(0, priorSpeech);
       remaining = [];
       task = requested = undefined;
@@ -811,10 +856,15 @@ export class Session {
         if (!toldAll) this.tell('user', told ? `[The user finished speaking. Words may be misheard, so go by what makes sense. The complete request:]\n${text}` : text);
         toldAll = true;
       } else if (told === text) {
+        const pending = this.moreWords;
         this.enter('listening');
-        await Promise.race([this.moreWords.promise, delay(20000, undefined, { signal })]);
+        // Only a recognizer final can authorize ordinary input. Muting, Stop
+        // and session deadlines cancel the wait without promoting a guess.
+        const wake = () => pending.resolve();
+        signal.addEventListener('abort', wake, {once:true});
+        try { signal.throwIfAborted(); await pending.promise; }
+        finally { signal.removeEventListener('abort', wake); }
         signal.throwIfAborted();
-        if (this.words.text === text && !this.words.final) this.words = { text, final: true };
         frame = await see();
         continue;
       } else this.tell('user', `[The user is still speaking, the sentence may change and some words may be misheard. Only open the app or page they clearly named, otherwise write {"wait":0}.]\n${text}`);
@@ -833,8 +883,7 @@ export class Session {
         for (const [name, surface] of world.views) if (surface.primaryDisplay) inspected.add(name);
       }
       const initialView = this.active;
-      let checkpoint: Frame | undefined;
-      let changedDrags = 0;
+      const drags: Extract<Input, { kind: 'drag' }>[] = [];
       let interrupted = false;
       let uncertainDelivery = false;
       const preTurnSaid = said.length;
@@ -855,6 +904,7 @@ export class Session {
       let expected: Control | undefined;
       let reselected: Control | undefined;
       const batch = new Set<Control>();
+      let buttonsOnly = false;
       const batchedToggles: Control[] = [];
       const edits: { item: Control; text: string }[] = [];
       let writing: Control | undefined;
@@ -865,6 +915,7 @@ export class Session {
       let assisted = false;
       let guided = false;
       let waited = false;
+      let watch: { name: string; check: ConditionCheck; deadline: number } | undefined;
       let submitted = false;
       let finish: Extract<Step, { kind: 'done' | 'ask' }> | undefined;
       let fact = '';
@@ -901,7 +952,10 @@ export class Session {
       let nativeStep = false;
       // Refresh a loading page once. Further repaints must not discard the
       // reply. The surface still checks the actual target and focus at dispatch.
-      const watching = !renewed && this.active !== '@cua' && !local && final
+      // A read-only overview cannot receive pixel input. Other apps repainting
+      // on that monitor must not discard a request to open a window or talk.
+      const overview = world.kind === 'window' && !!seen.screen;
+      const watching = !overview && !renewed && this.active !== '@cua' && !local && final
         ? this.outdated(world, seen, AbortSignal.any([turn, begun.signal]), signal).then(late => { if (late) stale.abort(); })
         : undefined;
       try {
@@ -916,10 +970,8 @@ export class Session {
             turn.throwIfAborted();
             if (!local) this.schema = undefined;
           }
-          // A stroke has its own readback. A later, non-drag operation needs
-          // the new view and its own references before it can be planned.
-          if (checkpoint && !(raw && typeof raw === 'object' && 'drag' in raw)) { ended = 'drag readback'; break; }
-          if (batch.size && !(raw && typeof raw === 'object' && ('click' in raw || 'type' in raw || 'done' in raw || 'ask' in raw))) {
+          if (batch.size && !buttonsOnly && !(raw && typeof raw === 'object' && ('click' in raw || 'type' in raw || 'done' in raw || 'ask' in raw ||
+              'waitFor' in raw || 'waitGone' in raw || 'watchRef' in raw))) {
             ended = 'look first';
             fact = 'Earlier steps ran. Remaining steps need a fresh frame.';
             break;
@@ -1024,17 +1076,22 @@ export class Session {
           const step = parseStep(resolved.raw, seen);
           const plain = step.kind === 'click' && !step.hold.length;
           let target = resolved.item ?? (plain ? toggleAt(seen.controls, step.at) : undefined);
+          let checkButton: ButtonCheck | undefined;
           const canBatch = resolved.item && isInput(step) && !seen.screen && !!this.surface(world).readState &&
             !condition && !reuse && !(raw && typeof raw === 'object' && 'readNumber' in raw) &&
             batchableControl(step, resolved.item) && unique(seen.controls, resolved.item.label, resolved.item.role) === resolved.item;
-          if ((resolved.item && (acted || plan.length)) || (acted && target?.toggle) || (batch.size && isInput(step))) {
+          if ((resolved.item && (acted || plan.length)) || (acted && target?.toggle) || (batch.size && !buttonsOnly && isInput(step))) {
             if (!canBatch || !resolved.item || !isInput(step) || !acted || assisted || batch.size !== acted ||
+                (ordinaryButton(resolved.item) && edits.length) || (step.kind === 'type' && [...batch].some(ordinaryButton)) ||
                 batch.size >= 6 || batch.has(resolved.item)) {
               ended = 'look first';
               fact = 'Earlier steps ran. Remaining steps need a fresh frame.';
               break;
             }
-            target = await this.rebind(world, seen, step, resolved.item, turn);
+            const item = resolved.item;
+            if (ordinaryButton(item) && this.surface(world).checksButtons) {
+              checkButton = state => !!batchMatch(seen, state, step, item);
+            } else target = await this.rebind(world, seen, step, item, turn);
             turn.throwIfAborted();
             if (!target) {
               ended = 'layout changed';
@@ -1049,11 +1106,8 @@ export class Session {
             throw new StepError('No matching unconfirmed pixel edit. Inspect the current view first.');
           }
           if (step.kind === 'zoom' && (!final || acted)) { ended = 'look first'; break; }
-          if (step.kind === 'drag' && acted && !checkpoint) {
-            ended = 'look first';
-            fact = 'Inspect the new tool, selection or popup first. The drag and later actions were not sent.';
-            break;
-          }
+          const previous = steps.at(-1);
+          if (step.kind === 'drag' && previous?.kind === 'drag' && previous.stroke === step.stroke) step.followsDrag = true;
           // Pending corrections were not part of this reply, even if a live steer was attempted.
           const delivered = this.corrections.length - this.pendingSteers.length;
           const read = parseReadback(raw, text, this.corrections[delivered - 1]);
@@ -1099,7 +1153,7 @@ export class Session {
             if (world.kind === 'desktop') this.stage.foreground?.(true, channel(step) === 'keyboard');
             try {
               assisted = (await followAction(this.stage, reuse ? 'navigate' : step.kind, () =>
-                this.act(world, step, turn, signal, !!reuse, acted ? [] : unconfirmed, target, useValue))) || assisted;
+                this.act(world, step, turn, signal, !!reuse, acted ? [] : unconfirmed, { target, fill:useValue, checkButton }))) || assisted;
             } finally {
               if (world.kind === 'desktop') this.stage.foreground?.(false);
             }
@@ -1110,33 +1164,8 @@ export class Session {
             this.dispatched++;
             acted++;
             if (step.kind === 'drag') {
-              const before = checkpoint ?? seen;
               this.navigation?.cancel(false);
-              checkpoint = await see();
-              let effect = dragEffect(before, checkpoint, step.path);
-              // Rendering can lag behind mouse-up. Wait only for a new
-              // observation. Never issue another drag to test delivery.
-              if (effect === 'unchanged' && !revision.aborted) {
-                checkpoint = await see(true);
-                effect = dragEffect(before, checkpoint, step.path);
-              }
-              if (effect !== 'path' && effect !== 'endpoints') {
-                this.stats.unconfirmedDrags++;
-                if (effect === 'unchanged') pendingDrag = { alias: this.active, before, step };
-                fact = 'Drag sent once. ' + (effect === 'unchanged' ? 'No visible change along its path or at both ends.' :
-                  'The view changed or local pixels could not be compared.') +
-                  ' Later actions were not sent. Check the actual target area, focus, tool state and overlays. Try another approach. Do not replay the drag automatically.';
-                ended = 'drag readback';
-                break;
-              }
-              pendingDrag = undefined;
-              changedDrags++;
-              this.stats.dragsWithLocalChange++;
-              if (!mostlySame(before.grid, checkpoint.grid) || revision.aborted) {
-                ended = 'layout changed';
-                fact = 'The layout changed during the drag. Inspect the new view before continuing.';
-                break;
-              }
+              drags.push(step);
             }
             if (condition) {
               this.stats.flowSteps++;
@@ -1148,10 +1177,11 @@ export class Session {
             }
             if (canBatch && resolved.item && target) {
               if (batch.size) this.stats.batchedRefs++;
+              buttonsOnly = (!batch.size || buttonsOnly) && ordinaryButton(resolved.item);
               batch.add(resolved.item);
               if (step.kind === 'type') edits.push({ item: target, text: step.text });
             }
-            if (plain && target && (target.toggle || canBatch)) batchedToggles.push(target);
+            if (plain && target && (target.toggle || (canBatch && !ordinaryButton(target)))) batchedToggles.push(target);
             readback = read;
             if (this.surface(world).changedView) { ended = 'window changed'; break; }
             if (reuse || condition || readback || expected || (batchedToggles.length && !canBatch) ||
@@ -1186,6 +1216,12 @@ export class Session {
             }
             pendingZoom = { alias: this.active, frame: seen, area: step.area };
             ended = 'zoom';
+            break;
+          } else if (step.kind === 'waitFor' || step.kind === 'waitGone' || step.kind === 'watchRef') {
+            if (!final || !this.options.execute || seen.screen || this.active === '@cua') throw new StepError('Use conditional waits in a visual window.');
+            watch = { name: step.kind, check: conditionCheck(step, seen), deadline: performance.now() + step.ms };
+            waited = true;
+            ended = step.kind;
             break;
           } else if (step.kind === 'wait') {
             waited = true;
@@ -1244,10 +1280,7 @@ export class Session {
             acted ? ' The steps before it were sent.' : ' Nothing was sent.');
         } else throw error;
         const last = steps.at(-1);
-        if (interrupted && last?.kind === 'drag') {
-          this.stats.unconfirmedDrags++;
-          pendingDrag = {alias:this.active, before:checkpoint ?? seen, step:last};
-        }
+        if (interrupted && last?.kind === 'drag') this.stats.unconfirmedDrags++;
       } finally {
         this.steerPhase = 'idle';
         begun.abort();
@@ -1271,7 +1304,6 @@ export class Session {
         if (fact) this.tell('user', '[' + fact + ']');
         frame = await see();
         unconfirmed = [];
-        still = 0;
         continue;
       }
       if (plan.length && !await this.hasPendingSteers()) return { kind: 'planned', actions: plan };
@@ -1309,12 +1341,22 @@ export class Session {
         this.navigation?.cancel();
         return { kind: 'blocked', reason: finish.text };
       }
+      if (overview && finish?.kind === 'done' && !finish.proof && final && !guided && !waited &&
+          !this.dispatched && !this.computer?.calls && !interrupted && !revision.aborted && !await this.hasPendingSteers()) {
+        return { kind:'done', answer:finish.answer, evidence:'' };
+      }
       const settle = (acted > 0 && !writing && !submitted) || waited;
       // Overlap process startup with the post-click observation. Only readNumber can send the image.
       const canRead = readback && seen.controls && !revision.aborted && !assisted && final && !this.pendingSteers.length;
       const deferred = canRead && this.corrections.length > 0;
       using reader = canRead && !deferred ? prepareReadback(signal) : undefined;
-      frame = checkpoint && !interrupted && !revision.aborted ? checkpoint : await see(settle || interrupted);
+      frame = await see((settle && !watch) || interrupted);
+      if (watch && !revision.aborted) {
+        const { name, check, deadline } = watch;
+        const outcome = await followAction(this.stage, name, () => this.watch(world, seen, frame, check, deadline, signal));
+        frame = outcome.frame;
+        this.tell('user', '[Window condition: ' + outcome.result + '. Inspect the current view. No input was repeated.]');
+      }
       editCandidate = undefined;
       // An observation neither confirms previous input nor counts as a failed action.
       if (ended === 'zoom') continue;
@@ -1370,13 +1412,18 @@ export class Session {
         this.stats.verifiedFields += confirmed;
         if (confirmed !== edits.length) fact += ' Field write unconfirmed. Inspect the current values before acting.';
       }
-      if (changedDrags) this.tell('user', '[Local changes observed for ' + changedDrags + ' drag(s). Inspect the actual result before claiming success.]');
-      if (pendingDrag?.alias === this.active) {
-        const effect = dragEffect(pendingDrag.before, frame, pendingDrag.step.path);
-        if (effect === 'path' || effect === 'endpoints') {
-          pendingDrag = undefined;
-          this.tell('user', '[A later observation shows local changes at the previous drag. Inspect the result.]');
+      // One observation per batch. Local pixel differences are hints for the
+      // model, never a reason to interrupt, replay, or reject a stroke.
+      if (drags.length) {
+        let changed = 0;
+        for (const drag of drags) {
+          const effect = dragEffect(seen, frame, drag.path);
+          if (effect === 'path' || effect === 'endpoints') changed++;
         }
+        this.stats.dragsWithLocalChange += changed;
+        this.stats.unconfirmedDrags += drags.length - changed;
+        this.tell('user', '[Sent ' + drags.length + ' drag(s). Local changes near ' + changed +
+          ' path(s) in the combined view. Inspect the actual result and tool state. Do not automatically repeat any input.]');
       }
       if (revision.aborted || assisted || !final || (condition && !sameWindow(seen, frame))) {
         remaining = [];
@@ -1447,6 +1494,14 @@ export class Session {
         if (await this.hasPendingSteers()) continue;
         const start = performance.now();
         using late = deferred ? prepareReadback(signal) : undefined;
+        // A label can arrive well after the click receipt. Poll only while missing,
+        // then require the usual independent OCR and stable visual confirmation.
+        const spec = readback;
+        if ((reader || late) && seen.controls && frame.controls && !matchingNumber(frame.controls.texts, spec) &&
+            !matchingNumber(seen.controls.texts, spec) && !expected && !batchedToggles.length) {
+          frame = (await this.watch(world, seen, frame, map => !!matchingNumber(map.texts, spec), start + 2000, signal)).frame;
+          if (await this.hasPendingSteers()) { this.tell('user', '[' + revisedReadback + ']'); continue; }
+        }
         const number = await readNumber(readback, seen, frame, async () => frame = await see(), reader ?? late);
         this.stats.readbackMs += Math.round(performance.now() - start);
         if (await this.hasPendingSteers()) {
@@ -1515,16 +1570,9 @@ export class Session {
       }
       if (fact) this.tell('user', `[${fact}]`);
       if (revision.aborted || !final || await this.hasPendingSteers()) { remaining = []; continue; }
-      const repeated = progress.observe(this.active, frame, steps, pendingDrag?.alias === this.active && !changedDrags);
-      if (repeated) {
+      if (progress.observe(this.active, frame, steps)) {
         this.stats.strategyChanges++;
-        this.navigation?.cancel(false);
-        remaining = [];
-        task = undefined;
-        frame = await see();
-        if (await this.hasPendingSteers()) continue;
-        this.tell('user', '[Repeated actions returned to the same visible state. I re-observed it. Check what is already selected or open. Change strategy using another visible target, direct input or a shortcut. Do not replay an uncertain action.]');
-        if (repeated >= 4 && steps.some(s => s.kind !== 'switch')) return { kind: 'blocked', reason: 'The same actions and views keep recurring without confirmed progress.' };
+        this.tell('user', '[Repeated actions returned to the same visible state. Check what is already selected or open. Consider another target or shortcut. Do not replay an uncertain action.]');
       }
       // Append to the next user observation, not the durable action log, even for verified selections.
       const changedView = acted > 0 && !identical(seen.grid, frame.grid);
@@ -1535,11 +1583,6 @@ export class Session {
         }
         if (this.active === '@cua' && !this.computer?.observed) {
           this.tell('user', '[No successful observation yet. Inspect the target before reporting success or explain what is missing with ask.]');
-          continue;
-        }
-        if (pendingDrag) {
-          if (++unsupportedClaims >= 2) return { kind: 'blocked', reason: 'No visible result at the drag target. The requested change is unconfirmed.' };
-          this.tell('user', '[No visible result at the drag target. A pointer or toolbar change is insufficient evidence. Inspect the image, try a different strategy, or report the unresolved step with ask.]');
           continue;
         }
         // A claim holds for the image the model saw, not for the effect of steps in the same reply.
@@ -1566,19 +1609,10 @@ export class Session {
       }
       if (uncertainDelivery && initialView === this.active && sameView(seen, frame) &&
           (lastInput?.kind === 'type' || lastInput?.kind === 'key')) unconfirmed = [lastInput];
-      if (pendingDrag && checkpoint) {
-        // Keep the specific local observation, even if unrelated chrome moved.
-        this.stats.strategyChanges++;
-      } else if (batchedToggles.length) {
-        still = 0;
-      } else if (acted && initialView === this.active && sameView(seen, frame) && !changedView) {
+      if (!batchedToggles.length && acted && initialView === this.active && sameView(seen, frame) && !changedView) {
         if (!reuse) unconfirmed = steps.filter(isInput).filter(s => !assisted || s.kind === 'type' || (s.kind === 'key' && s.chord.key === 'enter'));
-        still++;
-        if (repeated && world.kind === 'window' && still >= 2 && !this.surface(world).assist) throw new NeedsDesktop('Background input had no visible effect.');
-        if (repeated && still >= 4) return { kind: 'blocked', reason: 'Input had no visible effect. The app may be busy, protected or run as administrator.' };
         this.tell('user', `[Sent: ${acted} ${acted === 1 ? 'step' : 'steps'}. The view looks the same as before. If it already shows the result, write done. Otherwise try another way. Never repeat a step that sends, pays or deletes.]`);
       } else if (acted) {
-        still = 0;
         // Without this, a dialog that closed after Save looks to the model as if nothing had happened yet.
         if (!fact) this.tell('user', `[Sent: ${acted} ${acted === 1 ? 'step' : 'steps'}, and the view changed. The result is not verified yet; do not send them again. Check the new image for errors and the requested result.]`);
       }
@@ -1590,7 +1624,7 @@ export class Session {
         editCandidate = { frame, at: click.at };
         this.tell('user', '[No local pixel change at the click. This alone does not prove failure. Only for a reversible canvas edit, if you can see the intended mark is absent, choose a new {"click":[x,y],"localEdit":true} there to use the guarded pointer. Never use for controls or uncertain actions.]');
       }
-      if (guided && !acted && !waited && !fact && !pendingDrag) {
+      if (guided && !acted && !waited && !fact) {
         if (++chatty > 1) return { kind: 'done', answer: said.join('\n'), evidence: '' };
         this.tell('user', '[Your marks and reply are on the screen. Write done if that answers the request, otherwise go on.]');
       }

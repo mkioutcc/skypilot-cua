@@ -59,7 +59,7 @@ export function parseReadback(raw: unknown, goal: string, correction?: string) {
   return spec;
 }
 
-function matching(lines: string[], spec: Readback) {
+export function matchingNumber(lines: string[], spec: Readback) {
   const trim = (s: string) => s.replace(/\s+/gu, '').toLowerCase();
   const prefix = trim(spec.prefix);
   const hits = lines.map(trim).filter(s => s.startsWith(prefix));
@@ -73,12 +73,12 @@ function matching(lines: string[], spec: Readback) {
 export async function readNumber(spec: Readback, before: Frame, after: Frame, refresh: () => Promise<Frame>, reader: ReturnType<typeof prepareReadback>) {
   const a = before.controls, b = after.controls;
   if (!reader || !a || !b || a.app !== b.app || a.title !== b.title || identical(before.grid, after.grid)) return;
-  const number = matching(b.texts, spec);
-  if (!number || matching(a.texts, spec) === number) return;
+  const number = matchingNumber(b.texts, spec);
+  if (!number || matchingNumber(a.texts, spec) === number) return;
   const lines = await reader.read(after);
-  if (matching(lines, spec) !== number) return;
+  if (matchingNumber(lines, spec) !== number) return;
   const current = await refresh();
   if (spec.checkToggle && !spec.checkToggle(current)) return;
   if (current.controls?.app === b.app && current.controls.title === b.title &&
-      matching(current.controls.texts, spec) === number && identical(current.grid, after.grid)) return number;
+      matchingNumber(current.controls.texts, spec) === number && identical(current.grid, after.grid)) return number;
 }

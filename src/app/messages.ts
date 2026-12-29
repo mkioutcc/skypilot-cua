@@ -64,7 +64,7 @@ export type FromOverlay = { type: 'ready' } | { type: 'erase'; id: number } | { 
 
 export type SettingsState = Omit<Preferences, 'model' | 'welcomed' | 'hidden'> & {
   locale: string; version: string;
-  model: { name: string; baseUrl: string; hasKey: boolean; inherited?: { name: string; host: string; effort?: string } };
+  model: { name: string; baseUrl: string; hasKey: boolean; inherited?: { name: string; host: string; effort?: string; chat: boolean } };
 };
 export type ToMain =
   | { type: 'memory'; action: 'list' | 'on' | 'off' | 'forget' | 'forget-method'; id?: number }

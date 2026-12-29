@@ -12,6 +12,8 @@ const zh = {
   fastModel: '快速驗證模型', sameModel: '沿用主模型', fastId: '快速驗證模型 ID',
   fastHint: '可選填同一個 API 服務的輕量模型，用於動作後的完成複檢，降低等待時間與費用。留空則全程使用主模型。',
   transport: '傳輸方式', auto: '自動偵測 WebSocket', http: '僅 HTTP', websocket: '優先 WebSocket',
+  apiHint: '預設使用 Responses。若使用 Chat Completions，網址請以 /chat/completions 結尾。',
+  chatHint: '這個網址使用 Chat Completions，透過 HTTP 串流回覆。',
   modelSpeed: '模型速度', default: '預設', fastest: '最快', fastestNote: '固定送出 reasoning.effort = "low"（減少思考）\n以及 service_tier = "priority"（優先處理，費用可能較高）。',
   effort: '思考層級', automatic: '自動', automaticNote: '不送出 reasoning.effort，由模型服務決定思考層級。',
   inheritedEffort: '沿用環境變數，送出 reasoning.effort = "{value}"。', effortNote: '送出 reasoning.effort = "{value}"。支援的層級依模型而異。',
@@ -40,6 +42,8 @@ const en: typeof zh = {
   fastModel: 'Fast verification model', sameModel: 'Same as main model', fastId: 'Fast verification model ID',
   fastHint: 'Optional lighter model from the same API service for post-action completion checks. Leave empty to use the main model for everything.',
   transport: 'Transport', auto: 'Detect WebSocket', http: 'HTTP only', websocket: 'Prefer WebSocket',
+  apiHint: 'Defaults to Responses. For Chat Completions, enter the full address ending in /chat/completions.',
+  chatHint: 'This address uses Chat Completions with HTTP streaming.',
   modelSpeed: 'Model speed', default: 'Default', fastest: 'Fastest', fastestNote: 'Sends reasoning.effort = "low" for less reasoning and\nservice_tier = "priority" for priority processing. This may cost more.',
   effort: 'Reasoning effort', automatic: 'Automatic', automaticNote: 'Omits reasoning.effort so the service decides how much to reason.',
   inheritedEffort: 'Sends reasoning.effort = "{value}" from the environment.', effortNote: 'Sends reasoning.effort = "{value}". Supported levels vary by model.',
@@ -124,7 +128,7 @@ function selectPage(page: Page) {
   find('form', HTMLElement).scrollTop = 0;
 }
 
-function speedSettings() {
+function speedSettings(isChat: () => boolean) {
   const select = el('select', { id: 'effort', name: 'effort', 'aria-describedby': 'effort-note' },
     ...efforts.map(value => el('option', { value }, value || t.automatic)));
   const note = el('small', { id: 'effort-note', role: 'status' });
@@ -135,8 +139,9 @@ function speedSettings() {
     const inherited = !state.model.hasKey && state.model.inherited?.effort;
     select.disabled = fastest;
     select.value = fastest ? 'low' : selected;
-    note.textContent = fastest ? t.fastestNote : selected ? fill(t.effortNote, { value: selected }) :
+    const detail = fastest ? t.fastestNote : selected ? fill(t.effortNote, { value: selected }) :
       inherited ? fill(t.inheritedEffort, { value: inherited }) : t.automaticNote;
+    note.textContent = isChat() ? detail.replace('reasoning.effort', 'reasoning_effort') : detail;
   };
   const mode = choices(t.modelSpeed, 'speed', [['default', t.default], ['fastest', t.fastest]], speed, value => {
     speed = value;
@@ -154,9 +159,19 @@ function speedSettings() {
 
 function modelSection() {
   const { model } = state;
-  const speed = speedSettings();
   const url = el('input', { value: model.baseUrl, placeholder: 'https://api.openai.com/v1', spellcheck: 'false', type: 'url' });
   const key = el('input', { type: 'password', autocomplete: 'off' });
+  const address = field(t.baseUrl, url, t.apiHint);
+  const isChat = () => url.value.trim() ? /\/chat\/completions\/*$/.test(url.value.trim()) :
+    !state.model.hasKey && !key.value && !!state.model.inherited?.chat;
+  const speed = speedSettings(isChat);
+  const transport = choices<Preferences['transport']>(t.transport, 'transport',
+    [['auto', t.auto], ['http', t.http], ['websocket', t.websocket]], state.transport, value => void save({ transport: value }));
+  const updateProtocol = () => {
+    transport.hidden = isChat();
+    address.querySelector('small')!.textContent = isChat() ? t.chatHint : t.apiHint;
+    speed.update();
+  };
   const result = el('div', { class: 'result', role: 'status' });
   const hint = el('small', { id: 'key-hint' });
   const source = el('small', { class: 'source' });
@@ -169,7 +184,7 @@ function modelSection() {
     hint.textContent = hasKey ? t.keySaved : t.keyInherit;
     source.hidden = hasKey;
     source.textContent = inherited ? fill(t.inherited, { name: inherited.name || '—', host: inherited.host }) : t.none;
-    speed.update();
+    updateProtocol();
   };
   refresh();
 
@@ -251,7 +266,7 @@ function modelSection() {
     if (!editing && (state.model.hasKey || state.model.inherited)) void load();
   };
   reset(false);
-  for (const input of [url, key]) input.addEventListener('input', () => reset(true));
+  for (const input of [url, key]) input.addEventListener('input', () => { reset(true); updateProtocol(); });
 
   const store = async (secret = key.value || undefined) => {
     result.textContent = '';
@@ -287,11 +302,9 @@ function modelSection() {
   credentials.append(hint);
   const models = field(t.modelName, picker);
   models.append(el('div', { class: 'picker-row' }, picker, reload), status);
-  const connection = group(source, models, customField, field(t.baseUrl, url), credentials,
+  const connection = group(source, models, customField, address, credentials,
     el('div', { class: 'actions' }, el('button', { class: 'act main', type: 'button', click: () => void store() }, t.save), test, remove), result);
   connection.addEventListener('input', () => { result.textContent = ''; });
-  const transport = choices<Preferences['transport']>(t.transport, 'transport',
-    [['auto', t.auto], ['http', t.http], ['websocket', t.websocket]], state.transport, value => void save({ transport: value }));
   speed.element.append(transport, field(t.fastModel, fast, t.fastHint), fastField);
   return section('model', connection, speed.element);
 }

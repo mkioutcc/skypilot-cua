@@ -13,6 +13,7 @@ const mode = find('mode', HTMLButtonElement);
 const target = find('target', HTMLElement);
 const newChat = find('new-chat', HTMLButtonElement);
 const pillLabel = find('pill-label', HTMLElement);
+const clocks = document.querySelectorAll<HTMLElement>('.model-elapsed');
 const pin = find('pin', HTMLButtonElement);
 const lines = find('lines', HTMLOListElement);
 const log = find('activity', HTMLDetailsElement);
@@ -41,6 +42,8 @@ let activeForeground = false;
 let caller = '';
 let idle: ReturnType<typeof setTimeout> | undefined;
 let fading: ReturnType<typeof setTimeout> | undefined;
+let modelTimer: ReturnType<typeof setTimeout> | undefined;
+let slow = false;
 
 const open = (id: string, on: boolean) => find(id, HTMLElement).classList.toggle('open', on);
 
@@ -136,8 +139,33 @@ function shape(next: BarMode) {
 
 function showPill() {
   const detail = steps.querySelector('[data-state=pending] code')?.textContent || (activeForeground ? text.front : text.back);
-  const summary = live?.textContent || pttStatus() || `${text[mood]} · ${detail}`;
+  const summary = live?.textContent || pttStatus() || `${slow ? text.modelWait : text[mood]} · ${detail}`;
   if (pillLabel.textContent !== summary) pillLabel.textContent = pillLabel.title = summary;
+}
+
+// Leave short waits alone. The clock sits outside the live region so a screen
+// reader does not announce each second, and stays put across bar layout changes.
+function modelWait(waiting: boolean) {
+  if (!waiting) {
+    clearTimeout(modelTimer);
+    modelTimer = undefined;
+    slow = false;
+    for (const clock of clocks) clock.hidden = true;
+    return;
+  }
+  if (modelTimer !== undefined) return;
+  const started = performance.now();
+  const tick = () => {
+    const elapsed = performance.now() - started;
+    slow = true;
+    for (const clock of clocks) {
+      clock.textContent = Math.round(elapsed / 1000) + 's';
+      clock.hidden = false;
+    }
+    if (pill()) showPill();
+    modelTimer = setTimeout(tick, 1000);
+  };
+  modelTimer = setTimeout(tick, 6000);
 }
 
 function pttStatus() {
@@ -319,6 +347,7 @@ sky.on((message: ToBar) => {
   switch (message.type) {
     case 'hello': return hello(message);
     case 'reset':
+      modelWait(false);
       clearTimeout(fading);
       lines.replaceChildren();
       open('feed', false);
@@ -343,6 +372,7 @@ sky.on((message: ToBar) => {
         if (compact()) peek(live ? 'you live' : '');
       }
       ({ mood, busy } = message);
+      modelWait(busy && mood === 'thinking');
       {
         const location = busy && message.location;
         const name = location ? [fill(text.display, { number: location.screen.replace(/^screen/, '') }), location.app].filter(Boolean).join(' · ') : '';

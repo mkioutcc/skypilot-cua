@@ -192,12 +192,14 @@ export const device: Device = {
       return [point.x, point.y];
     });
   },
-  move([x, y]) {
+  move([x, y], preserveMove) {
     physical(() => {
       const [left, top, width, height] = [76, 77, 78, 79].map(i => Number(GetSystemMetrics(i)));
       if (!width || !height) return;
       // Windows floors when it maps back, so round up to land on the exact pixel.
-      send(mouse(0xc001, Math.ceil((x - (left ?? 0)) * 65536 / width), Math.ceil((y - (top ?? 0)) * 65536 / height)));
+      // MOUSEEVENTF_MOVE_NOCOALESCE keeps the corners of a fast ink path.
+      const flags = 0xc001 | (preserveMove ? 0x2000 : 0);
+      send(mouse(flags, Math.ceil((x - (left ?? 0)) * 65536 / width), Math.ceil((y - (top ?? 0)) * 65536 / height)));
     });
   },
   button(button, down) {

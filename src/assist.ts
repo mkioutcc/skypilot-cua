@@ -1,6 +1,6 @@
 import { AddressBlocked, type AddressBar } from './address.js';
 import { lineReader } from './ocr.js';
-import type { Input, Point } from './contract.js';
+import type { Input, Point, Rect } from './contract.js';
 import { dispatch, type Shell } from './desktop.js';
 import { Hand } from './hand.js';
 import { channel } from './input.js';
@@ -12,6 +12,10 @@ import { Changed, NeedsDesktop, Taken } from './world.js';
 
 export type Assistance = { hand: Hand; lease: Lease; shield: Shell['shield'] };
 export const desk: Desk = { foreground, raise: window => !refusesInput(window) && raise(window), pid: window => identify(window)?.pid, visible: windowVisible };
+
+// A new observation always starts a new batch. Keep only the last successful
+// stroke's physical bounds, scoped to that exact frame and its focus lease.
+const drawingBounds = new WeakMap<Frame, Rect>();
 
 // The CLI, like the desktop host, must recognize its own last input between
 // consecutive gestures. Never share this history with another task.
@@ -29,7 +33,12 @@ export async function borrow(pid: number, window: number, signal: AbortSignal, r
     (ownedBy(window, owner, pid) && standaloneWindow(owner, pid) && foreground() === owner)) ? owner : window;
   return withFocus(pid, focus, signal, controls, async (hand, check, first) => {
     acquired?.(first);
-    const frame = await read();
+    const drawing = step?.kind === 'drag' && step.stroke && owner === window && seen?.window === window;
+    const previous = drawing && step.followsDrag && !first && seen ? drawingBounds.get(seen) : undefined;
+    if (previous && !standaloneWindow(window, pid)) throw new Changed('A dialog opened between strokes.', 'window changed');
+    // The ink can overlap the next starting point. Recheck the real HWND,
+    // bounds, focus and every hit-test below without capturing our own ink.
+    const frame = previous && seen ? seen : await read();
     if (!step) return frame;
     if (owner !== window && !ownedBy(window, owner, pid)) throw new Changed('The popup closed or changed owners.', 'window changed');
     const target = step.kind === 'drag' ? step.path[0] : 'at' in step ? step.at : undefined;
@@ -41,6 +50,10 @@ export async function borrow(pid: number, window: number, signal: AbortSignal, r
     }
     check();
     const area = captureRect(window);
+    if (previous && (!area || area.x !== previous.x || area.y !== previous.y ||
+        area.width !== previous.width || area.height !== previous.height)) {
+      throw new Changed('The canvas window moved between strokes.', 'window moved');
+    }
     const place = ([x, y]: Point): Point => {
       if (!area || Math.abs(area.width / frame.width - area.height / frame.height) > 0.02) {
         throw new Changed('The visible window no longer matches the image.', 'window moved');
@@ -51,6 +64,7 @@ export async function borrow(pid: number, window: number, signal: AbortSignal, r
       return point;
     };
     const guard = (point: Point) => {
+      if (drawing && !standaloneWindow(window, pid)) throw new Changed('A dialog opened over the canvas.', 'window changed');
       const current = captureRect(window);
       if (!area || !current || area.x !== current.x || area.y !== current.y ||
           area.width !== current.width || area.height !== current.height) {
@@ -67,17 +81,20 @@ export async function borrow(pid: number, window: number, signal: AbortSignal, r
       } finally { reader.close(); }
       return;
     }
-    await dispatch(hand, step, place, signal, physical, guard);
+    const paced = physical || (drawing && (!!seen.controls?.pageUrl || seen.controls?.items.some(c => c.addressBar)));
+    await dispatch(hand, step, place, signal, paced, guard);
+    if (drawing && area) drawingBounds.set(seen, area);
     address?.sent(step, seen);
-  }, !!step && channel(step) === 'pointer');
+  }, { pointer: !!step && channel(step) === 'pointer', continuing: step?.kind === 'drag' && step.followsDrag });
 }
 
 /** Runs with the window in front and stops as soon as the user or another window interferes. */
 export async function withFocus<T>(pid: number, window: number, signal: AbortSignal, { hand, lease, shield }: Assistance,
-  work: (hand: Hand, check: () => void, first: boolean) => Promise<T>, pointer = false): Promise<T> {
+  work: (hand: Hand, check: () => void, first: boolean) => Promise<T>,
+  { pointer = false, continuing = false } = {}): Promise<T> {
   const valid = () => desktopReachable() && belongsTo(window, pid) && !refusesInput(window);
   if (!valid()) throw new NeedsDesktop('Windows cannot give input to this window.');
-  const first = await lease.take(window, pid, pointer ? 'pointer' : 'keyboard', signal);
+  const first = await lease.take(window, pid, pointer ? 'pointer' : 'keyboard', signal, continuing);
   const check = () => {
     signal.throwIfAborted();
     if (!valid()) throw new Taken('The target is no longer available.', 'window changed', 'not sent');
