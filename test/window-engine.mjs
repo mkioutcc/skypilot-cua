@@ -74,7 +74,7 @@ try {
       const feedback = told(request);
       messages.push(feedback.split('[View:')[0]);
       if (changedStrategy) return stream(res,[{done:'Drawn',proof:'zigzag visible'}]);
-      if (feedback.includes('Change strategy')) {
+      if (feedback.includes('Repeated actions returned to the same visible state')) {
         changedStrategy = true;
         return stream(res,[{drag:path}]);
       }
@@ -149,11 +149,11 @@ try {
   await count(0);
   await writeFile(join(dir,'windows.json'),JSON.stringify(rows,null,2));
   console.log('Window counts',rows.map(r=>r.length));
-  await withPanel(async pad=>{
+  for (const kind of ['drag', 'stroke']) await withPanel(async pad=>{
     ids.add(pad.pid);
     const trace=[];
     await withRouter((res,n)=>stream(res,n===1 ?
-      [{drag:[[60,240],[580,240]]},{drag:[[60,280],[580,280]]}] :
+      [{[kind]:[[60,240],[580,240]]},{[kind]:[[60,280],[580,280]]}] :
       [{ask:'Inspect the interrupted drawing'}]),async env=>{
       const model=async()=>({url:env.SKYPILOT_BASE_URL+'/responses',model:'fixture',apiKey:env.SKYPILOT_API_KEY});
       const session=new Session({model,execute:true,instructions:'',maxTurns:4,timeoutMs:16000,
@@ -161,18 +161,25 @@ try {
       const result=await session.run(signal,inner=>WindowWorld.forApps(new Apps(driver),'',[{app,title:name(pad)}],
         {launch:false,auto:true},inner));
       const events=pad.events.filter(e=>['down','up','dialog active'].includes(e));
-      await writeFile(join(dir,'focus-loss.json'),JSON.stringify({result,events,trace},null,2));
+      await writeFile(join(dir,'focus-loss-'+kind+'.json'),JSON.stringify({result,events,trace},null,2));
       assert.equal(result.kind,'blocked');
       assert.equal(events.filter(e=>e==='down').length,1);
       assert.ok(events.includes('dialog active'));
-      assert.equal(result.metrics.unconfirmedDrags,1);
       const inputs=trace.filter(e=>e.event==='step');
-      assert.equal(inputs.length,1);
-      assert.equal(inputs[0].cause,'focus lost');
-      assert.equal(inputs[0].delivery,'possibly partial');
-      assert.equal(inputs[0].returned,false);
+      const stopped=inputs.at(-1);
+      if (kind==='drag' || inputs.length===1) {
+        assert.equal(result.metrics.unconfirmedDrags,1);
+        assert.equal(inputs.length,1);
+        assert.equal(stopped.cause,'focus lost');
+        assert.equal(stopped.delivery,'possibly partial');
+      } else {
+        // A fast first stroke may already have completed as the popup opens.
+        assert.equal(inputs.length,2);
+        assert.equal(stopped.delivery,'not sent');
+      }
+      assert.equal(stopped.returned,false);
       assert.ok(!device.held?.(),'Button must be released after the interruption');
-      console.log('Real focus loss stopped a partial drag and cancelled its tail',events);
+      console.log('Real focus loss cancelled the rest of the '+kind+' batch',events);
     });
   },'strokeFocus');
   await withPanel(async panel=>{

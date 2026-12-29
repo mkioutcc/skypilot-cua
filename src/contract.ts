@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { curve, ellipse } from './stroke.js';
 
 export { AgentError } from './agent-error.js';
 
@@ -26,7 +27,7 @@ export type Input =
   // Only the session can mark a continuation. It is not a model argument.
   | { kind: 'click'; at: Point; hold: Modifier[]; localEdit?: boolean; followsPixelClick?: boolean }
   | { kind: 'double_click' | 'right_click' | 'hover'; at: Point; hold: Modifier[] }
-  | { kind: 'drag'; path: [Point, Point, ...Point[]]; hold: Modifier[] }
+  | { kind: 'drag'; path: [Point, Point, ...Point[]]; hold: Modifier[]; stroke?: boolean; followsDrag?: boolean }
   | { kind: 'scroll'; at: Point; direction: 'up' | 'down' | 'left' | 'right'; amount: number }
   | { kind: 'type'; text: string; at?: Point }
   | { kind: 'key'; chord: Chord; following?: Chord[] };
@@ -47,6 +48,9 @@ export type Step = Input | Guidance
   | ({ kind: 'open'; app: string; fresh: boolean } & WindowMatch)
   | { kind: 'switch'; target: string }
   | { kind: 'wait'; ms: number }
+  | { kind: 'waitFor'; value: string; ms: number }
+  | { kind: 'waitGone'; value: string; ms: number }
+  | { kind: 'watchRef'; value: string; ms: number }
   | { kind: 'zoom'; area: [number, number, number, number] }
   | { kind: 'review'; text: string }
   | { kind: 'done'; answer: string; proof: string; evidenceArea?: [number, number, number, number] }
@@ -91,6 +95,19 @@ const coordinate = z.number().min(0).transform(Math.round);
 const point = z.tuple([coordinate, coordinate]);
 const area = z.tuple([coordinate, coordinate, coordinate, coordinate]);
 const path = z.tuple([point, point], point).refine(points => points.length <= 600);
+const radius = z.number().min(1).max(16384);
+const degrees = z.number().min(-360).max(360);
+const stroke = z.union([
+  z.strictObject({ stroke: path, smooth: z.boolean().optional() })
+    .transform(v => v.smooth ? curve(v.stroke) : v.stroke),
+  z.strictObject({ stroke: z.strictObject({ ellipse: z.tuple([coordinate, coordinate, radius, radius]) }) })
+    .transform(v => ellipse(...v.stroke.ellipse)),
+  z.strictObject({ stroke: z.strictObject({ arc: z.tuple([coordinate, coordinate, radius, radius, degrees, degrees])
+    .refine(([, , , , a, b]) => a !== b && Math.abs(a - b) <= 360) }) })
+    .transform(v => ellipse(...v.stroke.arc)),
+  z.strictObject({ stroke: z.strictObject({ rect: area }) }).transform(({stroke: {rect: [l,t,r,b]}}) =>
+    [[l,t],[r,t],[r,b],[l,b],[l,t]]),
+]).pipe(path);
 const hold = z.array(z.string()).max(4).default([]).transform((keys, ctx) => keys.flatMap(raw => {
   const key = names[raw.toLowerCase()] ?? raw.toLowerCase();
   if (isModifier(key)) return [key];
@@ -138,6 +155,12 @@ export function* groupKeys(steps: unknown[]) {
   yield* flush();
 }
 
+const timeout = z.int().min(0).max(10000).default(3000);
+const phrase = z.string().trim().min(1).max(180).refine(value => {
+  const alternatives = value.split('|');
+  return alternatives.length <= 6 && alternatives.every(part => part.trim() && !/\p{C}/u.test(part));
+});
+
 const verbs = {
   click: z.object({ click: point, hold, localEdit: z.boolean().optional() })
     .transform(({ click: at, ...options }) => ({ kind: 'click' as const, at, ...options })),
@@ -145,6 +168,7 @@ const verbs = {
   right_click: z.object({ right_click: point, hold }).transform(v => ({ kind: 'right_click' as const, at: v.right_click, hold: v.hold })),
   hover: z.object({ hover: point, hold }).transform(v => ({ kind: 'hover' as const, at: v.hover, hold: v.hold })),
   drag: z.object({ drag: path, hold }).transform(v => ({ kind: 'drag' as const, path: v.drag, hold: v.hold })),
+  stroke: stroke.transform(path => ({ kind: 'drag' as const, stroke: true, path, hold: [] })),
   scroll: z.object({ scroll: point, direction: z.enum(['up', 'down', 'left', 'right']).default('down'), amount: z.number().min(1).max(50).default(3) })
     .transform(v => ({ kind: 'scroll' as const, at: v.scroll, direction: v.direction, amount: Math.round(v.amount) })),
   type: z.object({ type: z.string().min(1).max(12000), at: point.optional() }).transform(v => ({ kind: 'type' as const, text: v.type.replace(/\r\n?/g, '\n'), at: v.at })),
@@ -161,6 +185,9 @@ const verbs = {
   switch: z.object({ switch: aliasSchema }).transform(v => ({ kind: 'switch' as const, target: v.switch })),
   zoom: z.object({ zoom: area }).transform(({ zoom }) => ({ kind: 'zoom' as const, area: zoom })),
   wait: z.object({ wait: z.number().min(0) }).transform(v => ({ kind: 'wait' as const, ms: Math.min(5000, v.wait) })),
+  waitFor: z.strictObject({ waitFor: phrase, timeout }).transform(v => ({ kind: 'waitFor' as const, value: v.waitFor, ms: v.timeout })),
+  waitGone: z.strictObject({ waitGone: phrase, timeout }).transform(v => ({ kind: 'waitGone' as const, value: v.waitGone, ms: v.timeout })),
+  watchRef: z.strictObject({ watchRef: z.string().regex(/^v\d+\.\d+$/), timeout }).transform(v => ({ kind: 'watchRef' as const, value: v.watchRef, ms: v.timeout })),
   point: z.object({ point, label }).transform(v => ({ kind: 'point' as const, at: v.point, label: v.label })),
   circle: z.object({ circle: area, label }).transform(v => ({ kind: 'circle' as const, ...corners(v.circle), label: v.label })),
   box: z.object({ box: area, label }).transform(v => ({ kind: 'box' as const, ...corners(v.box), label: v.label })),

@@ -17,7 +17,15 @@ export type Lens = {
 function restoreActions(size: Size, toFrame: (point: Point) => Point, split?: number) {
   return (raw: unknown) => {
     if (!raw || typeof raw !== 'object') return raw;
-    if ('drag' in raw) throw new StepError('Use the original view for drawing or dragging.');
+    if ('drag' in raw || 'stroke' in raw) {
+      const step = parseStep(raw, size);
+      if (step.kind !== 'drag') return raw;
+      if (split && step.path.some(([x]) => (x < split) !== (step.path[0][0] < split))) {
+        throw new StepError('Keep a continuous path in one image panel.');
+      }
+      const path = step.path.map(toFrame);
+      return step.stroke ? {stroke:path} : {drag:path,hold:step.hold};
+    }
     if ('zoom' in raw) {
       const step = parseStep(raw, size);
       if (step.kind !== 'zoom') return raw;
@@ -73,6 +81,9 @@ export async function zoomImage(frame: Frame, area: [number, number, number, num
 export async function focusImage(frame: Frame, goal: string, surface: Surface, signal: AbortSignal): Promise<Lens | undefined> {
   if (!process.versions.electron || frame.screen || !frame.controls || frame.width * frame.height < 480_000 || frame.controls.width * frame.controls.height < 1_200_000 ||
       frame.controls.width * frame.controls.height > 16_000_000 || frame.mimeType !== 'image/png') return;
+  // A drawing may share a name with a toolbar button. Keep full resolution
+  // across the canvas. The agent can still choose a zoom explicitly.
+  if (/\b(?:draw(?:ing)?|sketch|doodle|illustrate|drag|paint (?:a|the))\b|[畫画](?![面質质家廊])|繪製|绘制|塗鴉|涂鸦|拖曳|拖动/iu.test(goal)) return;
   const targets = frame.controls.items.filter(c => c.label.length >= 2 && goal.includes(c.label));
   const item = targets[0];
   if (!item || targets.length !== 1 || item.rect.width > 380 || item.rect.height > 260) return;

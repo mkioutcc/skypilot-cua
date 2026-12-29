@@ -151,7 +151,8 @@ async function gesture(hand: Hand, step: Input, place: (at: Point) => Point, sig
       return await hand.type(step.text, signal, physical);
     case 'drag': {
       const [first, ...rest] = step.path;
-      return await hand.drag([place(first), ...rest.map(place)], signal, step.hold, guard);
+      return await hand.drag([place(first), ...rest.map(place)], signal, step.hold, guard,
+        { continuing: step.followsDrag, stroke: step.stroke && !physical });
     }
   }
 }

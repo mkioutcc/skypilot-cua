@@ -98,7 +98,7 @@ test('standby wakes without focus for a delegated task, stays while busy, then h
     const answer = () => stream(res, [{ done: '查閱完成。', proof: '已確認' }]);
     if (waiting) finish = () => { waiting = false; answer(); };
     else answer();
-  }, async ({ env, bar }) => {
+  }, async ({ env, bar, capture }) => {
     const visible = () => ownWindow(env.pid)?.visible;
     assert.equal(visible(), false, 'background startup should leave just the tray');
     await withMcp([], env, async (_client, call) => {
@@ -109,8 +109,11 @@ test('standby wakes without focus for a delegated task, stays while busy, then h
       await delay(10600);
       assert.equal((await call('desktop_status')).structuredContent.mode, 'background');
       assert.equal(visible(), true, 'never disappear during work');
+      assert.match(await bar("[...document.querySelectorAll('.model-elapsed')].find(el => el.checkVisibility())?.textContent || ''"), /^\d+s$/);
+      await capture('bar','model-wait.png');
       finish();
       assert.equal((await pending).structuredContent.answer, '查閱完成。');
+      await until(() => bar("!document.querySelector('.model-elapsed:not([hidden])')"), 'the wait clock to stop');
       await until(async () => !visible(), 'idle standby', 15000);
       const next = await call('desktop_run', { goal: '再看一次畫面' });
       assert.equal(next.structuredContent.kind, 'done');
@@ -1165,6 +1168,50 @@ test('a first-time user sets up the model in the settings and the next request u
     assert.equal(requests[0].model, 'chosen-model');
     assert.match(JSON.stringify(requests[0]), /寄信一律用 Outlook/);
   }, { model: false });
+});
+
+test('a custom Chat Completions URL loads models, tests an image and streams the answer into the bar', options, async () => {
+  await withApp((res, n, request, path) => {
+    if (path !== '/v1/chat/completions' || !request.stream) return res.writeHead(400).end();
+    if (n === 1) return res.end(JSON.stringify({ choices: [{ message: { content: '{"done":"ok"}' } }] }));
+    res.writeHead(200, { 'Content-Type':'text/event-stream' });
+    for (const delta of [{ reasoning_content:'{"done":"hidden"}' }, { content:'{"done":"串' }, { content:'流完成"}' }]) {
+      res.write('data: ' + JSON.stringify({ choices: [{ index:0, delta }] }) + '\n\n');
+    }
+    res.end('data: [DONE]\n\n');
+  }, async ({ env, bar, evaluate, capture, requests }) => {
+    const settings = async expression => (await evaluate('settings', expression))[0];
+    await invoke(['app'], env);
+    await bar("document.getElementById('settings').click()");
+    await until(() => settings("!!document.querySelector('#model [type=url]')"), 'model settings');
+    await settings(`(() => {
+      const url = document.querySelector('#model [type=url]');
+      url.value = ${JSON.stringify(env.SKYPILOT_BASE_URL)} + '/chat/completions/';
+      url.dispatchEvent(new Event('input'));
+      const key = document.querySelector('#model [type=password]');
+      key.value = 'fixture-only'; key.dispatchEvent(new Event('input'));
+      document.querySelector('.picker-row button').click();
+    })()`);
+    await until(() => settings("!!document.querySelector('#model-name option[value=vision-b]')"), 'Chat models');
+    await settings(`(() => {
+      const picker = document.querySelector('#model-name');
+      picker.value = 'vision-b'; picker.dispatchEvent(new Event('change'));
+      document.querySelector('#model .actions button:nth-child(2)').click();
+    })()`);
+    await until(() => settings("!!document.querySelector('#model .result.good')"), 'Chat connection test');
+    assert.equal(requests[0].messages[0].role,'system');
+    assert.match(requests[0].messages.at(-1).content[1].image_url.url,/^data:image\/png;base64,/);
+    assert.equal(await settings("document.querySelector('[name=transport]').closest('fieldset').checkVisibility()"), false);
+    assert.match(await settings("document.getElementById('effort-note').innerText"), /reasoning_effort/);
+    await until(() => settings("!document.getAnimations().length && !document.querySelector('#toast.on')"), 'saved settings');
+    await capture('settings','chat-model.png');
+    await bar(`(() => { const i = document.getElementById('input'); i.value = '你好'; i.dispatchEvent(new Event('input')); document.getElementById('form').requestSubmit(); })()`);
+    await until(async () => (await bar("document.getElementById('lines').innerText")).includes('串流完成'), 'streamed answer');
+    assert.equal(requests.length,2);
+    assert.equal(requests[1].model,'vision-b');
+    assert.equal(requests[1].reasoning_effort,'low');
+    assert.equal(requests[1].prompt_cache_key,undefined);
+  }, {model:false, settings:{effort:'low'}});
 });
 
 test('a reused microphone keeps each press and tail free of the previous speech and the gap between presses', options, async () => {

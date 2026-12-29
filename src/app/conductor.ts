@@ -8,7 +8,7 @@ import { DesktopWorld, requestedScreen, screenFor, type Body, type Shell } from 
 import { desk } from '../assist.js';
 import { doubleEscape, Hand } from '../hand.js';
 import { Lease, type Hold } from '../lease.js';
-import type { RelayConfig } from '../model.js';
+import { ConversationConnection, type RelayConfig } from '../model.js';
 import type { Preferences } from '../preferences.js';
 import { Session, type Limits, type Result } from '../session.js';
 import { openTrace, type Trace } from '../trace.js';
@@ -27,6 +27,17 @@ type Request = Limits & { backgroundOnly?: boolean; goal: string; apps?: App[]; 
 
 const noise = /^(嗯+|啊+|呃+|喔+|哦+|欸+|誒+|um+|uh+|hm+|ah+|oh+)[。.!！]?$/iu;
 
+/** Open-mic previews can only prepare a named app. Wait through incomplete
+ * lead-ins, including speech recognition's first few characters of a name. */
+function previewDelay(words: string) {
+  const request = words.trim().replace(/^(?:請你?|幫我|麻煩你?|可以|能不能|\s)+/u, '')
+    .replace(/^(?:(?:could|can|would) you |please |help me |i want (?:you )?to )+/iu, '').trim();
+  if (!request || /^(?:幫|打|開|打開|啟動|開啟|前往|我想要?|open|launch|start|go to|can you|could you|please)$/iu.test(request)) return;
+  const launch = /^(?:打開|開啟|啟動|前往|open\s+|launch\s+|start\s+|go to\s+)(.+)$/iu.exec(request);
+  if (launch) return launch[1]!.trim().length >= 3 ? 180 : undefined;
+  if (request.length >= 4) return 420;
+}
+
 /** Decides who controls the desktop: one task at a time, and the user before everything else. */
 export class Conductor {
   private readonly driver = new Driver();
@@ -34,6 +45,7 @@ export class Conductor {
   private readonly eye: LiveEye;
   private readonly body: Omit<Body, 'apps'>;
   private ledger = new ConversationLedger();
+  readonly connection = new ConversationConnection();
   private finished?: PromiseWithResolvers<void>;
   private session?: Session;
   private spoken?: Session;
@@ -351,6 +363,7 @@ export class Conductor {
       own: window => this.ours(window), user: () => this.lastUserWindow() });
     const session = new Session(
       { trace, model: this.setup.model, execute: !request.plan, instructions, visualMarks, maxTurns: request.maxTurns, timeoutMs: request.timeoutMs,
+        connection: ledger === this.ledger ? this.connection : undefined,
         computer: page || request.plan || request.backgroundOnly ? undefined : {apps:request.apps, foreground:request.foreground, lease} }, page?.goal ?? request.goal,
       { stage: this.stage(conversation), ledger, speaking: request.speaking });
     this.session = session;
@@ -442,6 +455,7 @@ export class Conductor {
   }
 
   stop() {
+    this.connection.clear();
     this.session?.stop();
     clearTimeout(this.pendingWords);
     this.stops++;
@@ -476,7 +490,10 @@ export class Conductor {
         });
       }
     } else if (final) void this.request(words);
-    else if (mode === 'open' && words.length >= 4) this.pendingWords = setTimeout(() => { if (!this.session) void this.request(words, true); }, 420);
+    else if (mode === 'open') {
+      const ms = previewDelay(words);
+      if (ms !== undefined) this.pendingWords = setTimeout(() => { if (!this.session) void this.request(words, true); }, ms);
+    }
   }
 
   /** Reads one key only: whether Escape is down. */

@@ -77,7 +77,7 @@ async function resolveProvider(options: ModelOptions) {
   function credentials() {
     const apiKey = env[settings.apiKeyEnv];
     if (!apiKey?.trim()) throw new AgentError(`Set ${settings.apiKeyEnv} in the host environment.`);
-    return { url: responsesUrl(settings.baseUrl), apiKey, effort: options.effort ?? env.SKYPILOT_EFFORT };
+    return { url: modelUrl(settings.baseUrl), apiKey, effort: options.effort ?? env.SKYPILOT_EFFORT };
   }
   return { model, credentials };
 }
@@ -99,7 +99,7 @@ export async function doctorModel(options: ModelOptions, desktop: boolean) {
   const saved = desktop ? (await import('./preferences.js')).loadPreferences().model : undefined;
   if (saved?.key) {
     if (!saved.name.trim()) throw new AgentError('Choose a model in SkyPilot desktop settings.');
-    if (saved.baseUrl) responsesUrl(saved.baseUrl);
+    if (saved.baseUrl) modelUrl(saved.baseUrl);
     return { model: saved.name, modelSource: 'desktop' };
   }
   // A desktop model name alone still needs credentials from the configured provider.
@@ -107,7 +107,10 @@ export async function doctorModel(options: ModelOptions, desktop: boolean) {
   return { model, modelSource: saved?.name ? 'desktop' : 'cli' };
 }
 
-export function responsesUrl(baseUrl: string) {
+/** The full path is an explicit protocol choice. Never probe another destination with a saved key. */
+export const chatEndpoint = (url: string) => url.endsWith('/chat/completions');
+
+export function modelUrl(baseUrl: string) {
   if (!URL.canParse(baseUrl)) throw new AgentError('Invalid baseUrl.');
   const endpoint = new URL(baseUrl);
   const local = ['127.0.0.1', '[::1]', 'localhost'].includes(endpoint.hostname);
@@ -116,6 +119,8 @@ export function responsesUrl(baseUrl: string) {
     throw new AgentError('Use HTTPS or loopback HTTP without credentials, query or fragment.');
   }
   endpoint.pathname = endpoint.pathname.replace(/\/+$/, '');
-  if (!endpoint.pathname.endsWith('/responses')) endpoint.pathname = endpoint.pathname.replace(/\/$/, '') + '/responses';
+  if (!chatEndpoint(endpoint.pathname) && !endpoint.pathname.endsWith('/responses')) {
+    endpoint.pathname = endpoint.pathname.replace(/\/$/, '') + '/responses';
+  }
   return endpoint.href;
 }

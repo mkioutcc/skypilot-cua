@@ -70,7 +70,7 @@ export class Lease {
   }
 
   /** Puts the window in front. Resolves to true when the foreground changed hands just now. */
-  async take(window: number, pid: number, channel: Access['channel'], signal: AbortSignal) {
+  async take(window: number, pid: number, channel: Access['channel'], signal: AbortSignal, continuing = false) {
     const { hand, desk } = this;
     this.running = false;
     const access = { channel, window, pid, own: this.host.own };
@@ -105,6 +105,10 @@ export class Lease {
       if (desk.pid(window) !== pid) throw new Taken('The target window changed before activation. No input was sent.', 'window changed', 'not sent');
       if (window !== this.window) hand.restoreLanguage();
       front = desk.foreground();
+      // Never raise a canvas over a newly opened dialog to continue drawing.
+      if (continuing && (first || this.window !== window || front !== window)) {
+        throw new Taken('The target lost focus between strokes. No further input was sent.', 'focus lost', 'not sent');
+      }
       const cursor = hand.cursor;
       if (front !== window && !desk.raise(window)) {
         // raise() may send an unassigned 0xfc key; never mistake it for user input.

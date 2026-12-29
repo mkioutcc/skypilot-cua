@@ -1,4 +1,4 @@
-import { setTimeout as delay } from 'node:timers/promises';
+import { setImmediate as yieldInput, setTimeout as delay } from 'node:timers/promises';
 import { StepError, type Chord, type Modifier, type Point } from './contract.js';
 import type { Access } from './input.js';
 import { InputLanguage, InputLanguageError, type Keyboard } from './language.js';
@@ -11,7 +11,7 @@ export type Button = 'left' | 'right';
 /** Raw system input. Coordinates are physical pixels across all screens. */
 export interface Device {
   cursor(): Point;
-  move(to: Point): void;
+  move(to: Point, preserveMove?: boolean): void;
   button(button: Button, down: boolean): void;
   wheel(amount: number, horizontal: boolean): void;
   key(name: string, down: boolean, layout?: number): void;
@@ -184,8 +184,8 @@ export class Hand {
     }
   }
 
-  private place(to: Point) {
-    this.device.move(to);
+  private place(to: Point, preserveMove = false) {
+    this.device.move(to, preserveMove);
     this.trail = [...this.trail.slice(-23), to];
     this.left = to;
     this.sent();
@@ -209,11 +209,11 @@ export class Hand {
     }
   }
 
-  private async glide(to: Point, signal: AbortSignal) {
+  private async glide(to: Point, signal: AbortSignal, maxMs = Infinity) {
     const from = this.device.cursor();
     this.left = from;
     this.trail = [from];
-    const time = paces[this.pace].glide * Math.min(1, 0.35 + distance(from, to) / 900);
+    const time = Math.min(maxMs, paces[this.pace].glide * Math.min(1, 0.35 + distance(from, to) / 900));
     const start = performance.now();
     while (true) {
       const t = time ? Math.min(1, (performance.now() - start) / time) : 1;
@@ -223,7 +223,10 @@ export class Hand {
       if (t === 1) break;
       await delay(8, undefined, { signal });
     }
-    await delay(16, undefined, { signal });
+    // The guard immediately before pressing checks that the pointer really
+    // arrived. For native ink a scheduling turn is enough for the hover.
+    if (maxMs === 0) await yieldInput(undefined, { signal });
+    else await delay(16, undefined, { signal });
   }
 
   private press(button: Button) {
@@ -276,8 +279,8 @@ export class Hand {
     }
   }
 
-  private async rest(signal: AbortSignal) {
-    await delay(paces[this.pace].rest, undefined, { signal });
+  private async rest(signal: AbortSignal, ms = paces[this.pace].rest) {
+    await delay(ms, undefined, { signal });
     // Our own keys must not look like the user's later.
     this.device.pressed();
   }
@@ -307,19 +310,25 @@ export class Hand {
   }
 
   /** One continuous stroke through every point. */
-  async drag(path: [Point, ...Point[]], signal: AbortSignal, hold: Modifier[] = [], check?: (point: Point) => void) {
+  async drag(path: [Point, ...Point[]], signal: AbortSignal, hold: Modifier[] = [], check?: (point: Point) => void,
+    { continuing = false, stroke = false } = {}) {
     const [start, ...rest] = path;
-    await this.glide(start, signal);
+    // Only a drawing tool on a guarded native surface may use uncoalesced
+    // moves. Drag and drop, remote windows and web canvases need dwell time.
+    const ink = stroke && !!check && !hold.length && this.pace !== 'deliberate';
+    const quick = continuing && this.pace !== 'deliberate';
+    await this.glide(start, signal, ink ? 0 : quick ? 40 : Infinity);
     await this.holding(hold, async () => {
       await this.guard(signal);
       check?.(start);
       this.press('left');
-      await delay(40, undefined, { signal });
+      await delay(ink ? 6 : quick ? 16 : 40, undefined, { signal });
       const front = this.focus();
       let from = start;
+      let lastYield = performance.now();
       for (const to of rest) {
         const length = distance(from, to);
-        const pieces = Math.max(1, Math.ceil(length / paces[this.pace].stroke));
+        const pieces = Math.max(1, Math.ceil(length / (ink ? 16 : paces[this.pace].stroke)));
         // Timers can wake at 15–16 ms on Windows. Pace intermediate moves by
         // elapsed time, still landing on every requested vertex and limiting
         // the gap after a slow scheduling tick to two interpolation steps.
@@ -329,19 +338,25 @@ export class Hand {
           this.checkFocus();
           if (this.focus() !== front) throw new Taken('Focus changed during the drag. Check the partial result.', 'focus lost', 'possibly partial');
           const due = 1 + Math.round((performance.now() - startTime) / 8);
-          i = Math.min(pieces, i + 2, Math.max(i + 1, due));
+          i = ink ? i + 1 : Math.min(pieces, i + 2, Math.max(i + 1, due));
           const next: Point = [Math.round(from[0] + (to[0] - from[0]) * i / pieces), Math.round(from[1] + (to[1] - from[1]) * i / pieces)];
           check?.(next);
-          this.place(next);
-          await delay(8, undefined, { signal });
+          this.place(next, ink);
+          if (!ink) await delay(8, undefined, { signal });
+          else if (performance.now() - lastYield >= 8) {
+            await yieldInput(undefined, { signal });
+            lastYield = performance.now();
+          }
         }
         from = to;
       }
-      await delay(40, undefined, { signal });
+      if (!ink) await delay(quick ? 16 : 40, undefined, { signal });
       await this.guard(signal);
       this.checkFocus();
     });
-    await this.rest(signal);
+    // Give the receiving UI thread a chance to process button-up and any
+    // popup it opened before the next stroke can take the pointer.
+    await this.rest(signal, ink ? 6 : quick ? 12 : undefined);
   }
 
   async scroll(at: Point, direction: 'up' | 'down' | 'left' | 'right', amount: number, signal: AbortSignal) {

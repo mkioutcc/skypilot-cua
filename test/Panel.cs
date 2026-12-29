@@ -77,7 +77,7 @@ sealed class Trial : Form {
         AddChoice(mint, "MINT", left, Color.FromArgb(0, 117, 96));
         AddChoice(plum, "PLUM", 380 - left, Color.FromArgb(119, 62, 135));
         var args = Environment.GetCommandLineArgs();
-        if (args.Length == 2 && (args[1] == "stroke" || args[1] == "strokeFocus")) {
+        if (args.Length == 2 && (args[1] == "stroke" || args[1] == "strokeFocus" || args[1] == "ink")) {
             Text = "Disposable pad " + System.Diagnostics.Process.GetCurrentProcess().Id;
             Controls.Clear();
             var ink = new Bitmap(640, 270);
@@ -115,6 +115,17 @@ sealed class Trial : Form {
             pad.MouseUp += delegate {
                 last = null;
                 Console.WriteLine("up");
+                if (args[1] == "ink") {
+                    int lines = 0;
+                    bool previous = false;
+                    for (int y = 0; y < ink.Height; y++) {
+                        int marked = 0;
+                        for (int x = 0; x < ink.Width; x += 5) if (ink.GetPixel(x, y).A > 0) marked++;
+                        if (!previous && marked >= 50) lines++;
+                        previous = marked >= 50;
+                    }
+                    Console.WriteLine("ink " + lines);
+                }
             };
             Controls.Add(pad);
             Controls.Add(toggle);
@@ -149,6 +160,35 @@ sealed class Trial : Form {
             Controls.Add(send);
         } else if (args.Length == 2 && args[1] == "conflict") {
             mint.Click += delegate { result.AccessibleName = "Verified 000000"; };
+        } else if (args.Length == 2 && args[1] == "delayed") {
+            var finish = new Timer { Interval = 1300 };
+            mint.Click += delegate {
+                result.Text = "Processing";
+                finish.Start();
+            };
+            finish.Tick += delegate {
+                finish.Stop();
+                result.Text = "Verified  " + code;
+                Console.WriteLine("finished");
+            };
+        } else if (args.Length == 2 && args[1].StartsWith("order")) {
+            Controls.Remove(plum);
+            Controls.Remove(mint);
+            result.Text = "";
+            var names = new string[] { "Amber", "Blue", "Coral" };
+            var buttons = new Button[3];
+            for (int i = 0; i < names.Length; i++) {
+                var button = new Button { Text = names[i], Font = new Font("Segoe UI", 14) };
+                button.SetBounds(28 + ((i + left / 100 + int.Parse(code) % 3) % 3) * 200, 150, 180, 80);
+                button.Click += delegate {
+                    result.Text += button.Text.Substring(0, 1);
+                    Console.WriteLine("press " + button.Text);
+                    if (args[1] == "orderMove") buttons[0].Top = 250;
+                    if (args[1] == "orderDuplicate") buttons[1].Text = "Amber";
+                };
+                buttons[i] = button;
+                Controls.Add(button);
+            }
         } else if (args.Length == 2 && args[1] == "wide") {
             var work = Screen.FromControl(this).WorkingArea;
             bool portrait = work.Height > work.Width;

@@ -1,11 +1,11 @@
 import { safeStorage } from 'electron';
 import { z } from 'zod';
-import { loadModel, loadProvider, responsesUrl, type ModelConfig } from '../config.js';
+import { chatEndpoint, loadModel, loadProvider, modelUrl, type ModelConfig } from '../config.js';
 import { AgentError } from '../contract.js';
 import type { RelayConfig } from '../model.js';
 import type { Preferences } from '../preferences.js';
 
-const endpoint = (baseUrl: string) => responsesUrl(baseUrl || 'https://api.openai.com/v1');
+const endpoint = (baseUrl: string) => modelUrl(baseUrl || 'https://api.openai.com/v1');
 const decrypt = async (key: string) => (await safeStorage.decryptStringAsync(Buffer.from(key, 'base64'))).result;
 
 /** Resolve the desktop provider only inside the Electron main process. */
@@ -33,14 +33,14 @@ export async function connection(saved: Preferences['model'], draft: { baseUrl: 
     if (error instanceof AgentError) throw new AgentError(keyNeeded);
     throw error;
   });
-  if (baseUrl && inherited.url !== responsesUrl(baseUrl)) throw new AgentError(keyNeeded);
+  if (baseUrl && inherited.url !== modelUrl(baseUrl)) throw new AgentError(keyNeeded);
   return inherited;
 }
 
 const catalogue = z.object({ data: z.array(z.object({ id: z.string().trim().min(1).max(180) })) });
 
 export async function listModels({ url, apiKey }: Pick<ModelConfig, 'url' | 'apiKey'>) {
-  const response = await fetch(new URL('models', url), {
+  const response = await fetch(new URL(chatEndpoint(url) ? '../models' : 'models', url), {
     headers: { Authorization: `Bearer ${apiKey}` }, redirect: 'error', signal: AbortSignal.timeout(10000),
   }).catch(() => { throw new AgentError('Cannot reach the model service.'); });
   if (!response.ok) throw new AgentError(`HTTP ${response.status}`);

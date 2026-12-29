@@ -24,6 +24,9 @@ test('steps become usable as soon as each object closes, whatever surrounds them
   assert.deepEqual(scanner.push(',2]}\n{"key":"enter"}'), [{ type: 'a } " {', at: [1, 2] }, { key: 'enter' }]);
   assert.deepEqual(scanner.push('\n```'), []);
   assert.equal(scanner.unfinished, false);
+  const native = {cua:'run_steps',args:{steps:[{tool:'type_text',args:{text:'}, {"click":[1,2]}'}},{tool:'press_key',args:{key:'end'}}]}};
+  const plan = JSON.stringify({steps:[native,{done:'ok'}]});
+  assert.deepEqual(Array.from(plan).flatMap(ch => scanner.push(ch)),[native,{done:'ok'}]);
 });
 
 test('the model sees pixels and text only, and its steps arrive in order', async () => {

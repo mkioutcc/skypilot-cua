@@ -29,6 +29,7 @@ export class NeedsDesktop extends Error {}
 export class Unsent extends NeedsDesktop {}
 
 export type WindowTarget = { pid: number; window_id: number; app_name?: string };
+export type ButtonCheck = (state: Observation) => boolean;
 
 /** One view the model can see and control: a single window, or a whole screen. */
 export interface Surface {
@@ -65,11 +66,13 @@ export interface Surface {
   /** Optional one-line echo verification; ordinary input is always independent. */
   terminal?(query: Query, signal: AbortSignal, submitted: () => void, focus: (active: boolean, first?: boolean) => void): Promise<TerminalResult>;
   /** Wake a read-only condition check on a repaint, with a bounded polling fallback. */
-  waitForChange?(ms: number, signal: AbortSignal): Promise<boolean>;
+  waitForChange?(ms: number, signal: AbortSignal, onlyNew?: boolean): Promise<boolean>;
   /** A single guarded background write. Never fallback to typing after a partial receipt. */
   fill?(target: Control, value: string, signal: AbortSignal, receipt: AbortSignal): Promise<void>;
+  /** Can validate the whole form on the same fresh tree used for UIA Invoke. */
+  readonly checksButtons?: boolean;
   /** Throws Changed on a stale target. Recheck learned route permission after the final read. */
-  perform(step: Input, signal: AbortSignal, checkRoute?: () => void, target?: Control, receipt?: AbortSignal): Promise<void>;
+  perform(step: Input, signal: AbortSignal, checkRoute?: () => void, target?: Control, receipt?: AbortSignal, checkButton?: ButtonCheck): Promise<void>;
   /** Optional, scoped to the already selected window. No step means re-observe only. */
   assist?: (signal: AbortSignal, step?: Input, acquired?: (first?: boolean) => void, target?: Control) => Promise<Frame | undefined>;
   /** Whether the last background action showed a response near its target. */

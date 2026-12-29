@@ -242,13 +242,13 @@ test('switching to PTT stops speculative speech rather than finishing the open-m
   t.mock.timers.enable({ apis: ['setTimeout'] });
   for (const emptyFinal of [true, false]) {
     const { conductor, events } = task();
-    conductor.hear('幫我打開', false);
+    conductor.hear('幫我打開小畫家', false);
     t.mock.timers.tick(430);
     if (emptyFinal) conductor.hear('', true, 'open');
     conductor.hear('改成', false, 'ptt');
     conductor.hear('改成記事本', false, 'ptt');
     t.mock.timers.tick(20000);
-    assert.deepEqual(events.filter(Array.isArray), [['request', '幫我打開', true], ['stop']]);
+    assert.deepEqual(events.filter(Array.isArray), [['request', '幫我打開小畫家', true], ['stop']]);
   }
 });
 
@@ -277,13 +277,19 @@ test('voice corrections neither guess stop intent nor resume a paused hold', () 
   assert.deepEqual(events.filter(Array.isArray), [['steer', '取消這個選項'], ['steer', '停止']]);
 });
 
-test('after speculative speech finishes, later sentences steer the same task', async () => {
+test('an incomplete lead-in waits for a destination, then later sentences steer the same task', t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   const { conductor, events } = task();
-  conductor.hear('幫我打開', false);
-  await delay(460);
-  conductor.hear('幫我打開畫家', true);
+  for (const phrase of ['Can you open', '請幫我打開', '幫我打開小']) {
+    conductor.hear(phrase, false);
+    t.mock.timers.tick(1000);
+    assert.deepEqual(events.filter(Array.isArray), []);
+  }
+  conductor.hear('幫我打開小畫家', false);
+  t.mock.timers.tick(220);
+  conductor.hear('幫我打開小畫家畫一隻貓', true);
   conductor.hear('改成記事本', true);
-  assert.deepEqual(events.filter(Array.isArray), [['request', '幫我打開', true], ['hear', '幫我打開畫家', true], ['steer', '改成記事本']]);
+  assert.deepEqual(events.filter(Array.isArray), [['request', '幫我打開小畫家', true], ['hear', '幫我打開小畫家畫一隻貓', true], ['steer', '改成記事本']]);
 });
 
 test('PTT shows partial words but starts nothing before release; empty finals only clear the live line', async () => {

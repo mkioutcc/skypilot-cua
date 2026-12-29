@@ -30,13 +30,13 @@ export async function withRouter(reply, use) {
       res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ data: [{ id: 'vision-b' }, { id: 'vision-a' }] }));
       return;
     }
-    if (req.url !== '/v1/responses' || req.headers.authorization !== 'Bearer fixture-only') {
+    if (!['/v1/responses','/v1/chat/completions'].includes(req.url) || req.headers.authorization !== 'Bearer fixture-only') {
       res.writeHead(401).end();
       return;
     }
     const data = JSON.parse(Buffer.concat(parts).toString());
     requests.push(data);
-    reply(res, requests.length, data);
+    reply(res, requests.length, data, req.url);
   });
   server.on('upgrade', (_req, socket) => socket.end('HTTP/1.1 426 Upgrade Required\r\nConnection: close\r\n\r\n'));
   server.listen(0, '127.0.0.1');

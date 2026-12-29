@@ -16,7 +16,7 @@ export class Progress {
   private readonly visits: Visit[] = [];
   private repeats = 0;
 
-  observe(alias: string, after: Frame, steps: Step[], stalledDrag = false) {
+  observe(alias: string, after: Frame, steps: Step[]) {
     const actions: string[] = [];
     for (const step of steps) {
       if (step.kind === 'click' || step.kind === 'right_click' || step.kind === 'double_click') {
@@ -25,8 +25,6 @@ export class Progress {
         actions.push(step.kind);
       } else if (step.kind === 'key' && step.chord.key === 'escape' && !step.following) {
         actions.push('escape');
-      } else if (step.kind === 'drag' && stalledDrag) {
-        actions.push('drag ' + step.path[0].join(',') + ' to ' + step.path.at(-1)!.join(','));
       } else if (['scroll', 'type', 'key', 'drag', 'hover'].includes(step.kind)) {
         this.clear();
         return 0;

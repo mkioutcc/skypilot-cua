@@ -18,7 +18,7 @@ import { changedCells, identical, mostlySame, pngGrid, sameView, targetMoved, ty
 import { AddressBar } from './address.js';
 import type { Assistance } from './assist.js';
 import { channel, type Channel } from './input.js';
-import { Changed, NeedsDesktop, Unsent, type Surface } from './world.js';
+import { Changed, NeedsDesktop, Unsent, type ButtonCheck, type Surface } from './world.js';
 
 export const installHelp = 'Install Cua Driver from https://cua.ai/docs or set SKYPILOT_DRIVER.';
 
@@ -133,9 +133,11 @@ export class Driver {
   }
 
   async clickElement(pid: number, window_id: number, handle: {token:string;revision:number}, signal: AbortSignal) {
+    // Session reads the actual postcondition. A second, unused UIA diff on
+    // every click adds a full tree walk and invalidates the current tokens.
     const result = await this.call('run_steps', {
       pid, window_id, delivery_mode:'background', foreground_fallback:false,
-      steps:[{tool:'click',args:{element_token:handle.token,ui_tree_revision:handle.revision}}], observe:{},
+      steps:[{tool:'click',args:{element_token:handle.token,ui_tree_revision:handle.revision}}],
     }, signal).catch(() => {
       signal.throwIfAborted();
       throw new NeedsDesktop('The element action lost its receipt. Check the selected window.');
@@ -567,13 +569,17 @@ export class LiveWindow implements Surface {
 
   async readState(signal: AbortSignal) {
     const {driver, pid, window, foreground, launched, title, input} = this.options;
-    if (!driver || !window || foreground || launched || input || process.platform !== 'win32') return;
+    if (!driver || !window || foreground || input || process.platform !== 'win32') return;
+    // A newly launched window needs its first visual observation. Once the
+    // model has that view, it can watch the same controls as an existing app.
+    const seen = this.seen;
+    if (launched && (seen?.window !== window || !seen.controls)) return;
     const { standaloneWindow } = await import('./win32.js');
     if (!standaloneWindow(window, pid)) return;
     // A mid-turn read must use the same crop and scale as the model's refs.
-    const seen = this.seen;
     const map = controls(await this.tree(signal, !!seen && seen.view === undefined), pid, window, ++snapshotSerial, seen);
-    if (!map || (title && map.title !== title) || !standaloneWindow(window,pid)) return;
+    const expected = launched ? seen?.controls?.title : title;
+    if (!map || (expected && map.title !== expected) || !standaloneWindow(window,pid)) return;
     // Keep fill's membership guard bound to this read, not the invalidated tokens.
     // Do not mutate the original frame used for post-action comparisons.
     if (seen?.window === window && seen.controls?.title === map.title && seen.controls.app === map.app &&
@@ -753,9 +759,9 @@ export class LiveWindow implements Surface {
     return this.seen === frame ? navigationMap(frame.controls) : undefined;
   }
 
-  waitForChange(ms: number, signal: AbortSignal) {
+  waitForChange(ms: number, signal: AbortSignal, onlyNew = false) {
     signal.throwIfAborted();
-    if (this.dirty) return Promise.resolve(true);
+    if (this.dirty && !onlyNew) return Promise.resolve(true);
     return new Promise<boolean>((resolve, reject) => {
       const finish = (changed: boolean) => {
         clearTimeout(timer);
@@ -815,13 +821,20 @@ export class LiveWindow implements Surface {
     }
   }
 
-  async perform(step: Input, signal: AbortSignal, checkRoute?: () => void, target?: Control, receipt = signal) {
+  get checksButtons() {
+    const { driver, window, foreground, input } = this.options;
+    return process.platform === 'win32' && !!driver && !!window && !foreground && !input && this.seen?.window === window;
+  }
+
+  async perform(step: Input, signal: AbortSignal, checkRoute?: () => void, target?: Control, receipt = signal, checkButton?: ButtonCheck) {
     const actions = translate(step);
     // Only a zero-attempt refusal teaches a capability, scoped to this window's lifetime.
     const route = target?.toggle && step.kind === 'click' ? 'click:' + toggleKey(target) : capability(step, target);
     if (!checkRoute && this.assist && this.refused.has(route)) throw new Unsent('This window already refused this input kind.');
     const seen = this.seen;
     if (!seen) throw new Changed('No view yet.');
+    if (checkButton && (!this.checksButtons || !target || target.role !== 'Button' || target.toggle ||
+        step.kind !== 'click' || step.hold.length)) throw new Changed('No eligible button on this view.', 'control changed');
     for (let i = 0; i < actions.length; i += 12) {
       await this.admit(seen.window, signal, step);
       const bound = i === 0 && target;
@@ -890,6 +903,12 @@ export class LiveWindow implements Surface {
           }
           if (!bound.toggle || (method !== 'point' && this.useElement(match))) handle = clickHandle(match);
         }
+        if (checkButton) {
+          const { standaloneWindow } = await import('./win32.js');
+          if (!handle || !standaloneWindow(now.window, this.options.pid) || !checkButton({ ...now, controls:map })) {
+            throw new Changed('The button or its form changed. No click was sent.', 'control changed');
+          }
+        }
       }
       checkRoute?.();
       if (checkRoute && (!now.grid.columns || !identical(now.grid, seen.grid))) throw new Changed('The learned view changed before input.');
@@ -904,6 +923,7 @@ export class LiveWindow implements Surface {
           this.dirty = true;
           this.receiptVersion = -1;
           await this.options.driver.clickElement(this.options.pid, now.window, handle, receipt);
+          this.lastInput = { at: performance.now(), submit: false };
           if (method && bound) this.methods.sent(bound);
           this.address?.sent(step, seen);
           return;

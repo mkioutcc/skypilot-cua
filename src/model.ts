@@ -3,7 +3,7 @@ import { EventSourceParserStream } from 'eventsource-parser/stream';
 import { z } from 'zod';
 import type { ResponsesSocket } from './socket.js';
 import type { RequestEvent } from './timing.js';
-import type { ModelConfig } from './config.js';
+import { chatEndpoint, type ModelConfig } from './config.js';
 import type { Preferences } from './preferences.js';
 import { AgentError, groupKeys, StepError } from './contract.js';
 
@@ -44,6 +44,7 @@ export function setSteerCapability(url: string, model: string, state: Capability
 }
 
 export function useWebSocket(config: RelayConfig) {
+  if (chatEndpoint(config.url)) return false;
   const override = process.env.SKYPILOT_TRANSPORT;
   const mode = override === 'http' || override === 'websocket' ? override : config.transport;
   return mode === 'websocket' || (mode !== 'http' && endpointCapabilities(config.url).websocket !== 'unsupported');
@@ -55,6 +56,39 @@ export async function modelSocket(config: RelayConfig) {
   return new ResponsesSocket(config);
 }
 
+/** One idle connection for one desktop conversation. A reset also invalidates
+ * an outstanding loan, without tearing down a reply already being consumed. */
+export class ConversationConnection {
+  private idle?: { socket: ResponsesSocket; id: string; expiry: NodeJS.Timeout };
+  private generation = 0;
+
+  clear() {
+    this.generation++;
+    if (!this.idle) return;
+    clearTimeout(this.idle.expiry);
+    this.idle.socket.close();
+    this.idle = undefined;
+  }
+
+  async take(config: RelayConfig, id: string) {
+    const generation = ++this.generation;
+    const idle = this.idle;
+    this.idle = undefined;
+    clearTimeout(idle?.expiry);
+    let socket = idle?.socket;
+    if (socket && (idle?.id !== id || !socket.readyFor(config))) {
+      socket.close();
+      socket = undefined;
+    }
+    socket ??= await modelSocket(config);
+    return { socket, release: (ok: boolean) => {
+      if (!socket) return;
+      if (!ok || generation !== this.generation || !socket.readyFor(config, true)) return socket.close();
+      this.idle = { socket, id, expiry: setTimeout(() => this.clear(), 60000).unref() };
+    } };
+  }
+}
+
 /** A failure that a new request may fix. */
 class Transient extends Error {
   constructor(message: string, readonly after = 0) {
@@ -62,13 +96,23 @@ class Transient extends Error {
   }
 }
 
-/** Splits streamed text into top-level JSON objects, whatever surrounds them. */
+/** Stream bare actions and direct children of a leading steps/actions array.
+ * A nested argument (including Cua run_steps) must always stay one action. */
 export class ObjectScanner {
   private text = '';
   private depth = 0;
   private start = 0;
   private at = 0;
   private quoted = false;
+  private child?: number;
+  private after = 0;
+  private emitted = 0;
+
+  private parse(start: number): unknown {
+    const source = this.text.slice(start, this.at + 1);
+    try { return JSON.parse(source); }
+    catch { throw new StepError(`Not valid JSON: ${source.slice(0, 120)}`); }
+  }
 
   push(chunk: string) {
     this.text += chunk;
@@ -82,13 +126,27 @@ export class ObjectScanner {
         } else if (char === '"') this.quoted = false;
       } else if (char === '"') this.quoted = this.depth > 0;
       else if (char === '{') {
-        if (this.depth++ === 0) this.start = this.at;
-      } else if (char === '}' && this.depth > 0 && --this.depth === 0) {
-        const source = this.text.slice(this.start, this.at + 1);
-        try {
-          found.push(JSON.parse(source));
-        } catch {
-          throw new StepError(`Not valid JSON: ${source.slice(0, 120)}`);
+        if (this.depth === 0) {
+          this.start = this.after = this.at;
+          this.emitted = 0;
+        } else if (this.depth === 1 && this.after >= 0) {
+          const prefix = this.text.slice(this.after, this.at);
+          const direct = this.emitted ? /^\s*,\s*$/.test(prefix) : /^\{\s*"(?:steps|actions)"\s*:\s*\[\s*$/.test(prefix);
+          if (direct) this.child = this.at;
+          else this.after = -1; // Ordinary object, or a wrapper with other metadata.
+        }
+        this.depth++;
+      } else if (char === '}' && this.depth > 0) {
+        this.depth--;
+        if (this.depth === 1 && this.child !== undefined) {
+          found.push(this.parse(this.child));
+          this.child = undefined;
+          this.after = this.at + 1;
+          this.emitted++;
+        } else if (this.depth === 0) {
+          // Still validate the envelope, but never deliver a streamed prefix twice.
+          const steps = unwrap(this.parse(this.start));
+          for (let i = this.emitted; i < steps.length; i++) found.push(steps[i]);
         }
       }
     }
@@ -139,23 +197,37 @@ function explain(body: string) {
   }
 }
 
-async function open(config: ModelConfig, request: Request, signal: AbortSignal, socket?: ResponsesSocket,
-  onRequest?: () => void): Promise<Response> {
+function payloadFor(config: ModelConfig, request: Request, cacheKey?: string) {
   const { talk, image } = request;
-  const caps = endpointCapabilities(config.url);
-  const cacheKey = caps.promptCacheKey === 'unsupported' ? undefined : request.cacheKey;
+  const common = { model:config.model, ...(config.priority ? { service_tier:'priority' } : {}) };
+  if (chatEndpoint(config.url)) {
+    const messages = talk.map(({role,text}, i) => ({
+      role, content: i === talk.length - 1 && image && role === 'user' ? [
+        { type:'text', text },
+        { type:'image_url', image_url:{url:`data:${image.mimeType};base64,${image.data}`} },
+      ] : text,
+    }));
+    return { ...common, messages:[{role:'system',content:request.instructions}, ...messages],
+      ...(config.effort ? { reasoning_effort: config.effort } : {}) };
+  }
   const input = talk.map(({ role, text }, i) => ({
     role, content: [
       { type: role === 'user' ? 'input_text' : 'output_text', text },
       ...(i === talk.length - 1 && image ? [{ type: 'input_image', image_url: `data:${image.mimeType};base64,${image.data}` }] : []),
     ],
   }));
-  const payload = {
-    model: config.model, store: false, instructions: request.instructions, max_output_tokens: 6000, input,
+  return {
+    ...common, store: false, instructions: request.instructions, max_output_tokens: 6000, input,
     ...(config.effort ? { reasoning: { effort: config.effort } } : {}),
-    ...(config.priority ? { service_tier: 'priority' } : {}),
     ...(cacheKey ? { prompt_cache_key: cacheKey } : {}),
   };
+}
+
+async function open(config: ModelConfig, request: Request, signal: AbortSignal, socket?: ResponsesSocket,
+  onRequest?: () => void): Promise<Response> {
+  const caps = endpointCapabilities(config.url);
+  const cacheKey = chatEndpoint(config.url) || caps.promptCacheKey === 'unsupported' ? undefined : request.cacheKey;
+  const payload = payloadFor(config, request, cacheKey);
   let response: Response;
   try {
     const persistent = await socket?.request(payload, signal);
@@ -185,7 +257,7 @@ async function open(config: ModelConfig, request: Request, signal: AbortSignal, 
   if (cacheKey && (response.status === 400 || response.status === 422) &&
       /prompt_cache_key|(?:unknown|unrecogni[sz]ed|extra|unsupported)[\s_-]+(?:request[\s_-]+)?(?:param(?:eter)?s?|fields?|inputs?|forbidden)\b/i.test(body)) {
     caps.promptCacheKey = 'unsupported';
-    return open(config, { ...request, cacheKey: undefined }, signal);
+    return open(config, { ...request, cacheKey: undefined }, signal, undefined, onRequest);
   }
   const reason = `Model service returned HTTP ${response.status}.${explain(body)}`;
   if ([408, 409, 425, 429].includes(response.status) || response.status >= 500) {
@@ -196,17 +268,41 @@ async function open(config: ModelConfig, request: Request, signal: AbortSignal, 
 
 type TextEvent = { kind: 'delta'; text: string } | { kind: 'steered' };
 
-async function* texts(response: Response): AsyncGenerator<TextEvent> {
+// Only assistant content can contain actions. Ignore reasoning, function-call
+// arguments, other choices and the empty usage chunk at the end of a stream.
+const chatMessage = z.object({ content: z.string().nullish() });
+const completion = z.object({ error: problem.optional(), choices: z.array(z.object({
+  index: z.number().optional(), delta: chatMessage.optional(), message: chatMessage.optional(),
+})).optional() });
+
+function chatText(value: unknown, streamed: boolean) {
+  const { error, choices } = completion.parse(value);
+  if (error) throw new AgentError('Model error: ' + error.message.slice(0, 200));
+  const choice = choices?.find(item => (item.index ?? 0) === 0);
+  return (streamed ? choice?.delta : choice?.message)?.content ?? '';
+}
+
+async function* texts(response: Response, chat: boolean): AsyncGenerator<TextEvent> {
   if (!response.body) return;
   if (!response.headers.get('content-type')?.includes('text/event-stream')) {
-    yield { kind: 'delta', text: finalText(await response.json()) };
+    const data: unknown = await response.json();
+    yield { kind: 'delta', text: chat ? chatText(data, false) : finalText(data) };
     return;
   }
   const events = response.body.pipeThrough(new TextDecoderStream()).pipeThrough(new EventSourceParserStream({ maxBufferSize: 4 << 20 }));
   let streamed = false;
   for await (const { data } of events) {
     if (data === '[DONE]') break;
-    const item = event.parse(JSON.parse(data));
+    const value: unknown = JSON.parse(data);
+    if (chat) {
+      const text = chatText(value, true);
+      if (text) {
+        streamed = true;
+        yield { kind:'delta', text };
+      }
+      continue;
+    }
+    const item = event.parse(value);
     if (item.type === 'response.output_text.delta' && typeof item.delta === 'string') {
       streamed = true;
       yield { kind: 'delta', text: item.delta };
@@ -255,7 +351,7 @@ async function* streamSteps(config: RelayConfig, request: Request, signal: Abort
       });
       report?.(socket?.owns(response) ? 'connected' : 'headers');
       let started = false;
-      for await (const part of texts(response)) {
+      for await (const part of texts(response, chatEndpoint(config.url))) {
         if (part.kind === 'steered') {
           steered = true;
           scanner = new ObjectScanner();
@@ -264,7 +360,7 @@ async function* streamSteps(config: RelayConfig, request: Request, signal: Abort
         }
         const { text } = part;
         if (!started && text) { started = true; report?.('text'); }
-        const steps = scanner.push(text).flatMap(unwrap);
+        const steps = scanner.push(text);
         for (const step of batchCursor ? groupKeys(steps) : steps) {
           count++;
           yield step;
@@ -283,9 +379,10 @@ async function* streamSteps(config: RelayConfig, request: Request, signal: Abort
         if (count) throw new StepError(reason);
         throw new SteeredInterruptedError(reason);
       }
-      if (error instanceof AgentError || error instanceof StepError) throw error;
-      // Steps already sent must not run twice. The caller observes again instead.
+      // Even a provider error may arrive after a complete action. Surface the
+      // partial work to the caller for a fresh observation, never replay it.
       if (count) throw new StepError(reason);
+      if (error instanceof AgentError || error instanceof StepError) throw error;
       if (request.singleAttempt || attempt === 3) throw new AgentError(reason);
       await delay(Math.max(error instanceof Transient ? error.after : 0, 400 * 2 ** attempt), undefined, { signal });
     }

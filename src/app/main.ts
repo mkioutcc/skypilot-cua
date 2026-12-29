@@ -3,7 +3,7 @@ import { appendFileSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
-import { loadProvider } from '../config.js';
+import { chatEndpoint, loadProvider } from '../config.js';
 import { connection, desktopModel, listModels } from './provider.js';
 import { hold } from '../control.js';
 import { AgentError } from '../contract.js';
@@ -69,6 +69,7 @@ async function begin(background: boolean) {
   session.defaultSession.setPermissionCheckHandler((_contents, permission, origin) => origin.startsWith('file:') && permission === 'media');
 
   const update = (values: Partial<Preferences>) => {
+    if (values.model || values.transport) conductor.connection.clear();
     preferences = { ...preferences, ...values };
     savePreferences(preferences);
   };
@@ -182,7 +183,8 @@ async function begin(background: boolean) {
 
   const state = async (): Promise<SettingsState> => {
     const { model: own, welcomed: _welcomed, hidden: _hidden, ...rest } = preferences;
-    const inherited = await loadProvider({}).then(m => ({ name: m.model ?? '', host: new URL(m.url).host, effort: m.effort }), () => undefined);
+    const inherited = await loadProvider({}).then(m => ({ name: m.model ?? '', host: new URL(m.url).host,
+      effort: m.effort, chat:chatEndpoint(m.url) }), () => undefined);
     return { ...rest, locale, version, model: { name: own.name, baseUrl: own.baseUrl, hasKey: Boolean(own.key), inherited } };
   };
 

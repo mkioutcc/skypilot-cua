@@ -72,8 +72,13 @@ const controlAreas = new WeakMap<Controls, Rect[]>();
 export function pixelArea(map: Controls | undefined, at: Point) {
   return !!map && controlAreas.get(map)?.every(rect => !contains(rect, at)) === true;
 }
-const edits = new WeakMap<Control, { token: string; revision: number; matches: (value: string) => boolean }>();
+const edits = new WeakMap<Control, { token: string; revision: number; matches: (value: string) => boolean; unchanged: (other: Control) => boolean | undefined }>();
 export function editOf(item?: Control) { return item && edits.get(item); }
+
+export function completeControls(map: Controls) {
+  const info = details.get(map);
+  return !!info && !info.partial && !info.uipiBlocked;
+}
 
 /** Convert physical UIA screen rectangles to the exact window image. Never include field values. */
 export function controls(raw: unknown, pid: number, window: number, view: number, image?: Frame): Controls | undefined {
@@ -165,7 +170,7 @@ export function controls(raw: unknown, pid: number, window: number, view: number
         (e.value === undefined || typeof e.value === 'string') &&
         tree.elements.filter(o => o.role === 'Edit' && o.label?.trim() === item.label).length === 1) {
       const current = e.value ?? '';
-      edits.set(item, { ...handle, matches: value => current === value });
+      edits.set(item, { ...handle, matches: value => current === value, unchanged: other => edits.get(other)?.matches(current) });
     }
   }
   // Static text is used only for local postconditions, never copied wholesale into a prompt.

@@ -13,13 +13,13 @@ import { Hand } from '../dist/hand.js';
 import { desktopModel } from '../dist/app/provider.js';
 import { loadPreferences } from '../dist/preferences.js';
 import { belongsTo, captureRect, desktopReachable, device, ownedBy, processElevation } from '../dist/win32.js';
-import { stream, told, withRouter } from './router.mjs';
+import { stream, withRouter } from './router.mjs';
 
 app.commandLine.appendSwitch('disable-gpu-shader-disk-cache');
 const mode = process.argv[2];
 const live = mode === '--live';
 const tag = 'SkyPaint-' + crypto.randomUUID().slice(0, 10);
-const goal = '打開小畫家畫一隻貓';
+const goal = mode === '--shapes' ? '畫一個笑臉，加上方框和一條曲線' : '打開小畫家畫一隻貓';
 const driver = new Driver();
 const list = driver.windows.bind(driver);
 const paints = async () => (await list(AbortSignal.timeout(5000))).filter(w => /^mspaint\.exe$/i.test(w.app_name));
@@ -56,10 +56,25 @@ function locate(pixels, width, height) {
 
 function paths({x,y,width,height}) {
   const point = ([u,v]) => [Math.round(x + width*u/100), Math.round(y + height*v/100)];
+  if (mode === '--shapes') {
+    // Reference points are independent of the curve sampler. The mouth must
+    // run below its diameter, the two eye arcs above their diameters.
+    const [cx,cy] = point([50,50]);
+    const r = Math.floor(height * .32), h = Math.round(r / 2), q = Math.round(r / 4);
+    const face = (shape, points) => ({ action:{stroke:shape}, marks:points.map(([dx,dy])=>[cx+dx,cy+dy]) });
+    const tail = [[81,37],[88,46],[81,58],[88,65]].map(point);
+    return [
+      face({rect:[cx-2*r,cy-r-12,cx+2*r,cy+r+12]}, [[-2*r,0],[2*r,0],[0,-r-12],[0,r+12]]),
+      face({ellipse:[cx,cy,r,r]}, [[0,-r],[r,0],[0,r],[-r,0]]),
+      ...[-1,1].map(s => face({arc:[cx+s*h,cy-q,q,q,180,360]}, [[s*h-q,-q],[s*h,-2*q],[s*h+q,-q]])),
+      face({arc:[cx,cy+q,h,q,0,180]}, [[h,q],[0,2*q],[-h,q]]),
+      {action:{stroke:tail,smooth:true},marks:tail},
+    ];
+  }
   return [
     [[24,52],[27,40],[29,34],[28,15],[42,25],[50,24],[58,25],[72,15],[71,34],[73,40],[76,52],[75,62],[69,72],[58,78],[50,79],[42,78],[31,72],[25,62],[24,52]],
     [[34,47],[37,51],[41,51],[44,47]], [[56,47],[59,51],[63,51],[66,47]],
-  ].map(path => ({drag:path.map(point)}));
+  ].map(path => ({action:{stroke:path.map(point)}, marks:path.map(point)}));
 }
 
 async function record(frame) {
@@ -92,6 +107,14 @@ async function record(frame) {
       if (Math.min(pixels[i],pixels[i+1],pixels[i+2]) < 200) ink++;
     }
     shot.ink = ink;
+    // Inspect the finished canvas, even when all strokes share a frame.
+    if (!live) shot.marks = strokes.map(({marks})=>marks.every(([cx,cy])=>{
+      for (let j=cy-6;j<=cy+6;j++) for(let i=cx-6;i<=cx+6;i++) {
+        const offset=(j*width+i)*4;
+        if (Math.min(pixels[offset],pixels[offset+1],pixels[offset+2])<200) return true;
+      }
+      return false;
+    }));
   }
   shots.push(shot);
   console.log('frame',file,width,height,'ink',shot.ink);
@@ -145,17 +168,15 @@ async function run(model) {
     assert.equal(result.kind,'done',result.reason);
     assert.ok(final.ink > 250,'The picture is still blank');
     if (!live) {
-      assert.equal(result.metrics.dragsWithLocalChange,3);
-      assert.equal(result.metrics.unconfirmedDrags,Number(mode==='--recover'));
-      assert.equal(actions.length,mode==='--recover'?4:3);
-      const changes = shots.filter((s,i) => i && s.ink > shots[i-1].ink + 20);
-      assert.equal(changes.length,3,'Expected three distinct marks');
+      assert.equal(result.metrics.requests,2,'One drawing batch followed by a visual check');
+      assert.equal(actions.length,strokes.length + (mode==='--recover'?1:0));
+      assert.deepEqual(final.marks,strokes.map(()=>true),'Every expected stroke must be visible');
     }
   }
 }
 
 async function main() {
-  assert.ok(['--live','--strokes','--miss','--recover'].includes(mode));
+  assert.ok(['--live','--strokes','--shapes','--miss','--recover'].includes(mode));
   assert.equal(processElevation(process.pid),false);
   assert.ok(desktopReachable() && device.idle()>1200, 'Desktop busy');
   assert.equal((await paints()).length,0,'Existing Paint window, skipping');
@@ -175,15 +196,15 @@ async function main() {
   await delay(800);
   driver.windows = async (...args) => (await list(...args)).filter(owns);
   if (live) await run(await desktopModel(loadPreferences(),'No configured model'));
-  else await withRouter((res,n,request) => {
-    if (n===1 && mode!=='--strokes') {
+  else await withRouter((res,n) => {
+    if (n===1 && (mode==='--miss' || mode==='--recover')) {
       const {x,y,width} = canvas;
       assert.ok(y>130);
-      const miss = {drag:[[x+25,y-28],[x+width-25,y-28],[x+width-40,y-12]]};
-      return stream(res,[miss,...strokes]);
+      const miss = {stroke:[[x+25,y-28],[x+width-25,y-28],[x+width-40,y-12]]};
+      return stream(res,mode==='--miss'?[miss]:[miss,...strokes.map(s=>s.action)]);
     }
-    if (n===1 || (mode==='--recover' && n===2 && /No visible change along/.test(told(request)))) return stream(res,strokes);
-    return stream(res,[{done:'fixture claim',proof:'fixture claim'}]);
+    if (n===1) return stream(res,strokes.map(s=>s.action));
+    return stream(res,[shots.at(-1).marks?.every(Boolean) ? {done:'Drawn',proof:'All paths visible'} : {ask:'Check the pad.'}]);
   }, env=>run({url:env.SKYPILOT_BASE_URL+'/responses',model:'fixture',apiKey:env.SKYPILOT_API_KEY}));
 }
 
