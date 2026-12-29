@@ -277,8 +277,8 @@ export function belongsTo(window: number, pid: number) {
 
 /** A single-window snapshot must not look through an owned popup or modal dialog. */
 export function standaloneWindow(window: number, pid: number) {
-  return belongsTo(window, pid) && IsWindowVisible(window) && IsWindowEnabled(window) &&
-    !IsIconic(window) && Number(GetLastActivePopup(window)) === window;
+  return belongsTo(window, pid) && windowVisible(window) && IsWindowEnabled(window) &&
+    Number(GetLastActivePopup(window)) === window;
 }
 
 /** GW_OWNER follows top-level dialogs, unlike child control ancestry. */

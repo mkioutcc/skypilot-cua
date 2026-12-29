@@ -76,7 +76,7 @@ test('CUA background batches run during mouse movement and typing in another win
 test('an ignored PTT press resets Windows idle time without pausing a foreground hold', async () => {
   const m = machine(), states = [], pauses = [];
   const hand = new Hand(m.device, paused => pauses.push(paused));
-  const lease = new Lease(hand, { foreground: m.device.focus, pid: () => 42 }, { attended: true, show: state => states.push(state) });
+  const lease = new Lease(hand, { foreground: m.device.focus, pid: () => 42, visible: () => true }, { attended: true, show: state => states.push(state) });
   const access = { window: m.front, pid: 42, channel: 'keyboard' };
   await lease.admit(signal(), access);
   lease.sent();

@@ -13,7 +13,7 @@ export interface Desk {
   foreground(): number;
   raise(window: number): boolean;
   pid(window: number): number | undefined;
-  visible?(window: number): boolean;
+  visible(window: number): boolean;
 }
 
 type Host = {
@@ -232,7 +232,7 @@ export class Lease {
     const front = desk.foreground();
     if (!this.paused && !this.isBar(front) && !this.lost) {
       hand.returnPointer(origin.cursor);
-      if (origin.window && origin.window !== front && desk.pid(origin.window) && (desk.visible?.(origin.window) ?? true)) desk.raise(origin.window);
+      if (origin.window && origin.window !== front && desk.pid(origin.window) && desk.visible(origin.window)) desk.raise(origin.window);
     }
     this.origin = undefined;
     this.paused = this.stale = this.running = false;

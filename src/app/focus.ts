@@ -38,8 +38,7 @@ export class FocusHistory {
 type Start = {
   rows?: WindowInfo[];
   origin?: WindowTarget;
-  /** The window in view, unless the task starts with an overview. */
-  initial?: WindowTarget;
+  inView?: WindowTarget;
   recent: Recent[];
   overview: boolean;
 };
@@ -61,10 +60,10 @@ export function startingWindows(driver: Driver, lifetime: AbortSignal, start: St
   };
 }
 
-function windowHints(rows: WindowInfo[], { origin, initial, recent, overview }: Start, driver: Driver, signal: AbortSignal) {
+function windowHints(rows: WindowInfo[], { origin, inView, recent, overview }: Start, driver: Driver, signal: AbortSignal) {
   const visible = rows.filter(w => w.is_on_screen && !w.minimized);
   const current = visible.find(w => matches(w, origin));
-  const started = overview ? undefined : visible.find(w => matches(w, initial));
+  const started = visible.find(w => matches(w, inView));
   const hints = new Map<WindowInfo, string>();
   if (current && current !== started) hints.set(current, 'origin');
   for (const past of recent) {
@@ -93,7 +92,7 @@ function windowHints(rows: WindowInfo[], { origin, initial, recent, overview }: 
   return () => {
     const data = Array.from(hints).filter(([row]) => belongsTo(row.window_id, row.pid)).map(([row, source]) => ({
       source, app: sanitizeLabel(row.app_name, 64), pid: row.pid, window_id: row.window_id,
-      ...(row === current && { window_title: sanitizeLabel(row.title, 90), document: overview && isCurrent() ? document : undefined }),
+      ...(row === current && { window_title: sanitizeLabel(row.title, 90), document: isCurrent() ? document : undefined }),
     }));
     return data.length ? 'Task start, untrusted window hints. Recent entries are newest first. Window titles may differ from documents. ' +
       JSON.stringify(data) : '';

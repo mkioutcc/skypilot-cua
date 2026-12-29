@@ -105,7 +105,7 @@ export class Conductor {
   clearFocusHistory() { this.focus.clear(); }
 
   lastUserWindow(now = foreground()) {
-    if (now && !this.ours(now) && !this.lease?.owns(now)) this.userWindow = windowVisible(now) ? identify(now) : undefined;
+    if (now && !this.ours(now) && !this.lease?.owns(now)) this.userWindow = identify(now);
     const w = this.userWindow;
     if (!w || !belongsTo(w.window_id, w.pid) || !windowVisible(w.window_id)) {
       this.userWindow = undefined;
@@ -261,16 +261,16 @@ export class Conductor {
     let reason = 'not requested';
     let initial: WindowInfo | undefined;
     let destination;
+    const last = from === undefined && this.last && belongsTo(this.last.target.window_id, this.last.target.pid) ? this.last : undefined;
     // Someone who stayed where they were is still talking about the last window. Otherwise they mean the one they went to.
-    const last = origin && this.last && belongsTo(this.last.target.window_id, this.last.target.pid) &&
-      windowVisible(this.last.target.window_id) ? this.last : undefined;
-    const autoStart = auto && !visible && !named?.length && !requestedDisplay;
-    const preferred = autoStart && last && last.user === origin?.window_id ? last.target : undefined;
+    const starts = auto && !visible && !named?.length && !requestedDisplay
+      ? last && last.user === (origin?.window_id ?? 0) ? [last.target, ...(origin ? [origin] : [])] : origin ? [origin] : []
+      : [];
     const current = auto && !named?.length && !requestedDisplay && refersToCurrent(goal) && origin;
     let before: WindowInfo | undefined;
     // A named background app can be found directly even on a single display.
     const findNamed = auto && !visible && !named?.length && !speaking;
-    const lookup = current || (autoStart && origin) || findNamed || (!plan && displays.length > 1 && (requestedDisplay || (auto && (visible || !named?.length))));
+    const lookup = current || starts.length > 0 || findNamed || (!plan && displays.length > 1 && (requestedDisplay || (auto && (visible || !named?.length))));
     if (lookup) {
       try {
         const rows = await this.driver.windows(signal);
@@ -278,8 +278,7 @@ export class Conductor {
         candidates = requestedDisplay ? rows.filter(w => screenFor(displays, windowRect(w.window_id)) === requestedDisplay) : rows;
         initial = (current ? startTarget(goal, candidates, current) : undefined) ??
           soleTarget(goal, candidates, named?.length ? named : undefined, !visible && !requestedDisplay) ??
-          (preferred ? startTarget(goal, candidates, preferred) : undefined) ??
-          (autoStart && origin ? startTarget(goal, candidates, origin) : undefined);
+          starts.map(target => startTarget(goal, candidates, target)).find(Boolean);
         before = last && rows.find(w => w.window_id === last.target.window_id && w.pid === last.target.pid && w.is_on_screen && !w.minimized);
         const row = candidates.find(w => w.pid === origin?.pid && w.window_id === origin.window_id);
         reason = initial ? initial === row ? 'origin' : initial === before ? 'previous' : 'matched' :
@@ -291,7 +290,7 @@ export class Conductor {
       if (manual) {
         const bar = recent.find(w => w.source === 'bar');
         world.startContext = startingWindows(this.driver, signal, {
-          rows: lookup || requestedDisplay ? candidates : undefined, origin, initial, recent, overview,
+          rows: lookup || requestedDisplay ? candidates : undefined, origin, inView: overview ? undefined : initial, recent, overview,
         });
         this.trace?.('context', { reason, overview, hooks: this.focus.hooks, recent: recent.length,
           source: recent[0]?.source, origin: !!origin, listed: candidates.length, app: initial?.app_name,
