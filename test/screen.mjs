@@ -11,7 +11,7 @@ const ShowWindow = user.func('bool ShowWindow(intptr_t, int)');
 const GetWindowRect = user.func('bool GetWindowRect(intptr_t, _Out_ int32_t *)');
 const IsIconic = user.func('bool IsIconic(intptr_t)');
 
-function find(pid, title = null) {
+export function find(pid, title = null) {
   for (let window = 0; (window = FindWindowExW(0, window, null, title));) {
     const owner = [0];
     GetWindowThreadProcessId(window, owner);

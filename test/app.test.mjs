@@ -13,7 +13,7 @@ import { invoke, withMcp } from './client.mjs';
 import { stream, told, withRouter } from './router.mjs';
 
 const electron = process.platform === 'win32' ? installedApp() : undefined;
-const { hideBar, minimize, ownWindow, pointerOn } = electron ? await import('./screen.mjs') : {};
+const { find, hideBar, minimize, ownWindow, pointerOn } = electron ? await import('./screen.mjs') : {};
 const options = { skip: !electron && 'Needs Windows and the downloaded app runtime.', timeout: 120000 };
 
 async function until(check, what, ms = 20000) {
@@ -373,6 +373,71 @@ test('a follow-up stays with the last window; after the user moved on it starts 
       assert.match(moved, /window the user is in now/);
       assert.match(moved, /previous request worked in \{"app":"SkyPilotFixture"/);
       assert.match(await ask('打開小畫家', 4), /View: screen/, 'Another app by name is not replaced by the current window.');
+    });
+  })));
+});
+
+/** Sends a request from the bar and returns what the model was first told. The model answers 完成1, 完成2 and so on. */
+async function ask({ bar, requests }, words, n) {
+  await bar(submit(words));
+  await until(async () => (await bar(`document.getElementById('lines').textContent`)).includes('完成' + n) &&
+    (await bar('document.getElementById("card").dataset.busy')) === 'false', '完成' + n);
+  return told(requests[n - 1]);
+}
+const answerInOrder = (res, n) => stream(res, [{ done: '完成' + n, proof: 'seen' }]);
+
+test('a window minimized while the bar has the keyboard stays minimized and is not the target', options, async () => {
+  await keepingFocus(async ({ foreground, raise }) => withPanel(async ({ pid }) => {
+    await withApp(answerInOrder, async app => {
+      const panel = find(pid);
+      raise(panel);
+      await until(async () => foreground() === panel, 'the panel in front');
+      await invoke(['app'], app.env);
+      const bar = find(app.env.pid, 'SkyPilot');
+      raise(bar);
+      await until(async () => foreground() === bar, 'the focused bar');
+      const minimized = minimize(pid);
+      assert.equal(minimized(), true);
+      const first = await ask(app, '這樣正常嗎', 1);
+      assert.equal(minimized(), true, 'Submitting must not restore the minimized window.');
+      assert.doesNotMatch(first, /View: skypilotfixture/i);
+    });
+  }));
+});
+
+test('after the last window is minimized, a follow-up starts where the user is and leaves it alone', options, async () => {
+  const { withRemote } = await import('./terminal.mjs');
+  await keepingFocus(async ({ foreground, raise }) => withPanel(async ({ pid }) => withRemote('normal', async ({ window }) => {
+    await withApp(answerInOrder, async app => {
+      raise(window);
+      await until(async () => foreground() === window, 'the user window in front');
+      assert.match(await ask(app, '在 SkyPilotFixture 看目前的數字', 1), /View: skypilotfixture/i);
+      const minimized = minimize(pid);
+      const next = await ask(app, '這樣正常嗎', 2);
+      assert.match(next, /View: electron/i);
+      assert.match(next, /window the user is in now/);
+      assert.doesNotMatch(next, /previous request worked in/);
+      assert.equal(minimized(), true);
+    });
+  })));
+});
+
+test('a follow-up in the last window still tells the model which window the user is in', options, async () => {
+  const { withRemote } = await import('./terminal.mjs');
+  await keepingFocus(async ({ foreground, raise }) => withPanel(async ({ pid }) => withRemote('normal', async ({ window }) => {
+    await withApp(answerInOrder, async app => {
+      const panel = find(pid);
+      for (const next of [panel, window]) {
+        raise(next);
+        await until(async () => foreground() === next, 'the next window in front');
+      }
+      await ask(app, '在 SkyPilotFixture 看目前的數字', 1);
+      const next = await ask(app, '再確認一次', 2);
+      assert.match(next, /View: skypilotfixture/i);
+      assert.match(next, /window the previous request worked in/);
+      const hints = JSON.parse(/untrusted window hints.*?(\[\{.*\}\])/.exec(next)?.[1] ?? '[]');
+      assert.deepEqual(hints.filter(h => h.source === 'origin').map(h => h.window_id), [window], JSON.stringify(hints));
+      assert.ok(!hints.some(h => h.window_id === panel), 'The window in view needs no hint.');
     });
   })));
 });

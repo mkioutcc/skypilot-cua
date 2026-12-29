@@ -12,7 +12,7 @@ const signal = () => AbortSignal.timeout(9000);
 
 /** A desktop with the user's mail in front, the task's window behind it, and SkyPilot's bar. */
 function desktop({ attended = true, keyboard } = {}) {
-  const d = { front: mail, touchedAt: -1e9, keyDown: false, raised: [], shown: [], at: [100, 100] };
+  const d = { front: mail, touchedAt: -1e9, keyDown: false, raised: [], shown: [], minimized: new Set(), at: [100, 100] };
   const input = () => { d.touchedAt = performance.now(); };
   d.user = { press(window = d.front) { d.front = window; d.keyDown = true; input(); }, nudge() { d.at = [d.at[0] + 30, 100]; input(); } };
   const hand = new Hand({
@@ -30,6 +30,7 @@ function desktop({ attended = true, keyboard } = {}) {
   d.lease = new Lease(hand, {
     foreground: () => d.front, pid: window => window === dialog ? remote * 10 : window * 10,
     raise: window => { d.raised.push(window); d.front = window; return true; },
+    visible: window => !d.minimized.has(window),
   }, { attended, own: window => window === bar, user: () => mail, show: state => d.shown.push(state) });
   d.step = (work = async () => 'typed', abort = signal()) => d.lease.take(remote, remote * 10, 'keyboard', abort).then(() => d.lease.use(abort, work));
   return d;
@@ -135,6 +136,17 @@ test('a task takes the foreground once and gives it back at the end', async () =
   assert.equal(d.lease.end(), mail);
   assert.deepEqual(d.raised, [remote, mail]);
   assert.equal(d.shown.at(-1), undefined);
+});
+
+test('a window the user minimized during the task stays minimized when it ends', async () => {
+  for (const minimized of [true, false]) {
+    const d = desktop();
+    await d.step();
+    if (minimized) d.minimized.add(mail);
+    d.lease.end();
+    assert.deepEqual(d.raised, minimized ? [remote] : [remote, mail]);
+    assert.equal(d.lease.held, false);
+  }
 });
 
 test('native input and nested batches honor the visual hold without activating another target', async () => {
