@@ -107,7 +107,7 @@ export class Bar {
   }
 
   get visible() {
-    return this.window.isVisible();
+    return !this.window.isDestroyed() && this.window.isVisible();
   }
 
   get display() {

@@ -68,6 +68,7 @@ export class Conductor {
   /** Where the user's last request worked, and the window they were in when it ended. */
   private last?: { target: WindowTarget; user: number };
   private location?: { screen: string; app?: string };
+  private closed = false;
   nextForeground?: boolean;
   private halo?: NodeJS.Timeout;
 
@@ -244,7 +245,7 @@ export class Conductor {
         this.feel(phase === 'starting' ? 'preparing' : phase);
       },
       show: (step, frame) => {
-        if (conversation !== this.conversation) return;
+        if (this.closed || conversation !== this.conversation) return;
         if (step.kind === 'say') {
           if (step.show) overlay.reply(step.text, 'reply', this.areaOf(frame));
         } else if (step.kind === 'clear') overlay.erase();
@@ -409,7 +410,7 @@ export class Conductor {
 
   private report(result: Result) {
     const supersededByNewRequest = Boolean(this.session);
-    if (supersededByNewRequest) return;
+    if (this.closed || supersededByNewRequest) return;
     const { overlay, text } = this.setup;
     switch (result.kind) {
       case 'done': if (result.answer && !overlay.hasNotes) this.reply(result.answer, 'answer'); break;
@@ -522,6 +523,7 @@ export class Conductor {
   }
 
   async close() {
+    this.closed = true;
     this.focus.close();
     this.stop('quit');
     this.hand.release();
