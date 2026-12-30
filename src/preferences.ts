@@ -4,12 +4,13 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { z } from 'zod';
 import { efforts } from './effort.js';
+import { historyBudgetNames } from './history.js';
 
 /** Settings, speech model and logs of the desktop app. */
 export const home = process.env.SKYPILOT_HOME ?? join(homedir(), '.skypilot');
 const file = join(home, 'settings.json');
 
-export const contextBudgets = ['single', 'compact', 'standard', 'extended'] as const;
+export const contextBudgets = ['single', ...historyBudgetNames] as const;
 export type ContextBudget = (typeof contextBudgets)[number];
 export const cacheRetentions = ['default', '24h'] as const;
 export type CacheRetention = (typeof cacheRetentions)[number];
@@ -20,7 +21,6 @@ const schema = z.object({
   pace: z.enum(['deliberate', 'balanced', 'fast']).catch('balanced'),
   speed: z.enum(['default', 'fastest']).catch('default'),
   effort: z.enum(efforts).catch(''),
-  /** When older turns are summarized locally. 'single' also starts every manual request afresh. */
   contextBudget: z.enum(contextBudgets).catch('standard'),
   cacheRetention: z.enum(cacheRetentions).catch('default'),
   transport: z.enum(['auto', 'http', 'websocket']).catch('auto'),

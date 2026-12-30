@@ -104,8 +104,8 @@ export class Session {
   private turns = 0;
   private dispatched = 0;
   private modelMs = 0;
-  /** What the service last reported for the current turn. */
-  private usage: TokenUsage = {};
+  private turnUsage: TokenUsage = {};
+  private readonly reportedUsage = new Set<keyof TokenUsage>();
   private navigation?: Navigation;
   private borrowing = false;
   /** Terminals whose text could not be read here. Trying again would only cost time. */
@@ -214,8 +214,9 @@ export class Session {
     for (const key of ['inputTokens', 'cachedTokens', 'outputTokens'] as const) {
       const count = usage[key];
       if (count === undefined) continue;
-      this.stats[key] += count - (this.usage[key] ?? 0);
-      this.usage[key] = count;
+      this.reportedUsage.add(key);
+      this.stats[key] += count - (this.turnUsage[key] ?? 0);
+      this.turnUsage[key] = count;
     }
   }
 
@@ -283,8 +284,10 @@ export class Session {
       firstActionMs: this.stats.firstActionMs ?? undefined, terminalSubmissions: this.stats.terminalSubmissions,
       terminalWaitMs: this.stats.terminalWaitMs, uncertainInputs: this.stats.uncertainInputs, captures: this.stats.captures,
       dragsWithLocalChange: this.stats.dragsWithLocalChange, unconfirmedDrags: this.stats.unconfirmedDrags,
-      interruptedInputs: this.stats.interruptedInputs, inputTokens: this.stats.inputTokens || undefined,
-      cachedTokens: this.stats.cachedTokens || undefined, outputTokens: this.stats.outputTokens || undefined });
+      interruptedInputs: this.stats.interruptedInputs,
+      inputTokens: this.reportedUsage.has('inputTokens') ? this.stats.inputTokens : undefined,
+      cachedTokens: this.reportedUsage.has('cachedTokens') ? this.stats.cachedTokens : undefined,
+      outputTokens: this.reportedUsage.has('outputTokens') ? this.stats.outputTokens : undefined });
     if (outcome.kind === 'done') this.ledger.recordMilestone(brief({ done: outcome.answer, proof: outcome.evidence }));
     else this.tell('user', `[That task ended: ${outcome.kind === 'planned' ? 'plan only' : outcome.reason}]`);
     return { ...outcome, metrics: this.status() };
@@ -719,8 +722,8 @@ export class Session {
       (!this.talk.length || isSelfContainedRequest(this.words.text));
     // A standing instruction can override an exact action. Learned routes are already keyed by instructions.
     const allowExact = independent && !this.options.instructions.trim();
-    // The desktop app lists read-only screens next to the window it works in.
-    const singleWindow = Array.from(world.views.values()).filter(v => v.primaryDisplay === undefined).length === 1;
+    const isWindowSurface = (surface: Surface) => surface.primaryDisplay === undefined;
+    const singleWindow = Array.from(world.views.values()).filter(isWindowSurface).length === 1;
     const eligible = (goal: string) => world.views.size === 1 || (goal !== this.words.text && singleWindow);
     const focused = world.views.get(this.active);
     if (independent && focused?.promptVisible && focused.target?.app_name) {
@@ -872,7 +875,7 @@ export class Session {
       const preTurnSaid = said.length;
       const written: string[] = [];
       const steps: Step[] = [];
-      this.usage = {};
+      this.turnUsage = {};
       const continuation = remaining.shift();
       let reuse = !continuation && this.turns < maxTurns ? this.navigation?.next() : undefined;
       const local = !!(reuse || continuation);
@@ -1277,7 +1280,7 @@ export class Session {
         const timing = local ? undefined : this.timing.samples.at(-1);
         this.trace('turn', { turn: this.turns, view: initialView, local, steps: steps.length, inputs: acted, ended,
           transport: timing?.transport, firstTextMs: timing?.firstTextMs, validStepMs: timing?.validStepMs, ms: Math.round(performance.now() - began),
-          inputTokens: this.usage.inputTokens || undefined, cachedTokens: this.usage.cachedTokens || undefined, outputTokens: this.usage.outputTokens || undefined });
+          ...this.turnUsage });
         if (written.length) this.tell('assistant', written.join('\n'));
       }
       if (stale.signal.aborted) {

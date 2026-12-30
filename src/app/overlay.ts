@@ -49,11 +49,9 @@ function loop({ x, y, width, height }: Box) {
   return curve(points);
 }
 
-function shape(mark: Drawn): { box: Box; path?: string } {
+function shape(mark: Exclude<Drawn, { kind: 'note' }>): { box: Box; path?: string } {
   switch (mark.kind) {
     case 'point': return { box: { x: mark.at[0], y: mark.at[1], width: 30, height: 30 } };
-    // placeNote() finds the position once the size of the text is known.
-    case 'note': return { box: { x: 0, y: 0, width: 0, height: 0 } };
     case 'sketch': {
       const box = around(mark.path);
       return { box, path: curve(mark.path.map(([x, y]) => [x - box.x, y - box.y])) };
@@ -78,7 +76,6 @@ function shape(mark: Drawn): { box: Box; path?: string } {
   }
 }
 
-/** A note is placed on its own. Every other label goes next to its drawing, always fully on the screen. */
 function placeLabel(label: HTMLElement, box: Box, kind: Drawn['kind']) {
   const { offsetWidth: width, offsetHeight: height } = label;
   const below = box.y + box.height + 12;
@@ -96,7 +93,6 @@ const spot = (label: HTMLElement): Box => {
   return { x: mark.offsetLeft + label.offsetLeft, y: mark.offsetTop + label.offsetTop, width: label.offsetWidth, height: label.offsetHeight };
 };
 
-/** Notes must not cover each other: go below what is in the way, or above it near the bottom of the screen. */
 function placeNote(element: HTMLElement, label: HTMLElement, at: Point | undefined, anchor: Anchor) {
   const { offsetWidth: width, offsetHeight: height } = label;
   const left = clamp(at ? at[0] : anchor.corner === 'left' ? 20 : anchor.corner === 'right' ? innerWidth - width - 20 : (innerWidth - width) / 2, innerWidth - width);
@@ -171,10 +167,21 @@ function card(id: number, mark: Drawn) {
 }
 
 function draw(id: number, mark: Drawn, anchor: Anchor) {
-  const { box, path } = shape(mark);
   const element = document.createElement('div');
   element.className = 'mark';
   element.dataset.id = String(id);
+  if (mark.kind === 'note') {
+    layer.append(element);
+    if (!mark.label) return;
+    const label = card(id, mark);
+    element.append(label);
+    const body = label.firstElementChild!;
+    label.classList.toggle('scrolls', body.scrollHeight > body.clientHeight);
+    placeNote(element, label, mark.at, anchor);
+    find('announcer', HTMLElement).textContent = mark.label;
+    return;
+  }
+  const { box, path } = shape(mark);
   Object.assign(element.style, { left: `${box.x}px`, top: `${box.y}px`, width: `${box.width}px`, height: `${box.height}px` });
   if (path) {
     const picture = node('svg', { width: box.width, height: box.height, class: 'drawing' });
@@ -193,8 +200,7 @@ function draw(id: number, mark: Drawn, anchor: Anchor) {
     element.append(label);
     const body = label.firstElementChild!;
     label.classList.toggle('scrolls', body.scrollHeight > body.clientHeight);
-    if (mark.kind === 'note') placeNote(element, label, mark.at, anchor);
-    else placeLabel(label, box, mark.kind);
+    placeLabel(label, box, mark.kind);
     find('announcer', HTMLElement).textContent = mark.label;
     return;
   }
@@ -209,7 +215,7 @@ function erase(id?: number) {
     element.classList.add('gone');
     setTimeout(() => element.remove(), 200);
   }
-  dragging = false;
+  holdingPointer = false;
   touch(false);
 }
 
@@ -223,7 +229,6 @@ function touch(on: boolean) {
 const inside = ({ left, top, right, bottom }: DOMRect, { clientX: x, clientY: y }: MouseEvent, margin: number) =>
   x > left - margin && x < right + margin && y > top - margin && y < bottom + margin;
 
-/** Only cards and close buttons take the mouse. The rest of the screen belongs to the apps below. */
 function hover(event: MouseEvent) {
   let over = false;
   for (const element of layer.querySelectorAll<HTMLElement>('.mark:not(.gone)')) {
@@ -235,21 +240,25 @@ function hover(event: MouseEvent) {
   return over;
 }
 
-/** Selecting text may leave the card before the button is released. */
-let dragging = false;
-addEventListener('mousemove', event => touch(hover(event) || dragging));
-addEventListener('mousedown', () => { dragging = true; });
+let holdingPointer = false;
+addEventListener('mousemove', event => touch(hover(event) || holdingPointer));
+addEventListener('mousedown', () => { holdingPointer = true; });
 addEventListener('mouseup', event => {
-  dragging = false;
+  holdingPointer = false;
   touch(hover(event));
 });
-addEventListener('blur', () => { dragging = false; });
+addEventListener('blur', () => { holdingPointer = false; });
 
 let resting: ReturnType<typeof setTimeout> | undefined;
 sky.on((message: ToOverlay) => {
   switch (message.type) {
-    case 'draw': return draw(message.id, message.mark, message.anchor ?? { corner: 'center', top: 68 });
+    case 'draw': return draw(message.id, message.mark, message.anchor);
     case 'erase': return erase(message.id);
+    case 'release':
+      holdingPointer = false;
+      touching = false;
+      for (const element of layer.querySelectorAll<HTMLElement>('.mark.near')) element.classList.remove('near');
+      return;
     case 'look':
       text = texts(message.locale);
       document.documentElement.lang = message.locale;

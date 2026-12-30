@@ -23,7 +23,6 @@ html, body { background: transparent; overflow: hidden; height: 100%; user-selec
 .card-body {
   padding: 9px 14px 10px; max-block-size: min(44vh, 340px); overflow-y: auto; scrollbar-width: thin; scrollbar-color: rgb(155 171 190 / .5) transparent;
   white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; cursor: text;
-  /* Keeps the first line clear of the buttons without narrowing the rest. */
   &::before { content: ''; float: inline-end; inline-size: 50px; block-size: 20px; }
   .scrolls > &::before { inline-size: 58px; }
   &::selection { background: rgb(56 163 255 / .55); }
@@ -56,7 +55,6 @@ html, body { background: transparent; overflow: hidden; height: 100%; user-selec
   position: absolute; left: -17px; top: -17px; inline-size: 34px; block-size: 34px; border-radius: 50%; border: 3px solid var(--sky); opacity: .8;
   @media (prefers-reduced-motion: no-preference) { animation: ripple 1.5s ease-out 3 both; }
 }
-/* A drawing without words has just this button at its corner. */
 .mark > .close {
   position: absolute; inline-size: 24px; block-size: 24px; border-radius: 50%; background: var(--note); color: var(--note-text);
   box-shadow: 0 2px 8px rgb(0 0 0 / .4), 0 0 0 1px rgb(255 255 255 / .3); opacity: 0; scale: .7; transition: opacity 120ms, scale 160ms var(--ease);

@@ -10,9 +10,9 @@ import { complete, stream, withRouter } from './router.mjs';
 const view = { width: 800, height: 600 };
 const step = raw => parseStep(raw, view);
 
-async function ask(env, { cacheKey, cacheRetention, onUsage, transport, path = '/responses', signal = AbortSignal.timeout(15000) } = {}) {
+async function ask(env, { model = 'fixture', cacheKey, cacheRetention, onUsage, transport, path = '/responses', signal = AbortSignal.timeout(15000) } = {}) {
   const steps = [];
-  const config = { url: env.SKYPILOT_BASE_URL + path, model: 'fixture', apiKey: env.SKYPILOT_API_KEY, transport, cacheRetention };
+  const config = { url: env.SKYPILOT_BASE_URL + path, model, apiKey: env.SKYPILOT_API_KEY, transport, cacheRetention };
   const request = { cacheKey, onUsage, instructions: 'rules', talk: [{ role: 'user', text: 'look' }], image: { data: 'AA==', mimeType: 'image/png' } };
   for await (const raw of think(config, request, signal)) steps.push(raw);
   return steps;
@@ -129,6 +129,22 @@ test('an endpoint that keeps rejecting unknown parameters gets one try per optio
   await withRouter(res => res.writeHead(400).end('Unsupported parameter'), async (env, requests) => {
     await assert.rejects(ask(env, { cacheKey: 'a', cacheRetention: '24h' }), /400/);
     assert.equal(requests.length, 3);
+  });
+});
+
+test('extended cache retention rejection is remembered per model, not per endpoint', async () => {
+  await withRouter((res, _n, data) => {
+    if (data.model === 'old' && data.prompt_cache_retention) {
+      return res.writeHead(400).end(JSON.stringify({ error: { message: "Unknown parameter: 'prompt_cache_retention'" } }));
+    }
+    return stream(res, [{ done: 'ok' }]);
+  }, async (env, requests) => {
+    assert.deepEqual(await ask(env, { model: 'old', cacheRetention: '24h' }), [{ done: 'ok' }]);
+    assert.deepEqual(await ask(env, { model: 'old', cacheRetention: '24h' }), [{ done: 'ok' }]);
+    assert.deepEqual(await ask(env, { model: 'new', cacheRetention: '24h' }), [{ done: 'ok' }]);
+    assert.deepEqual(requests.map(r => [r.model, r.prompt_cache_retention]), [
+      ['old', '24h'], ['old', undefined], ['old', undefined], ['new', '24h'],
+    ]);
   });
 });
 

@@ -35,7 +35,6 @@ function restoreActions(size: Size, toFrame: (point: Point) => Point, split?: nu
       return {zoom: [...toFrame([l,t]), x+1, y+1]};
     }
     return Object.fromEntries(Object.entries(raw).map(([k,v]) => {
-      // Marks are drawn on the window, not on the enlarged image.
       if (['circle','box','arrow'].includes(k) && Array.isArray(v) && v.length === 4 && v.every(Number.isFinite)) {
         return [k,[...toFrame([v[0],v[1]]),...toFrame([v[2],v[3]])]];
       }

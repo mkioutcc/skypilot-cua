@@ -2,7 +2,7 @@ import { shell as system } from 'electron';
 import { setTimeout as delay } from 'node:timers/promises';
 import { historyBudgets } from '../history.js';
 import { ConversationLedger } from '../ledger.js';
-import { AgentError, StepError, type App, type Mark } from '../contract.js';
+import { AgentError, StepError, type App, type Mark, type Rect } from '../contract.js';
 import { reserveInput, type Delegated } from '../control.js';
 import { Driver, type WindowInfo } from '../cua.js';
 import { DesktopWorld, requestedScreen, screenFor, type Body, type Shell } from '../desktop.js';
@@ -29,7 +29,6 @@ type Request = Limits & { backgroundOnly?: boolean; goal: string; apps?: App[]; 
 
 const noise = /^(嗯+|啊+|呃+|喔+|哦+|欸+|誒+|um+|uh+|hm+|ah+|oh+)[。.!！]?$/iu;
 
-/** 'single' isolates requests from each other. Within one, the standard cap applies. */
 const budgetFor = (budget: ContextBudget) => historyBudgets[budget === 'single' ? 'standard' : budget];
 
 /** Open-mic previews can only prepare a named app. Wait through incomplete
@@ -71,8 +70,6 @@ export class Conductor {
   private location?: { screen: string; app?: string };
   nextForeground?: boolean;
   private halo?: NodeJS.Timeout;
-  /** The model already put its words on the screen, so its final answer would only repeat them. */
-  private notedOnScreen = false;
 
   constructor(private readonly setup: Setup) {
     this.ledger = this.newLedger();
@@ -157,7 +154,7 @@ export class Conductor {
           if (problem) throw new AgentError(problem);
         } else await system.openExternal(target);
       },
-      shield: work => this.setup.bar.shield(async () => {
+      shield: work => this.setup.bar.shield(() => this.setup.overlay.shield(async () => {
         if (this.ours(foreground())) {
           this.returnFocus();
           await delay(40);
@@ -170,7 +167,7 @@ export class Conductor {
           clearInterval(follow);
           this.halo = setTimeout(() => this.setup.overlay.agent(), 700);
         }
-      }),
+      })),
     };
   }
 
@@ -204,16 +201,15 @@ export class Conductor {
   proceed() { this.lease?.resume(); }
 
   private reply(text: string, tone: ReplyTone) {
-    const { bar, overlay } = this.setup;
-    overlay.reply(text, tone, bar.display, bar.corner);
+    this.setup.overlay.reply(text, tone);
   }
 
-  /** Where the image of a background window is on the desktop. */
-  private windowArea(frame: Frame) {
+  private areaOf(frame: Frame): Rect | undefined {
+    if (frame.screen) return frame.screen;
     const target = this.target;
-    if (frame.screen || !target || !belongsTo(target.window_id, target.pid) || !windowVisible(target.window_id)) return;
-    // Window images leave out the invisible resize border that windowRect includes.
-    return captureRect(target.window_id) ?? windowRect(target.window_id);
+    if (!target || !belongsTo(target.window_id, target.pid) || !windowVisible(target.window_id)) return;
+    const rect = captureRect(target.window_id) ?? windowRect(target.window_id);
+    return rect && rect.width > 0 && rect.height > 0 ? rect : undefined;
   }
 
   private stage(conversation: string): Stage {
@@ -249,16 +245,10 @@ export class Conductor {
       },
       show: (step, frame) => {
         if (conversation !== this.conversation) return;
-        if (step.kind === 'say') {
-          overlay.reply(step.text, 'reply', frame.screen ?? this.windowArea(frame) ?? bar.display, bar.corner);
-        } else if (step.kind === 'clear') {
-          overlay.erase();
-          this.notedOnScreen = false;
-        } else if (step.kind === 'style') this.setup.restyle(step);
-        else {
-          overlay.draw(step satisfies Mark, frame, this.windowArea(frame), bar.corner);
-          if (step.kind === 'note') this.notedOnScreen = true;
-        }
+        if (step.kind === 'say') overlay.reply(step.text, 'reply', this.areaOf(frame));
+        else if (step.kind === 'clear') overlay.erase();
+        else if (step.kind === 'style') this.setup.restyle(step);
+        else overlay.draw(step satisfies Mark, frame, this.areaOf(frame));
       },
       review: async (text, signal) => {
         const ms = 4000;
@@ -331,7 +321,6 @@ export class Conductor {
     const requested = named ?? [];
     const first = requestedDisplay ?? (initial && screenFor(displays, windowRect(initial.window_id)));
     if (first) displays.sort((a, b) => Number(b === first) - Number(a === first));
-    // What someone asks to be shown can be anywhere, not only in the window they used last.
     if (initial && /圈出|標註|標示|指出|在哪裡|在哪裏|怎么|怎麼|where is|show me|point (?:at|to)|highlight/i.test(goal)) {
       initial = undefined;
       reason = 'screen coordinates';
@@ -371,7 +360,6 @@ export class Conductor {
     const origin = this.lastUserWindow() && request.from === undefined ? this.userWindow : undefined;
     this.hand.pace = pace;
     this.task = request;
-    this.notedOnScreen = false;
     const lease = this.lease = new Lease(this.hand, desk, { attended: true, show: hold => this.show(hold),
       own: window => this.ours(window), user: () => this.lastUserWindow() });
     const session = new Session(
@@ -419,11 +407,11 @@ export class Conductor {
   }
 
   private report(result: Result) {
-    // A request sent while this one finished has already cleared the screen for its own replies.
-    if (this.session) return;
-    const { text } = this.setup;
+    const supersededByNewRequest = Boolean(this.session);
+    if (supersededByNewRequest) return;
+    const { overlay, text } = this.setup;
     switch (result.kind) {
-      case 'done': if (result.answer && !this.notedOnScreen) this.reply(result.answer, 'answer'); break;
+      case 'done': if (result.answer && !overlay.hasNotes) this.reply(result.answer, 'answer'); break;
       case 'planned': this.reply(text.finished, 'answer'); break;
       case 'blocked': this.reply(explain(text, result.reason), 'question'); break;
       case 'stopped': this.reply(text.stopped, 'notice'); break;

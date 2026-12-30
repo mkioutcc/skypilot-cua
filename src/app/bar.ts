@@ -1,5 +1,5 @@
 import { find } from './bridge.js';
-import type { Look, Microphone, Mood, ToBar } from './messages.js';
+import type { Microphone, Mood, ToBar } from './messages.js';
 import type { CapturePacket } from './worklet.js';
 import { fill, texts } from './text.js';
 
@@ -30,7 +30,6 @@ let pushToTalk = '';
 let openMic = false;
 let sound: Awaited<ReturnType<typeof listen>>;
 let opening: ReturnType<typeof listen> | undefined;
-/** Shown in the empty field while the microphone gets ready. */
 let micNote = '';
 let generation = 0;
 let autoHide = true;
@@ -91,8 +90,8 @@ function showMode() {
   label(mode, busy ? use : foreground ? text.toBack : text.toFront);
 }
 
-// Leave short waits alone. The clock sits outside the live region so a screen
-// reader does not announce each second.
+// The clock sits outside the live region so a screen reader does not announce each second.
+const modelWaitRevealMs = 6000;
 function modelWait(waiting: boolean) {
   if (!waiting) {
     clearTimeout(modelTimer);
@@ -108,7 +107,7 @@ function modelWait(waiting: boolean) {
     clock.hidden = false;
     modelTimer = setTimeout(tick, 1000);
   };
-  modelTimer = setTimeout(tick, 6000);
+  modelTimer = setTimeout(tick, modelWaitRevealMs);
 }
 
 function pttStatus() {
@@ -122,7 +121,6 @@ function showMood() {
   const status = find('mood', HTMLElement);
   const message = pttStatus() || micNote || (busy ? `${origin}${text[mood]}` : sound ? text.listening : '');
   if (status.textContent !== message) status.textContent = message;
-  // The field has space for a few words only.
   const working = (caller && caller.length <= 8 ? caller + ' · ' : '') + (text[mood].split(/[，.]/)[0] ?? '');
   input.placeholder = pttStatus() || micNote || (busy ? working : sound ? text.listening : text.idle);
   showMode();
@@ -137,17 +135,11 @@ function arm() {
   label(go, !written && busy ? text.stop : text.send);
 }
 
-function paint(look: Look) {
-  document.documentElement.style.setProperty('--note', look.background === '#17181c' ? 'transparent' : look.background);
-  document.documentElement.style.setProperty('--note-text', look.text);
-}
-
 function hello(message: Extract<ToBar, { type: 'hello' }>) {
   text = texts(message.locale);
   document.documentElement.lang = message.locale;
   microphone = message.microphone;
   pushToTalk = message.pushToTalk;
-  paint(message.look);
   find('input-label', HTMLElement).textContent = text.placeholder;
   autoHide = message.autoHide;
   defaultForeground = !message.background;
@@ -317,7 +309,6 @@ sky.on((message: ToBar) => {
     case 'review': return showReview(message.text, message.ms);
     case 'reviewed': return open('review', false);
     case 'marks': clear.hidden = message.count === 0; return;
-    case 'look': return paint(message.look);
     case 'toggle-mic': micButton.click(); return;
     case 'hidden':
       clearTimeout(idle);
@@ -409,11 +400,10 @@ review.addEventListener('keydown', event => { if (event.key === 'Escape') sky.se
 
 const items = () => [...orbMenu.querySelectorAll('button')].filter(item => !item.hidden);
 
-/** Keyboard users go straight to the first item. A click leaves the focus on the button. */
-function showMenu(enter: boolean) {
+function showMenu(focusFirstItem: boolean) {
   orb.focus();
   if (!menuOpen()) orbMenu.togglePopover({ source: orb, force: true });
-  if (enter) items()[0]?.focus();
+  if (focusFirstItem) items()[0]?.focus();
 }
 
 orbMenu.addEventListener('toggle', event => {
@@ -462,7 +452,6 @@ orb.addEventListener('keydown', event => {
   sky.send({ type: 'dock', corner: card.dataset.corner === 'center' || card.dataset.corner === side ? side : 'center' });
 });
 
-// An empty field can be a handle. Don't focus it until a click is distinct from a drag.
 let grip: { start: PointerEvent; moving: boolean } | undefined;
 capsule.addEventListener('pointerdown', event => {
   const target = event.target;
@@ -496,20 +485,19 @@ function release(event: PointerEvent) {
     sky.send({ type: 'dock' });
   } else if (event.type === 'pointerup' && start.target === input) input.focus();
   activity();
-  pass(!solid(document.elementFromPoint(event.clientX, event.clientY)));
+  pass(!capturesPointer(document.elementFromPoint(event.clientX, event.clientY)));
 }
 addEventListener('pointerup', release);
 addEventListener('pointercancel', release);
 capsule.addEventListener('lostpointercapture', release);
 
-/** Everything around the visible parts belongs to the apps below. */
-const solid = (target: EventTarget | null) => target instanceof Element && Boolean(target.closest('#capsule, #orb-menu:popover-open, .float-strip.open'));
+const capturesPointer = (target: EventTarget | null) => target instanceof Element && Boolean(target.closest('#capsule, #orb-menu:popover-open, .float-strip.open'));
 let through = true;
 const pass = (next: boolean) => {
   if (next === through || grip) return;
   through = next;
   sky.send({ type: 'through', through });
 };
-addEventListener('mousemove', event => pass(!solid(event.target)));
+addEventListener('mousemove', event => pass(!capturesPointer(event.target)));
 document.addEventListener('mouseleave', () => pass(true));
 sky.send({ type: 'ready' });

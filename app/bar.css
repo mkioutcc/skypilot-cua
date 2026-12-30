@@ -1,6 +1,6 @@
 :root {
   --ink: #f4f8ff; --soft: #b4c4d9; --muted: #9babbe; --sky: #9bddff; --mint: #80eedb; --amber: #ffce87; --coral: #ffb2aa;
-  --note: transparent; --note-text: var(--ink); --level: 0; --ease: cubic-bezier(.2,.8,.22,1);
+  --level: 0; --ease: cubic-bezier(.2,.8,.22,1);
   --surface: linear-gradient(125deg,#182333fc,#111a28fc 48%,#101623fc);
   --edge: 0 8px 16px -6px #01061280, 0 2px 5px #030a142e, inset 0 0 0 1px #aedaff36, inset 0 1px #ffffff21;
   font: 14px/1.5 "Segoe UI Variable Text", "Segoe UI", "Noto Sans TC", "Microsoft JhengHei UI", sans-serif;
@@ -16,7 +16,6 @@ button:focus-visible { outline: 2px solid var(--sky); outline-offset: 1px; }
 button:not(:disabled):active { scale: .94; }
 svg:not(.wing) { flex: none; inline-size: 18px; block-size: 18px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
 
-/* The window is larger than what is visible. Only the capsule and what floats below it can be clicked. */
 main {
   --accent: var(--mint);
   inline-size: 100%; max-block-size: 100%; padding: 12px 20px 16px;
@@ -31,7 +30,6 @@ main {
 }
 form { display: contents; }
 
-/* Its size never depends on language, state or content. */
 #capsule {
   flex: none; inline-size: 368px; block-size: 44px; padding: 5px 6px; border-radius: 999px;
   display: grid; grid-template-columns: 34px minmax(0, 1fr) 32px 32px 32px; gap: 4px; align-items: center;

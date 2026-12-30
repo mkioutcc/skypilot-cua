@@ -1,4 +1,4 @@
-import { app, BrowserWindow, clipboard, globalShortcut, ipcMain, Menu, nativeImage, powerMonitor, safeStorage, session, shell, Tray } from 'electron';
+import { app, BrowserWindow, clipboard, globalShortcut, ipcMain, Menu, nativeImage, powerMonitor, safeStorage, screen, session, shell, Tray } from 'electron';
 import { appendFileSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -77,32 +77,34 @@ async function begin(background: boolean) {
   };
   const model = () => desktopModel(preferences, text.noModel);
 
-  const overlay = new Overlay(preferences.note, locale, count => bar.send({ type: 'marks', count }), () => bar.raise());
   const bar = new Bar(preferences.corner, corner => update({ corner }));
+  const overlay = new Overlay(
+    preferences.note, locale,
+    () => ({ display: bar.display ?? screen.getDisplayNearestPoint(screen.getCursorScreenPoint()), corner: bar.corner }),
+    count => bar.send({ type: 'marks', count }), () => bar.raiseAboveReplies(),
+  );
   const conductor = new Conductor({
     bar, overlay, text, model, preferences: () => preferences,
     cancelPtt: () => voice.cancelPtt(),
     restyle: look => {
       update({ note: { background: look.background ?? preferences.note.background, text: look.text ?? preferences.note.text } });
       overlay.style(preferences.note);
-      bar.send({ type: 'look', look: preferences.note });
     },
   });
   const voice: Voice = new Voice(/^zh-(tw|hk|mo|hant)/i.test(locale), {
     state: mic => {
       bar.send({ type: 'mic', mic, open: voice.open });
-      if (mic.state === 'failed') overlay.reply(text[mic.reason], 'problem', bar.display, bar.corner);
+      if (mic.state === 'failed') overlay.reply(text[mic.reason], 'problem');
     },
     words: (words, final, mode) => conductor.hear(words, final, mode),
   });
 
-  /** Wait until the user calls the bar. Signing in to Windows must not fill the screen. */
-  const greetings: [string, ReplyTone][] = [];
+  const pendingOnFirstShow: [string, ReplyTone][] = [];
   const show = (force = false) => {
     conductor.captureOrigin();
     if (preferences.hidden) update({ hidden: false });
     bar.show(true, force);
-    if (bar.visible) for (const [words, tone] of greetings.splice(0)) overlay.reply(words, tone, bar.display, bar.corner);
+    if (bar.visible) for (const [words, tone] of pendingOnFirstShow.splice(0)) overlay.reply(words, tone);
   };
   /** Gives the keyboard back to the app the user came from. Work and microphone go on. */
   const leave = () => {
@@ -235,7 +237,7 @@ async function begin(background: boolean) {
     }
   };
 
-  const hello = () => bar.send({ type: 'hello', locale, shortcut: preferences.shortcut, pushToTalk: preferences.pushToTalk, look: preferences.note, microphone: preferences.microphone, autoHide: preferences.autoHide, background: preferences.background });
+  const hello = () => bar.send({ type: 'hello', locale, pushToTalk: preferences.pushToTalk, microphone: preferences.microphone, autoHide: preferences.autoHide, background: preferences.background });
 
   ipcMain.on('sky', (event, raw: unknown) => {
     if (event.sender === bar.window.webContents) {
@@ -331,8 +333,8 @@ async function begin(background: boolean) {
   app.on('window-all-closed', () => {});
 
   hello();
-  if (!preferences.welcomed) greetings.push([fill(text.welcome, { shortcut: preferences.shortcut }), 'reply']);
-  for (const shortcut of bindShortcuts(preferences)) greetings.push([fill(text.shortcutTaken, { shortcut }), 'problem']);
+  if (!preferences.welcomed) pendingOnFirstShow.push([fill(text.welcome, { shortcut: preferences.shortcut }), 'reply']);
+  for (const shortcut of bindShortcuts(preferences)) pendingOnFirstShow.push([fill(text.shortcutTaken, { shortcut }), 'problem']);
   // Lets people start the app like any other, without a terminal.
   const link = join(app.getPath('appData'), 'Microsoft/Windows/Start Menu/Programs/SkyPilot.lnk');
   if (!process.env.SKYPILOT_HOME) shell.writeShortcutLink(link, 'create', { target: process.execPath, args: `"${main}"`, icon: asset('icon.ico'), iconIndex: 0, appUserModelId: 'cc.mkiout.skypilot', description: 'SkyPilot' });

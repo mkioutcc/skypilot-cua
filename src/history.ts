@@ -1,8 +1,9 @@
 import type { Message } from './model.js';
-import type { ContextBudget } from './preferences.js';
 
+export const historyBudgetNames = ['compact', 'standard', 'extended'] as const;
+export type HistoryBudgetName = (typeof historyBudgetNames)[number];
 export type HistoryBudget = { maxMessages: number; maxBytes: number; keepMessages: number; keepBytes: number };
-export const historyBudgets: Record<Exclude<ContextBudget, 'single'>, HistoryBudget> = {
+export const historyBudgets: Record<HistoryBudgetName, HistoryBudget> = {
   compact: { maxMessages: 20, maxBytes: 24 * 1024, keepMessages: 8, keepBytes: 12 * 1024 },
   standard: { maxMessages: 40, maxBytes: 48 * 1024, keepMessages: 16, keepBytes: 24 * 1024 },
   extended: { maxMessages: 80, maxBytes: 96 * 1024, keepMessages: 32, keepBytes: 48 * 1024 },

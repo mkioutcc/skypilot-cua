@@ -10,7 +10,6 @@ import { AgentError, groupKeys, StepError } from './contract.js';
 export type Message = { role: 'user' | 'assistant'; text: string };
 export type Request = { instructions: string; talk: Message[]; image?: { data: string; mimeType: string }; cacheKey?: string;
   onStream?: (event: StreamEvent) => void; onUsage?: (usage: TokenUsage) => void };
-/** As counted by the service. Absent when it did not say. */
 export type TokenUsage = { inputTokens?: number; cachedTokens?: number; outputTokens?: number };
 export type RelayConfig = ModelConfig & { transport?: Preferences['transport']; cacheRetention?: CacheRetention };
 
@@ -18,7 +17,7 @@ export type RelayConfig = ModelConfig & { transport?: Preferences['transport']; 
 export class SteeredInterruptedError extends Error {}
 
 type CapabilityState = 'unknown' | 'supported' | 'unsupported';
-type EndpointCapabilities = { promptCacheKey: CapabilityState; promptCacheRetention: CapabilityState; websocket: CapabilityState; steer: Map<string, CapabilityState> };
+type EndpointCapabilities = { promptCacheKey: CapabilityState; promptCacheRetention: Map<string, CapabilityState>; websocket: CapabilityState; steer: Map<string, CapabilityState> };
 const endpoints = new Map<string, EndpointCapabilities>();
 
 export function resetEndpointCapabilities() { endpoints.clear(); }
@@ -28,7 +27,7 @@ export function endpointCapabilities(url: string): EndpointCapabilities {
   const key = origin + pathname;
   let caps = endpoints.get(key);
   if (!caps) {
-    caps = { promptCacheKey: 'unknown', promptCacheRetention: 'unknown', websocket: 'unknown', steer: new Map() };
+    caps = { promptCacheKey: 'unknown', promptCacheRetention: new Map(), websocket: 'unknown', steer: new Map() };
     endpoints.set(key, caps);
   }
   return caps;
@@ -245,7 +244,7 @@ async function open(config: RelayConfig, request: Request, signal: AbortSignal, 
   onRequest?: () => void): Promise<Response> {
   const caps = endpointCapabilities(config.url);
   const cacheKey = chatEndpoint(config.url) || caps.promptCacheKey === 'unsupported' ? undefined : request.cacheKey;
-  const retention = chatEndpoint(config.url) || caps.promptCacheRetention === 'unsupported' || config.cacheRetention !== '24h' ? undefined : config.cacheRetention;
+  const retention = chatEndpoint(config.url) || caps.promptCacheRetention.get(config.model) === 'unsupported' || config.cacheRetention !== '24h' ? undefined : config.cacheRetention;
   const payload = payloadFor(config, request, cacheKey, retention);
   let response: Response;
   try {
@@ -265,7 +264,7 @@ async function open(config: RelayConfig, request: Request, signal: AbortSignal, 
   }
   if (response.ok && response.body) {
     if (cacheKey) caps.promptCacheKey = 'supported';
-    if (retention) caps.promptCacheRetention = 'supported';
+    if (retention) caps.promptCacheRetention.set(config.model, 'supported');
     return response;
   }
   if (response.status === 401 || response.status === 403) {
@@ -274,11 +273,10 @@ async function open(config: RelayConfig, request: Request, signal: AbortSignal, 
   }
   const body = await response.text().catch(() => '');
   // Only retry a rejected request, never a partially consumed stream.
-  // Each retry drops one option for good, so there are at most two.
   if (response.status === 400 || response.status === 422) {
     const unknownParam = /(?:unknown|unrecogni[sz]ed|extra|unsupported)[\s_-]+(?:request[\s_-]+)?(?:param(?:eter)?s?|fields?|inputs?|forbidden)\b/i.test(body);
     if (retention && (/prompt_cache_retention/i.test(body) || (unknownParam && !/prompt_cache_key/i.test(body)))) {
-      caps.promptCacheRetention = 'unsupported';
+      caps.promptCacheRetention.set(config.model, 'unsupported');
       return open({ ...config, cacheRetention: undefined }, request, signal, undefined, onRequest);
     }
     if (cacheKey && (/prompt_cache_key/i.test(body) || unknownParam)) {

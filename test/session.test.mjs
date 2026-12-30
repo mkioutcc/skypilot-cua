@@ -179,8 +179,12 @@ test('token counts add up over a task and appear per turn in the log', async () 
   const counts = ({ inputTokens, cachedTokens, outputTokens }) => [inputTokens, cachedTokens, outputTokens];
   assert.deepEqual(counts(result.metrics), [2500, 1000, 20]);
   assert.deepEqual(traced.filter(([event]) => event === 'turn').map(([, detail]) => counts(detail)),
-    [[1000, undefined, 10], [1500, 1000, 10], [undefined, undefined, undefined]]);
+    [[1000, 0, 10], [1500, 1000, 10], [undefined, undefined, undefined]]);
   assert.deepEqual(counts(traced.find(([event]) => event === 'end')[1]), [2500, 1000, 20]);
+
+  const missed = [];
+  await play([used(verified, 800, 0)], new Fake(), { options: { trace: (event, detail) => missed.push([event, detail]) } });
+  assert.deepEqual(counts(missed.find(([event]) => event === 'end')[1]), [800, 0, 10]);
 });
 
 function visualWindow() {

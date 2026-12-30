@@ -54,7 +54,6 @@ async function inspector(port) {
     await writeFile(join(folder, file), Buffer.from(shot.data, 'base64'));
   };
   const escapePicker = () => command('settings', 'Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
-  /** Every reply and label on the screen, in the order it appeared. */
   const cards = async () => (await evaluate('overlay', "[...document.querySelectorAll('.mark:not(.gone) .card-body')].map(e => e.textContent)")).flat();
   const answered = (words, ms) => until(async () => (await cards()).some(card => card.includes(words)), 'the reply ' + words, ms);
   return { capture, evaluate, mouse, escapePicker, cards, answered, bar: async expression => (await evaluate('bar', expression))[0] };
@@ -849,7 +848,6 @@ test('agent notes stay side by side after standby, copy, close one by one, and g
     await until(async () => !ownWindow(env.pid)?.visible, 'idle standby', 15000);
     assert.equal((await cards()).length, 3, 'Standby hides the bar, not the replies.');
 
-    // Whoever sits at this computer gets their clipboard back. Pictures and files cannot be restored from here.
     const shell = script => execFileSync('powershell', ['-NoProfile', '-STA', '-Command', '[Console]::OutputEncoding=[Text.Encoding]::UTF8; Add-Type -AssemblyName System.Windows.Forms; ' + script], { encoding: 'utf8', windowsHide: true });
     const kind = shell("try { $d=[Windows.Forms.Clipboard]::GetDataObject() } catch { 'locked'; exit } if (!$d -or !$d.GetFormats().Count) {'empty'} elseif ($d.GetDataPresent('UnicodeText')) {'text'} else {'other'}").trim();
     if (kind === 'other' || kind === 'locked') t.diagnostic('Clipboard check skipped: ' + (kind === 'locked' ? 'Windows denies access, as it does on the lock screen.' : 'it holds something other than text.'));
@@ -883,7 +881,6 @@ for (const mode of ['', 'wide']) test(`marks and notes land on a background wind
     let expected;
     await withApp((res, _n, data) => {
       const [, x, y] = /Button (\d+),(\d+) "MINT"/.exec(told(data)).map(Number);
-      // The overview may be a smaller panel of the attached image.
       const [, width, height] = (/Left (\d+)×(\d+): overview/.exec(told(data)) ?? /(\d+)×(\d+)/.exec(told(data))).map(Number);
       const area = captureRect(find(pid));
       expected = [area.x + x * area.width / width, area.y + y * area.height / height];
@@ -900,6 +897,53 @@ for (const mode of ['', 'wide']) test(`marks and notes land on a background wind
       assert.ok(!events.includes('activated'));
     });
   }, mode);
+});
+
+test('closing a mid-task note lets the final answer appear on the screen', options, async () => {
+  const finish = Promise.withResolvers();
+  await withApp(async (res, n, data) => {
+    if (n === 1) {
+      const [, width, height] = /(\d+)×(\d+)/.exec(told(data)).map(Number);
+      return stream(res, [{ note: '先看這張中途中斷的註記', at: [Math.round(width * .2), Math.round(height * .3)] }]);
+    }
+    await finish.promise;
+    return stream(res, [{ done: '這是最後的結論。' }]);
+  }, async ({ env, bar, evaluate, cards, answered }) => {
+    await invoke(['app'], env);
+    await bar(submit('邊看邊記'));
+    await until(async () => (await cards()).includes('先看這張中途中斷的註記'), 'the mid-task note');
+    await evaluate('overlay', "document.querySelector('.mark .close')?.click()");
+    await until(async () => !(await cards()).length, 'the user to close the note');
+    finish.resolve();
+    await answered('這是最後的結論。');
+    assert.deepEqual(await cards(), ['這是最後的結論。']);
+  }, { settings: { welcomed: true } });
+});
+
+test('a reply card over a target does not block foreground clicks', options, async () => {
+  await keepingFocus(async () => withPanel(async ({ events, mint }) => {
+    const noted = Promise.withResolvers();
+    await withApp(async (res, n) => {
+      if (n === 1) return stream(res, [{ key: 'ctrl+shift+f8' }]);
+      if (n === 2) return stream(res, [{ note: '這張卡片直接蓋在目標按鈕上方，不應該擋住前景點擊。', at: [Math.max(10, mint - 60), 130] }]);
+      if (n === 3) {
+        await noted.promise;
+        return stream(res, [nextStep({ mint, events }, { done: '已點擊 MINT', proof: 'MINT' })]);
+      }
+      return stream(res, [{ done: '已點擊 MINT', proof: 'MINT' }]);
+    }, async ({ env, cards }) => {
+      await withMcp([], env, async (_client, call) => {
+        const pending = call('desktop_run', { goal: 'Use the shortcut, leave a note over MINT, then click MINT', apps: [{ app: 'SkyPilotFixture' }] });
+        await until(async () => (await cards()).length === 1, 'the note over MINT');
+        await delay(300);
+        noted.resolve();
+        const result = (await pending).structuredContent;
+        assert.equal(result.kind, 'done', JSON.stringify(result));
+        assert.equal(events.filter(e => e.startsWith('click MINT')).length, 1, JSON.stringify(events));
+        assert.equal((await cards()).length, 1, 'The reply card stays intact and is not clicked.');
+      });
+    });
+  }));
 });
 
 test('the capsule never changes size, and takes corrections while it works', options, async () => {
@@ -929,7 +973,7 @@ test('the capsule never changes size, and takes corrections while it works', opt
     assert.equal(await bar("(() => { const i = document.getElementById('input'); return i.checkVisibility() && !i.disabled && !i.readOnly && document.querySelector('#go .halt').checkVisibility(); })()"), true);
     await until(() => bar("!document.getElementById('model-elapsed').hidden"), 'the wait clock');
     await same('waiting for the model');
-    // The real hold needs an unlocked desktop. The foreground tests cover it, this one checks the layout.
+    // The real hold needs an unlocked desktop.
     await bar("(() => { const hold = document.getElementById('hold'); hold.dataset.hold = 'taken'; document.getElementById('hold-text').textContent = '你正在使用電腦，SkyPilot 已暫停'; const go = document.getElementById('hold-go'); go.textContent = '繼續'; go.hidden = false; hold.classList.add('open'); })()");
     await same('hold');
     assert.equal(await bar("document.getElementById('hold').getBoundingClientRect().top >= document.getElementById('capsule').getBoundingClientRect().bottom"), true);

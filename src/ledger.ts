@@ -54,7 +54,6 @@ export class ConversationLedger implements LedgerSnapshot {
     this.published = turns.length;
   }
 
-  /** Applies from the next recorded turn. */
   setBudget(budget: HistoryBudget) { this.budget = budget; }
 
   reset() {

@@ -1,4 +1,5 @@
 import { efforts } from '../effort.js';
+import { historyBudgetNames, historyBudgets } from '../history.js';
 import type { ContextBudget, Preferences } from '../preferences.js';
 import { find } from './bridge.js';
 import type { SettingsState, ToMain } from './messages.js';
@@ -9,7 +10,7 @@ const zh = {
   offHint: '開啟後才會學習和重用路徑與操作方式。關閉後保留既有記錄。', uses: '路徑重用次數', paths: '已記住的路徑', savedMethods: '已記住的操作方式',
   model: '模型', modelName: '模型名稱', baseUrl: 'API 網址', key: 'API 金鑰', keySaved: '已加密儲存。留空表示不變更。', keyInherit: '留空則使用 Windows 環境變數。金鑰只會加密存在這台電腦。',
   inherited: '環境變數提供的預設值：{name}（{host}）', none: '尚未設定模型。', save: '儲存', forget: '移除金鑰', test: '儲存並測試連線', testing: '測試中…', works: '連線正常，回應 {detail}',
-  contextBudget: '上下文壓縮門檻', single: '單次獨立（每次不沿用舊對話）', compact: '精簡（24 KB / 20 則）', standard: '標準（48 KB / 40 則）', extended: '長記憶（96 KB / 80 則）',
+  contextBudget: '上下文壓縮門檻', single: '單次獨立（每次不沿用舊對話）', compact: '精簡（{kb} KB / {messages} 則）', standard: '標準（{kb} KB / {messages} 則）', extended: '長記憶（{kb} KB / {messages} 則）',
   contextNote: '對話超過門檻時，較早的內容會在這台電腦上整理成摘要。門檻越高，記得的細節越多，每次送出的內容也越多。',
   cacheRetention: '快取保留', extended24h: '長效 24 小時',
   cacheNote: '長效會送出 prompt_cache_retention = "24h"，讓服務保留重複內容較久。透過 HTTP 連線時，服務若拒絕會自動略過。',
@@ -41,7 +42,7 @@ const en: typeof zh = {
   offHint: 'Turn this on to learn and reuse routes and methods. Turning it off keeps existing records.', uses: 'Route reuses', paths: 'Saved routes', savedMethods: 'Saved methods',
   model: 'Model', modelName: 'Model name', baseUrl: 'API address', key: 'API key', keySaved: 'Stored encrypted. Leave empty to keep it.', keyInherit: 'Leave empty to use the Windows environment variables. The key is only stored encrypted on this computer.',
   inherited: 'Environment defaults: {name} ({host})', none: 'No model is set up yet.', save: 'Save', forget: 'Remove key', test: 'Save and test', testing: 'Testing…', works: 'Connected in {detail}',
-  contextBudget: 'Context compaction threshold', single: 'Single task (no cross-task memory)', compact: 'Compact (24 KB / 20 messages)', standard: 'Standard (48 KB / 40 messages)', extended: 'Extended (96 KB / 80 messages)',
+  contextBudget: 'Context compaction threshold', single: 'Single task (no cross-task memory)', compact: 'Compact ({kb} KB / {messages} messages)', standard: 'Standard ({kb} KB / {messages} messages)', extended: 'Extended ({kb} KB / {messages} messages)',
   contextNote: 'Past this threshold, older turns are summarized on this computer. A higher threshold keeps more detail but sends more with each request.',
   cacheRetention: 'Prompt cache retention', extended24h: 'Extended 24h',
   cacheNote: 'Extended sends prompt_cache_retention = "24h" so the service keeps repeated content longer. Over HTTP it is dropped automatically if the service rejects it.',
@@ -168,7 +169,13 @@ function modelSection() {
   const speed = speedSettings(isChat);
   const transport = choices<Preferences['transport']>(t.transport, 'transport',
     [['auto', t.auto], ['http', t.http], ['websocket', t.websocket]], state.transport, value => void save({ transport: value }));
-  const budgets: [ContextBudget, string][] = [['single', t.single], ['compact', t.compact], ['standard', t.standard], ['extended', t.extended]];
+  const budgets: [ContextBudget, string][] = [
+    ['single', t.single],
+    ...historyBudgetNames.map((name): [ContextBudget, string] => [name, fill(t[name], {
+      kb: String(historyBudgets[name].maxBytes / 1024),
+      messages: String(historyBudgets[name].maxMessages),
+    })]),
+  ];
   const budget = el('select', { id: 'context-budget', name: 'contextBudget', 'aria-describedby': 'context-budget-note' },
     ...budgets.map(([value, label]) => el('option', { value }, label)));
   budget.value = state.contextBudget;

@@ -4,7 +4,6 @@ import type { Preferences } from '../preferences.js';
 import type { Phase } from '../world.js';
 
 export type Look = { background: string; text: string };
-export type BarMode = 'visible' | 'hidden';
 export type Mood = Exclude<Phase, 'starting' | 'closing'> | 'idle' | 'preparing' | 'typing' | 'pointing' | 'waiting' | 'taken';
 export type VoiceMode = 'open' | 'ptt';
 export type Microphone =
@@ -17,7 +16,7 @@ export type Microphone =
 
 export type ToBar =
   | { type: 'activity'; name: string; returned?: boolean; ms?: number }
-  | { type: 'hello'; locale: string; shortcut: string; pushToTalk: string; look: Look; microphone: string; autoHide: boolean; background: boolean }
+  | { type: 'hello'; locale: string; pushToTalk: string; microphone: string; autoHide: boolean; background: boolean }
   | { type: 'mood'; mood: Mood; busy: boolean; task?: string; from?: string; foreground?: boolean; location?: { screen: string; app?: string } }
   /** Who has the mouse and keyboard, while a task needs the real ones. */
   | { type: 'hold'; hold?: Hold }
@@ -26,7 +25,6 @@ export type ToBar =
   | { type: 'words'; text: string; final: boolean }
   | { type: 'mic'; mic: Microphone; open: boolean }
   | { type: 'marks'; count: number }
-  | { type: 'look'; look: Look }
   | { type: 'shown'; focus: boolean; corner: Preferences['corner']; generation: number }
   | { type: 'hidden'; suspended: boolean }
   | { type: 'reset' }
@@ -56,11 +54,11 @@ export type Drawn =
   | { kind: 'sketch'; path: Point[]; label: string }
   | { kind: 'note'; at?: Point; label: string; tone?: ReplyTone };
 export type ToOverlay =
-  /** A note without a place goes below the bar, on the side the bar is docked to. */
-  | { type: 'draw'; id: number; mark: Drawn; anchor?: { corner: Preferences['corner']; top: number } }
+  | { type: 'draw'; id: number; mark: Drawn; anchor: { corner: Preferences['corner']; top: number } }
   | { type: 'erase'; id?: number }
   | { type: 'look'; look: Look; locale: string }
-  | { type: 'agent'; at?: Point };
+  | { type: 'agent'; at?: Point }
+  | { type: 'release' };
 export type FromOverlay = { type: 'ready' } | { type: 'erase'; id: number } | { type: 'touch'; on: boolean } | { type: 'copy'; text: string };
 
 export type SettingsState = Omit<Preferences, 'model' | 'welcomed' | 'hidden'> & {

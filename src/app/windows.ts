@@ -4,7 +4,7 @@ import type { Mark, Point, Rect } from '../contract.js';
 import type { Frame } from '../view.js';
 import type { Preferences } from '../preferences.js';
 import { page, physicalArea } from './eye.js';
-import type { BarMode, Drawn, Look, ReplyTone, ToBar, ToOverlay } from './messages.js';
+import type { Drawn, Look, ReplyTone, ToBar, ToOverlay } from './messages.js';
 
 const webPreferences = { preload: fileURLToPath(new URL('preload.cjs', import.meta.url)), backgroundThrottling: false, sandbox: true };
 const quiet = { frame: false, transparent: true, resizable: false, maximizable: false, minimizable: false, fullscreenable: false, skipTaskbar: true, hasShadow: false, show: false, thickFrame: false } as const;
@@ -21,16 +21,16 @@ function private_(window: BrowserWindow) {
 export class Bar {
   readonly window: BrowserWindow;
   static readonly size = { width: 420, height: 340 };
+  static readonly clearance = 68;
   private shielded = 0;
   private through = true;
   generation = 0;
   private ready = false;
   private readonly queue: ToBar[] = [];
   corner: Preferences['corner'];
-  private mode: BarMode = 'hidden';
+  private shown = false;
   private suspended = false;
-  /** Settings hid the bar, so closing them brings it back. */
-  private restore = false;
+  private restoreAfterSettings = false;
 
   get isSuspended() { return this.suspended; }
 
@@ -62,18 +62,18 @@ export class Bar {
     if (open === this.suspended) return;
     this.suspended = open;
     if (open) {
-      if (this.mode !== 'hidden') {
-        this.restore = true;
+      if (this.shown) {
+        this.restoreAfterSettings = true;
         this.hideWindow();
       }
-    } else if (this.restore) this.show(false);
+    } else if (this.restoreAfterSettings) this.show(false);
   }
 
   show(focus: boolean, force = false) {
     if (this.suspended && !force) return;
     this.suspended = false;
-    this.restore = false;
-    this.mode = 'visible';
+    this.restoreAfterSettings = false;
+    this.shown = true;
     // Called by the user, it comes to the screen they are on.
     if (focus || !this.window.isVisible()) {
       const display = screen.getDisplayNearestPoint(screen.getCursorScreenPoint());
@@ -93,12 +93,12 @@ export class Bar {
   }
 
   hide() {
-    this.restore = false;
+    this.restoreAfterSettings = false;
     this.hideWindow();
   }
 
   private hideWindow() {
-    this.mode = 'hidden';
+    this.shown = false;
     this.generation++;
     this.through = true;
     this.window.setIgnoreMouseEvents(true);
@@ -110,13 +110,11 @@ export class Bar {
     return this.window.isVisible();
   }
 
-  /** Where the user sees the bar right now. */
   get display() {
     return this.visible ? screen.getDisplayMatching(this.window.getBounds()) : undefined;
   }
 
-  /** Its menu and prompts must stay clickable above any screen reply. */
-  raise() {
+  raiseAboveReplies() {
     if (this.visible) this.window.moveTop();
   }
 
@@ -153,21 +151,29 @@ export class Bar {
     this.corner = corner ?? (share < 0.34 ? 'left' : share > 0.66 ? 'right' : 'center');
     this.moved(this.corner);
     this.window.setBounds({ ...this.home(this.corner, display), ...Bar.size });
-    if (this.mode !== 'hidden') this.tell(false);
+    if (this.shown) this.tell(false);
   }
 }
 
 type Sheet = { window: BrowserWindow; ready: Promise<void>; display: Display; watched: boolean };
+type MarkRecord = { displayId: number; isNote: boolean; standalone?: { text: string; tone: ReplyTone } };
+type OverlayHome = () => { display: Display; corner: Preferences['corner'] };
 
-/** One transparent sheet per screen for pointers, drawings and replies. */
 export class Overlay {
   private readonly sheets = new Map<number, Sheet>();
-  private readonly marks = new Map<number, number>();
+  private readonly marks = new Map<number, MarkRecord>();
+  private shielded = 0;
   private next = 1;
 
-  constructor(private look: Look, private readonly locale: string, private readonly changed: (count: number) => void, private readonly opened: () => void) {
+  constructor(private look: Look, private readonly locale: string, private readonly home: OverlayHome,
+    private readonly changed: (count: number) => void, private readonly opened: () => void) {
     screen.on('display-removed', () => this.reset());
     screen.on('display-metrics-changed', (_event, _display, metrics) => { if (metrics.includes('bounds') || metrics.includes('scaleFactor')) this.reset(); });
+  }
+
+  get hasNotes() {
+    for (const mark of this.marks.values()) if (mark.isNote) return true;
+    return false;
   }
 
   private sheet(display: Display) {
@@ -190,11 +196,9 @@ export class Overlay {
     void ready.then(() => { if (!window.isDestroyed()) window.webContents.send('sky', message); }).catch(() => {});
   }
 
-  /** Window images need the area of that window. Without one, only the words can be shown. */
-  draw(mark: Mark, frame: Frame, windowArea?: Rect, corner: Preferences['corner'] = 'center') {
-    const area = frame.screen ?? (windowArea && windowArea.width > 0 && windowArea.height > 0 ? windowArea : undefined);
+  draw(mark: Mark, frame: Frame, area?: Rect) {
     if (!area) {
-      if (mark.label) this.reply(mark.label, mark.kind === 'note' ? 'note' : 'reply', undefined, corner);
+      if (mark.label) this.reply(mark.label, mark.kind === 'note' ? 'note' : 'reply', undefined, mark.kind === 'note');
       return;
     }
     const display = displayOf(area);
@@ -207,20 +211,20 @@ export class Overlay {
       : mark.kind === 'point' ? { ...mark, at: place(mark.at) }
       : mark.kind === 'note' ? { ...mark, at: mark.at && place(mark.at), tone: 'note' }
       : { ...mark, from: place(mark.from), to: place(mark.to) };
-    this.put(display, drawn, corner);
+    const standalone = mark.kind === 'note' ? { text: mark.label, tone: 'note' as const } : undefined;
+    this.put(display, drawn, this.home().corner, mark.kind === 'note', standalone);
   }
 
-  /** Words without a place of their own, below the bar on the screen the user looks at. */
-  reply(text: string, tone: ReplyTone = 'answer', where?: Display | Rect, corner: Preferences['corner'] = 'center') {
-    const display = !where ? screen.getDisplayNearestPoint(screen.getCursorScreenPoint())
-      : 'bounds' in where ? where : displayOf(where);
-    this.put(display, { kind: 'note', label: text, tone }, corner);
+  reply(text: string, tone: ReplyTone, area?: Rect, isNote = false) {
+    const { display: fallback, corner } = this.home();
+    const display = area ? displayOf(area) : fallback;
+    this.put(display, { kind: 'note', label: text, tone }, corner, isNote, { text, tone });
   }
 
-  private put(display: Display, mark: Drawn, corner: Preferences['corner']) {
+  private put(display: Display, mark: Drawn, corner: Preferences['corner'], isNote: boolean, standalone?: { text: string; tone: ReplyTone }) {
     const id = this.next++;
-    this.marks.set(id, display.id);
-    const top = display.workArea.y - display.bounds.y + 68;
+    this.marks.set(id, { displayId: display.id, isNote, standalone });
+    const top = display.workArea.y - display.bounds.y + Bar.clearance;
     this.send(this.sheet(display), { type: 'draw', id, mark, anchor: { corner, top } });
     this.watch();
   }
@@ -248,29 +252,49 @@ export class Overlay {
     for (const sheet of this.sheets.values()) this.send(sheet, { type: 'look', look, locale: this.locale });
   }
 
-  /** Follows the mouse only while there is a drawing the user could close. */
+  async shield<T>(work: () => Promise<T>) {
+    this.shielded++;
+    for (const sheet of this.sheets.values()) {
+      if (!sheet.window.isDestroyed()) sheet.window.setIgnoreMouseEvents(true, { forward: false });
+      this.send(sheet, { type: 'release' });
+    }
+    try {
+      return await work();
+    } finally {
+      this.shielded--;
+      if (!this.shielded) {
+        for (const { window, watched } of this.sheets.values()) {
+          if (!window.isDestroyed()) window.setIgnoreMouseEvents(true, { forward: watched });
+        }
+      }
+    }
+  }
+
   private watch() {
-    const used = new Set(this.marks.values());
+    const used = new Set(Array.from(this.marks.values(), mark => mark.displayId));
     for (const [id, sheet] of this.sheets) {
-      // A new card must not take the mouse from someone selecting text in another one.
-      if (sheet.watched === used.has(id) || sheet.window.isDestroyed()) continue;
-      sheet.watched = used.has(id);
-      sheet.window.setIgnoreMouseEvents(true, { forward: sheet.watched });
+      const shouldWatch = used.has(id);
+      if (sheet.watched === shouldWatch || sheet.window.isDestroyed()) continue;
+      sheet.watched = shouldWatch;
+      if (!this.shielded) sheet.window.setIgnoreMouseEvents(true, { forward: sheet.watched });
     }
     this.changed(this.marks.size);
   }
 
   touch(sender: number, on: boolean) {
+    if (this.shielded) return;
     for (const { window, watched } of this.sheets.values()) {
       if (window.webContents.id === sender) window.setIgnoreMouseEvents(!on, { forward: watched });
     }
   }
 
   reset() {
+    const preserved = Array.from(this.marks.values()).flatMap(mark => mark.standalone ? [{ ...mark.standalone, isNote: mark.isNote }] : []);
     for (const { window } of this.sheets.values()) window.destroy();
     this.sheets.clear();
     this.marks.clear();
     this.changed(0);
+    for (const item of preserved) this.reply(item.text, item.tone, undefined, item.isNote);
   }
 }
 
@@ -280,6 +304,5 @@ function displayOf(area: Rect) {
     const p = physicalArea(d);
     return p.x === area.x && p.y === area.y;
   });
-  // A window covers part of a display.
   return found ?? screen.getDisplayMatching(screen.screenToDipRect(null, area));
 }
