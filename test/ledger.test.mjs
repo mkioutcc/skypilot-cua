@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { historyBudgets } from '../dist/history.js';
 import { ConversationLedger } from '../dist/ledger.js';
 
 const bytes = turns => turns.reduce((n, m) => n + Buffer.byteLength(m.text), 0);
@@ -66,6 +67,33 @@ test('message count and byte budgets each trigger chunked compaction, even for o
   assert.ok(bytes(ledger.turns) <= 24 * 1024);
   assert.match(ledger.turns.at(-1).text, /end$/);
   assert.doesNotMatch(ledger.turns.at(-1).text, /�/);
+});
+
+for (const [name, messages, kept, size] of [['compact', 20, 8, 24], ['extended', 80, 32, 96]]) {
+  test('the ' + name + ' budget compacts at its own message count and size', () => {
+    const fill = (ledger, count) => { for (let i = 0; i < count; i++) ledger.recordTurn(i % 2 ? 'assistant' : 'user', 'step ' + i); };
+    const ledger = new ConversationLedger([], historyBudgets[name]);
+    fill(ledger, messages);
+    assert.equal(ledger.turns.length, messages);
+    assert.equal(ledger.compactedSummary, '');
+    ledger.recordTurn('user', 'one more');
+    assert.equal(ledger.turns.length, kept);
+    assert.match(ledger.compactedSummary, /step 0/);
+    const large = new ConversationLedger([], historyBudgets[name]);
+    large.recordTurn('user', 'a'.repeat(size * 1024));
+    assert.equal(bytes(large.turns), size * 1024);
+    large.recordTurn('assistant', 'b');
+    assert.ok(bytes(large.turns) <= size * 512);
+  });
+}
+
+test('a new budget applies to a conversation already under way', () => {
+  const ledger = new ConversationLedger();
+  for (let i = 0; i < 30; i++) ledger.recordTurn(i % 2 ? 'assistant' : 'user', 'step ' + i);
+  ledger.setBudget(historyBudgets.compact);
+  ledger.recordTurn('user', 'next');
+  assert.equal(ledger.turns.length, 8);
+  assert.equal(ledger.turns.at(-1).text, 'next');
 });
 
 test('recent goals and unique milestones stay bounded, and reset starts an empty conversation with a new key', () => {

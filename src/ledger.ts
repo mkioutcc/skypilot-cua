@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { context, trimHistory } from './history.js';
+import { context, historyBudgets, trimHistory, type HistoryBudget } from './history.js';
 import type { Message } from './model.js';
 
 export type LedgerAnchor = { app: string; title: string; url?: string };
@@ -50,9 +50,12 @@ export class ConversationLedger implements LedgerSnapshot {
   private published: number;
   private pinned?: Message;
 
-  constructor(readonly turns: Message[] = []) {
+  constructor(readonly turns: Message[] = [], private budget: HistoryBudget = historyBudgets.standard) {
     this.published = turns.length;
   }
+
+  /** Applies from the next recorded turn. */
+  setBudget(budget: HistoryBudget) { this.budget = budget; }
 
   reset() {
     this.id = randomUUID();
@@ -91,7 +94,7 @@ export class ConversationLedger implements LedgerSnapshot {
       this.published = Math.max(0, this.published - removed.length);
       this.compactedSummary = summarize(this.compactedSummary, removed);
       this.pinned = this.memory();
-    });
+    }, this.budget);
   }
 
   // Freeze the prefix at eviction boundaries. A new title, goal or finding between

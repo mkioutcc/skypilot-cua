@@ -539,7 +539,8 @@ test('the desktop host learns a verified route and rebinds it to moved tabs on t
     await bar("document.getElementById('settings').click()");
     await until(async () => await settings("document.querySelector('#learn-routes:checked') && !!document.querySelector('.route')"), 'saved route');
     await settings(`document.querySelector('button[aria-controls="memory"]').click()`);
-    assert.deepEqual(await settings(`Array.from(document.querySelectorAll('.stats strong'), n => n.textContent)`), ['1', '1']);
+    assert.deepEqual(await settings(`Array.from(document.querySelectorAll('.stats strong'), n => n.textContent)`),
+      ['1', '1', String(JSON.parse((await invoke(['memory','list'],env)).output).methods.length)]);
     await settings("document.querySelector('summary').click(); document.querySelector('#learn-routes').scrollIntoView({block:'center'})");
     await delay(260);
     await capture('settings', 'local-routes.png');
@@ -554,11 +555,92 @@ test('the desktop host learns a verified route and rebinds it to moved tabs on t
     await settings("document.querySelector('summary').click()");
     await settings("document.querySelector('.route button').click()");
     await until(async () => await settings("!document.querySelector('.route')"), 'forget route');
-    assert.equal(await settings(`document.querySelector('#memory .empty').checkVisibility()`), true);
+    const empty = () => settings(`document.querySelector('#memory .empty').checkVisibility()`);
+    for (let left = count - 1; left; left--) {
+      assert.equal(await empty(), false, 'Saved methods are still listed.');
+      await settings("document.querySelector('.method button').click()");
+      await until(async () => await settings("document.querySelectorAll('.method').length") === left - 1, 'forget method');
+    }
+    assert.equal(await empty(), true);
     await settings("document.querySelector('#learn-routes').click()");
     await until(async () => !(JSON.parse((await invoke(['memory','list'], env)).output).enabled), 'disable learning');
     await delay(270);
     await capture('settings', 'learning-off.png');
+  });
+});
+
+test('a request typed in the bar learns a route, and the next one reuses it', options, async () => {
+  let panel;
+  await withApp(res => stream(res, panel.events.includes('tab Overview') ? [{ done: '已在 Overview', proof: 'Selected' }] : [{ click: [196, 49] }]), async ({ env, requests, bar, evaluate, capture }) => {
+    await invoke(['memory', 'on'], env);
+    await invoke(['app'], env);
+    for (const [layout, uses, sent] of [['normal', 0, 2], ['moved', 1, 3]]) await withPanel(async shown => {
+      panel = shown;
+      await bar(`document.getElementById('new-chat').click()`);
+      await bar(submit('在 SkyPilotFixture 選取 Overview'));
+      await until(async () => (await bar("document.getElementById('lines').innerText")).includes('已在 Overview') &&
+        await bar('document.getElementById("card").dataset.busy') === 'false', 'the answer');
+      assert.deepEqual(shown.events.filter(e => e !== 'activated').slice(1), ['tab Overview']);
+      const { routes } = JSON.parse((await invoke(['memory', 'list'], env)).output);
+      assert.deepEqual(routes.map(r => r.uses), [uses]);
+      assert.equal(requests.length, sent);
+    }, layout);
+    const settings = async expression => (await evaluate('settings', expression))[0];
+    await bar("document.getElementById('settings').click()");
+    await until(async () => await settings("!!document.querySelector('.route')"), 'the saved route');
+    await settings(`document.querySelector('button[aria-controls="memory"]').click()`);
+    await until(async () => await settings("!document.getAnimations().length"), 'settings animation');
+    await capture('settings', 'memory-stats.png');
+    assert.deepEqual((await settings("Array.from(document.querySelectorAll('.stats strong'), n => n.textContent)")).slice(0, 2), ['1', '1']);
+  });
+});
+
+test('context and cache choices are saved, apply to the next request, and single mode isolates each one', options, async () => {
+  await withApp((res, n) => stream(res, [{ done: '回答' + n, proof: 'seen' }]), async ({ env, dir, requests, bar, evaluate, capture }) => {
+    const settings = async expression => (await evaluate('settings', expression))[0];
+    const saved = (key, value) => until(async () => JSON.parse(await readFile(join(dir, 'settings.json'), 'utf8'))[key] === value, 'saved ' + key);
+    const open = async () => {
+      await bar("document.getElementById('settings').click()");
+      await until(() => settings("!!document.querySelector('#context-budget')"), 'model settings');
+    };
+    const choose = value => settings(`(() => { const select = document.querySelector('#context-budget');
+      select.value = '${value}'; select.dispatchEvent(new Event('change')); })()`);
+    const type = async words => {
+      const n = requests.length + 1;
+      await bar(submit(words));
+      await until(async () => (await bar("document.getElementById('lines').textContent")).includes('回答' + n) &&
+        await bar('document.getElementById("card").dataset.busy') === 'false', 'answer ' + n);
+      return requests[n - 1];
+    };
+    await invoke(['app'], env);
+    await open();
+    assert.equal(await settings("document.querySelector('#context-budget').value"), 'standard');
+    assert.equal(await settings("document.querySelector('[name=cacheRetention]:checked').value"), 'default');
+    const first = await type('第一個問題');
+    assert.equal(first.prompt_cache_retention, undefined);
+    await settings("document.querySelector('[name=cacheRetention][value=\"24h\"]').click()");
+    await saved('cacheRetention', '24h');
+    await choose('compact');
+    await saved('contextBudget', 'compact');
+    const second = await type('第二個問題');
+    assert.equal(second.prompt_cache_retention, '24h');
+    assert.equal(second.prompt_cache_key, first.prompt_cache_key);
+    assert.match(JSON.stringify(second.input), /第一個問題/);
+    await choose('single');
+    await saved('contextBudget', 'single');
+    const third = await type('第三個問題');
+    const fourth = await type('第四個問題');
+    assert.doesNotMatch(JSON.stringify(third.input), /第一個問題|第二個問題|回答/);
+    assert.doesNotMatch(JSON.stringify(fourth.input), /第三個問題|回答/);
+    assert.equal(new Set([second, third, fourth].map(r => r.prompt_cache_key)).size, 3);
+    await settings("document.querySelector('#context-budget').scrollIntoView({block:'center'})");
+    await until(() => settings("!document.getAnimations().length && !document.querySelector('#toast.on')"), 'saved settings');
+    await capture('settings', 'context-cache.png');
+    await settings('window.close()').catch(() => {});
+    await until(async () => !(await evaluate('settings', 'true')).length, 'settings to close');
+    await open();
+    assert.equal(await settings("document.querySelector('#context-budget').value"), 'single');
+    assert.equal(await settings("document.querySelector('[name=cacheRetention]:checked').value"), '24h');
   });
 });
 
@@ -1031,44 +1113,6 @@ test('a minimized app is brought back and used without taking the mouse or the k
   });
 });
 
-test('fast verification model saves the provider choice and checks the settled window read-only', options, async () => {
-  await withPanel(async ({mint,events}) => {
-    await withApp((res,n) => stream(res,n === 1 ? [{click:[mint+130,250]},{done:'Clicked',proof:'Pending'}] :
-      [{done:'Verified',proof:'The panel shows Verified'}]), async ({env,dir,evaluate,bar,capture,requests}) => {
-      const settings = async expression => (await evaluate('settings',expression))[0];
-      const open = async () => {
-        await bar("document.getElementById('settings').click()");
-        await until(async () => await settings(`!!document.querySelector('#fast-model option[value="vision-a"]')`),'verification models');
-      };
-      const saved = value => until(async () => JSON.parse(await readFile(join(dir,'settings.json'),'utf8')).fastModel === value,'saved fast model');
-      await invoke(['app'],env);
-      await open();
-      assert.equal(await settings(`document.querySelector('label[for="fast-model"]').innerText`),'快速驗證模型');
-      assert.equal(await settings(`document.querySelector('#fast-model').selectedOptions[0].text`),'沿用主模型');
-      await settings(`const picker = document.querySelector('#fast-model'); picker.scrollIntoView({block:'center'});
-        picker.value = 'vision-a'; picker.dispatchEvent(new Event('change'))`);
-      await saved('vision-a');
-      await until(async () => await settings("!document.getAnimations().length && !document.querySelector('#toast.on')"),'saved selection');
-      await capture('settings','pr5-fast-model.png');
-      await settings('window.close()').catch(()=>{});
-      await until(async () => !(await evaluate('settings','true')).length,'settings to close');
-      const run = await invoke(['run','--app','SkyPilotFixture','Choose MINT and verify the result'],env);
-      assert.equal(JSON.parse(run.output).kind,'done',run.output);
-      assert.deepEqual(requests.map(r=>r.model),['fixture','vision-a']);
-      assert.equal(events.filter(e=>e.startsWith('click MINT')).length,1);
-      await open();
-      assert.equal(await settings(`document.querySelector('#fast-model').value`),'vision-a');
-      await settings(`const picker = document.querySelector('#fast-model'); picker.lastElementChild.selected = true;
-        picker.dispatchEvent(new Event('change')); const input = document.querySelector('#fast-model-id');
-        input.value = 'local-verifier'; input.dispatchEvent(new Event('change'))`);
-      await saved('local-verifier');
-      assert.equal(await settings(`document.querySelector('#fast-model').value`),'local-verifier');
-      await settings(`picker.selectedIndex = 0; picker.dispatchEvent(new Event('change'))`);
-      await saved('');
-    });
-  });
-});
-
 test('Fastest adds priority independently of the selected reasoning effort', options, async () => {
   await withApp(res => stream(res, [{ done: 'ok' }]), async ({ env, requests, bar, evaluate, capture, escapePicker }) => {
     const settings = async expression => (await evaluate('settings', expression))[0];
@@ -1204,6 +1248,8 @@ test('a custom Chat Completions URL loads models, tests an image and streams the
     assert.equal(requests[0].messages[0].role,'system');
     assert.match(requests[0].messages.at(-1).content[1].image_url.url,/^data:image\/png;base64,/);
     assert.equal(await settings("document.querySelector('[name=transport]').closest('fieldset').checkVisibility()"), false);
+    assert.equal(await settings("document.querySelector('#cache-retention-note').checkVisibility()"), false);
+    assert.equal(await settings("document.querySelector('#context-budget').checkVisibility()"), true);
     assert.match(await settings("document.getElementById('effort-note').innerText"), /reasoning_effort/);
     await until(() => settings("!document.getAnimations().length && !document.querySelector('#toast.on')"), 'saved settings');
     await capture('settings','chat-model.png');
@@ -1213,7 +1259,8 @@ test('a custom Chat Completions URL loads models, tests an image and streams the
     assert.equal(requests[1].model,'vision-b');
     assert.equal(requests[1].reasoning_effort,'low');
     assert.equal(requests[1].prompt_cache_key,undefined);
-  }, {model:false, settings:{effort:'low'}});
+    assert.equal(requests[1].prompt_cache_retention,undefined);
+  }, {model:false, settings:{effort:'low',cacheRetention:'24h'}});
 });
 
 test('a reused microphone keeps each press and tail free of the previous speech and the gap between presses', options, async () => {

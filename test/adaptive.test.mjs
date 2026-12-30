@@ -152,6 +152,25 @@ test('a follow-up reuses a verified route on moved tabs, but not for a continuat
       assert.deepEqual(events.slice(1),standalone ? ['tab Overview'] : []);
     }),'moved');
   }
+  await t.test('the desktop app learns and reuses a route although its world also lists a screen overview', async () => {
+    const goal = 'Open the Overview tab and check it.';
+    for (const layout of ['normal','moved']) await withPanel(async ({events}) => withRouter((res,n) =>
+      stream(res,[layout==='normal' && n===1 ? {click:[196,49]} : {done:'Overview',proof:'Selected'}]),async (env,requests) => {
+      const model = async () => ({url:env.SKYPILOT_BASE_URL+'/responses',model:'fixture',apiKey:env.SKYPILOT_API_KEY});
+      const job = new Session({model,execute:true,instructions:'',maxTurns:3,timeoutMs:10000},goal);
+      const result = await job.run(AbortSignal.timeout(15000),async signal => {
+        const world = await WindowWorld.forApps(new Apps(driver),goal,[{app:'SkyPilotFixture'}],{launch:false,auto:false},signal);
+        const unused = async () => assert.fail('The overview is not the current view.');
+        world.views.set('screen1',{primaryDisplay:true,observe:unused,peek:unused,perform:unused});
+        return world;
+      });
+      assert.equal(result.kind,'done',result.reason);
+      assert.deepEqual(events.slice(1),['tab Overview']);
+      assert.equal(result.metrics.learnedRoutes,Number(layout==='normal'));
+      assert.equal(result.metrics.reusedSteps,Number(layout==='moved'));
+      assert.equal(requests.length,layout==='normal' ? 2 : 1);
+    }),layout);
+  });
 });
 
 test('an ineffective action changes the next background method, even after a move, until forgotten',windows,async t => {

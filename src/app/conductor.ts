@@ -1,5 +1,6 @@
 import { shell as system } from 'electron';
 import { setTimeout as delay } from 'node:timers/promises';
+import { historyBudgets } from '../history.js';
 import { ConversationLedger } from '../ledger.js';
 import { AgentError, StepError, type App, type Mark } from '../contract.js';
 import { reserveInput, type Delegated } from '../control.js';
@@ -9,7 +10,7 @@ import { desk } from '../assist.js';
 import { doubleEscape, Hand } from '../hand.js';
 import { Lease, type Hold } from '../lease.js';
 import { ConversationConnection, type RelayConfig } from '../model.js';
-import type { Preferences } from '../preferences.js';
+import type { ContextBudget, Preferences } from '../preferences.js';
 import { Session, type Limits, type Result } from '../session.js';
 import { openTrace, type Trace } from '../trace.js';
 import { Apps, displayLaunch, refersToCurrent, soleTarget, startTarget, WindowWorld } from '../targets.js';
@@ -26,6 +27,9 @@ type Setup = { cancelPtt?: () => boolean; bar: Bar; overlay: Overlay; text: Text
 type Request = Limits & { backgroundOnly?: boolean; goal: string; apps?: App[]; foreground: boolean; plan?: boolean; speaking?: boolean; from?: string };
 
 const noise = /^(嗯+|啊+|呃+|喔+|哦+|欸+|誒+|um+|uh+|hm+|ah+|oh+)[。.!！]?$/iu;
+
+/** 'single' isolates requests from each other. Within one, the standard cap applies. */
+const budgetFor = (budget: ContextBudget) => historyBudgets[budget === 'single' ? 'standard' : budget];
 
 /** Open-mic previews can only prepare a named app. Wait through incomplete
  * lead-ins, including speech recognition's first few characters of a name. */
@@ -44,7 +48,7 @@ export class Conductor {
   private readonly hand: Hand;
   private readonly eye: LiveEye;
   private readonly body: Omit<Body, 'apps'>;
-  private ledger = new ConversationLedger();
+  private ledger: ConversationLedger;
   readonly connection = new ConversationConnection();
   private finished?: PromiseWithResolvers<void>;
   private session?: Session;
@@ -69,6 +73,7 @@ export class Conductor {
   private oldMarks = false;
 
   constructor(private readonly setup: Setup) {
+    this.ledger = this.newLedger();
     // WM_MOUSEACTIVATE precedes the click that gives a pinned bar the keyboard.
     setup.bar.window.hookWindowMessage(0x0021, () => this.captureOrigin());
     this.eye = new LiveEye(() => this.lastUserWindow());
@@ -83,6 +88,10 @@ export class Conductor {
     }, (event, detail) => this.trace?.(event, detail));
     this.body = { eye: this.eye, hand: this.hand, shell: this.shell() };
   }
+
+  private newLedger() { return new ConversationLedger([], budgetFor(this.setup.preferences().contextBudget)); }
+
+  syncContext(budget: ContextBudget) { this.ledger.setBudget(budgetFor(budget)); }
 
   get conversation() { return this.ledger.id; }
 
@@ -419,6 +428,10 @@ export class Conductor {
 
   /** Words from the user: a new request, or a correction while something is running. */
   async request(goal: string, speaking = false) {
+    if (!this.session && this.setup.preferences().contextBudget === 'single') {
+      this.ledger.reset();
+      this.last = undefined;
+    }
     const conversation = this.conversation;
     if (this.session) {
       try {
@@ -443,7 +456,7 @@ export class Conductor {
     const { bar } = this.setup;
     const conversation = this.conversation;
     if (!bar.visible) bar.show(false, 'compact', true);
-    const result = await this.run({ goal, apps, foreground: visible, backgroundOnly, plan, from, maxTurns, timeoutMs }, new ConversationLedger(), gone);
+    const result = await this.run({ goal, apps, foreground: visible, backgroundOnly, plan, from, maxTurns, timeoutMs }, this.newLedger(), gone);
     if (conversation === this.conversation) this.report(result);
     return result;
   }
@@ -505,7 +518,7 @@ export class Conductor {
 
   reset() {
     this.stop('reset');
-    this.ledger = new ConversationLedger();
+    this.ledger = this.newLedger();
     this.last = undefined;
     this.nextForeground = undefined;
     this.setup.overlay.erase();

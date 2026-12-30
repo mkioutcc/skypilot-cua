@@ -1,13 +1,21 @@
 import type { Message } from './model.js';
+import type { ContextBudget } from './preferences.js';
+
+export type HistoryBudget = { maxMessages: number; maxBytes: number; keepMessages: number; keepBytes: number };
+export const historyBudgets: Record<Exclude<ContextBudget, 'single'>, HistoryBudget> = {
+  compact: { maxMessages: 20, maxBytes: 24 * 1024, keepMessages: 8, keepBytes: 12 * 1024 },
+  standard: { maxMessages: 40, maxBytes: 48 * 1024, keepMessages: 16, keepBytes: 24 * 1024 },
+  extended: { maxMessages: 80, maxBytes: 96 * 1024, keepMessages: 32, keepBytes: 48 * 1024 },
+};
 
 /** Keep the serialized prefix stable across adjacent turns. Compact in chunks, not
  * every time a message arrives. Measure UTF-8, not a provider-specific token guess. */
-export function trimHistory(talk: Message[], evicted?: (messages: Message[]) => void) {
+export function trimHistory(talk: Message[], evicted?: (messages: Message[]) => void, budget: HistoryBudget = historyBudgets.standard) {
   const total = talk.reduce((bytes, message) => bytes + Buffer.byteLength(message.text), 0);
-  if (talk.length <= 40 && total <= 48 * 1024) return false;
+  if (talk.length <= budget.maxMessages && total <= budget.maxBytes) return false;
   let keep = talk.length;
-  let remaining = 24 * 1024;
-  while (keep && talk.length - keep < 16) {
+  let remaining = budget.keepBytes;
+  while (keep && talk.length - keep < budget.keepMessages) {
     const size = Buffer.byteLength(talk[keep - 1]!.text);
     if (size > remaining) break;
     remaining -= size;

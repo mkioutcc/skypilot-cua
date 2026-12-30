@@ -10,10 +10,10 @@ import { complete, stream, withRouter } from './router.mjs';
 const view = { width: 800, height: 600 };
 const step = raw => parseStep(raw, view);
 
-async function ask(env, { cacheKey, transport, signal = AbortSignal.timeout(15000) } = {}) {
+async function ask(env, { cacheKey, cacheRetention, onUsage, transport, path = '/responses', signal = AbortSignal.timeout(15000) } = {}) {
   const steps = [];
-  const config = { url: env.SKYPILOT_BASE_URL + '/responses', model: 'fixture', apiKey: env.SKYPILOT_API_KEY, transport };
-  const request = { cacheKey, instructions: 'rules', talk: [{ role: 'user', text: 'look' }], image: { data: 'AA==', mimeType: 'image/png' } };
+  const config = { url: env.SKYPILOT_BASE_URL + path, model: 'fixture', apiKey: env.SKYPILOT_API_KEY, transport, cacheRetention };
+  const request = { cacheKey, onUsage, instructions: 'rules', talk: [{ role: 'user', text: 'look' }], image: { data: 'AA==', mimeType: 'image/png' } };
   for await (const raw of think(config, request, signal)) steps.push(raw);
   return steps;
 }
@@ -91,6 +91,74 @@ for (const [status, message] of [[400, "Unknown parameter: 'prompt_cache_key'"],
     });
   });
 }
+
+const chat = '/chat/completions';
+const chatReply = { choices: [{ index: 0, message: { content: '{"done":"ok"}' } }] };
+
+test('extended cache retention is sent to Responses only, and only when chosen', async () => {
+  await withRouter((res, _n, _data, url) => url.endsWith(chat) ? res.end(JSON.stringify(chatReply)) : stream(res, [{ done: 'ok' }]), async (env, requests) => {
+    await ask(env, { cacheRetention: '24h' });
+    await ask(env);
+    await ask(env, { cacheRetention: 'default' });
+    await ask(env, { cacheRetention: '24h', path: chat });
+    assert.deepEqual(requests.map(r => r.prompt_cache_retention), ['24h', undefined, undefined, undefined]);
+  });
+});
+
+for (const [status, message, sent] of [
+  [400, "Unknown parameter: 'prompt_cache_retention'", [['a', '24h'], ['a', undefined]]],
+  [422, 'prompt_cache_retention is not available for this model', [['a', '24h'], ['a', undefined]]],
+  [400, "Unknown parameter: 'prompt_cache_key'", [['a', '24h'], [undefined, '24h']]],
+  [422, 'Extra fields not permitted', [['a', '24h'], ['a', undefined], [undefined, undefined]]],
+]) {
+  test('HTTP ' + status + ' "' + message + '" drops only what was rejected and remembers it', async () => {
+    const accepted = sent.at(-1);
+    await withRouter((res, _n, data) => {
+      const ok = (data.prompt_cache_key === undefined || accepted[0]) && (data.prompt_cache_retention === undefined || accepted[1]);
+      return ok ? stream(res, [{ done: 'ok' }]) : res.writeHead(status).end(JSON.stringify({ error: { message } }));
+    }, async (env, requests) => {
+      const options = { cacheKey: 'a', cacheRetention: '24h' };
+      assert.deepEqual(await ask(env, options), [{ done: 'ok' }]);
+      await ask(env, options);
+      assert.deepEqual(requests.map(r => [r.prompt_cache_key, r.prompt_cache_retention]), [...sent, accepted]);
+    });
+  });
+}
+
+test('an endpoint that keeps rejecting unknown parameters gets one try per option', async () => {
+  await withRouter(res => res.writeHead(400).end('Unsupported parameter'), async (env, requests) => {
+    await assert.rejects(ask(env, { cacheKey: 'a', cacheRetention: '24h' }), /400/);
+    assert.equal(requests.length, 3);
+  });
+});
+
+test('token and cache counts are read from both APIs, streamed or not, and nonsense is ignored', async () => {
+  const responses = { input_tokens: 1200, input_tokens_details: { cached_tokens: 1024 }, output_tokens: 30 };
+  const completions = { prompt_tokens: 1200, prompt_tokens_details: { cached_tokens: 1024 }, completion_tokens: 30 };
+  const all = { inputTokens: 1200, cachedTokens: 1024, outputTokens: 30 };
+  const events = (res, ...items) => {
+    res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+    res.end(items.map(item => 'data: ' + JSON.stringify(item) + '\n\n').join('') + 'data: [DONE]\n\n');
+  };
+  const delta = { choices: [{ index: 0, delta: { content: '{"done":"ok"}' } }] };
+  const final = usage => ({ type: 'response.completed', response: { ...complete([{ done: 'ok' }]), usage } });
+  for (const [path, reply, expected] of [
+    ['/responses', res => events(res, final(responses)), all],
+    ['/responses', res => res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ ...complete([{ done: 'ok' }]), usage: responses })), all],
+    [chat, res => events(res, delta, { choices: [], usage: completions }), all],
+    [chat, res => res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ ...chatReply, usage: completions })), all],
+    ['/responses', res => events(res, final({ input_tokens: 7, input_tokens_details: null, output_tokens: -1 })), { inputTokens: 7, cachedTokens: undefined, outputTokens: undefined }],
+    ['/responses', res => events(res, final({ input_tokens: 'many' })), undefined],
+    ['/responses', res => events(res, final(null)), undefined],
+    [chat, res => events(res, { ...delta, usage: null }), undefined],
+  ]) {
+    await withRouter(reply, async env => {
+      const seen = [];
+      assert.deepEqual(await ask(env, { path, onUsage: usage => seen.push(usage) }), [{ done: 'ok' }]);
+      assert.deepEqual(seen, expected ? [expected] : []);
+    });
+  }
+});
 
 test('unrelated validation errors never drop the key or replay; rejected retries stop at one', async () => {
   await withRouter((res, n) => res.writeHead(400).end(n === 1 ? 'Invalid model' : 'Unsupported parameter'), async (env, requests) => {

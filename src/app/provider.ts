@@ -13,9 +13,8 @@ export async function desktopModel(preferences: Preferences, missing: string): P
   const { name, baseUrl, key } = preferences.model;
   const own: ModelConfig = key ? { url: endpoint(baseUrl), model: name, apiKey: await decrypt(key) } : await loadModel(name ? { model: name } : {});
   if (!own.model) throw new AgentError(missing);
-  const { speed, transport, effort } = preferences;
-  const fast = preferences.fastModel.trim();
-  return { ...own, transport, fastModel: fast && fast !== own.model ? fast : undefined,
+  const { speed, transport, effort, cacheRetention } = preferences;
+  return { ...own, transport, cacheRetention: cacheRetention === '24h' ? cacheRetention : undefined,
     priority: speed === 'fastest', effort: effort || own.effort };
 }
 

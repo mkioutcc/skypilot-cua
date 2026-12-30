@@ -69,8 +69,9 @@ async function begin(background: boolean) {
   session.defaultSession.setPermissionCheckHandler((_contents, permission, origin) => origin.startsWith('file:') && permission === 'media');
 
   const update = (values: Partial<Preferences>) => {
-    if (values.model || values.transport) conductor.connection.clear();
+    if (values.model || values.transport || values.cacheRetention) conductor.connection.clear();
     preferences = { ...preferences, ...values };
+    if (values.contextBudget) conductor.syncContext(preferences.contextBudget);
     savePreferences(preferences);
   };
   const model = () => desktopModel(preferences, text.noModel);

@@ -9,13 +9,20 @@ import { efforts } from './effort.js';
 export const home = process.env.SKYPILOT_HOME ?? join(homedir(), '.skypilot');
 const file = join(home, 'settings.json');
 
+export const contextBudgets = ['single', 'compact', 'standard', 'extended'] as const;
+export type ContextBudget = (typeof contextBudgets)[number];
+export const cacheRetentions = ['default', '24h'] as const;
+export type CacheRetention = (typeof cacheRetentions)[number];
+
 const color = z.string().regex(/^#[0-9a-f]{6}$/i);
 const schema = z.object({
   instructions: z.string().max(8000).catch(''),
   pace: z.enum(['deliberate', 'balanced', 'fast']).catch('balanced'),
   speed: z.enum(['default', 'fastest']).catch('default'),
   effort: z.enum(efforts).catch(''),
-  fastModel: z.string().max(180).catch(''),
+  /** When older turns are summarized locally. 'single' also starts every manual request afresh. */
+  contextBudget: z.enum(contextBudgets).catch('standard'),
+  cacheRetention: z.enum(cacheRetentions).catch('default'),
   transport: z.enum(['auto', 'http', 'websocket']).catch('auto'),
   shortcut: z.string().min(1).max(60).catch('Alt+Shift+Space'),
   pushToTalk: z.string().max(60).catch('F8'),
