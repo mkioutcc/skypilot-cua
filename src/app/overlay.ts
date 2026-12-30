@@ -5,10 +5,20 @@ import type { Drawn, ToOverlay } from './messages.js';
 import { texts } from './text.js';
 
 const layer = find('marks', HTMLElement);
+const dismissAll = find('clear-all', HTMLButtonElement);
 const agent = find('agent', HTMLElement);
 const svg = 'http://www.w3.org/2000/svg';
 let text = texts(navigator.language);
+let markCount = 0;
 type Anchor = NonNullable<Extract<ToOverlay, { type: 'draw' }>['anchor']>;
+
+function updateDismissAll(count: number, bottom?: number) {
+  markCount = count;
+  if (bottom !== undefined) dismissAll.style.bottom = `${bottom}px`;
+  dismissAll.hidden = count < 2;
+  if (count >= 2) dismissAll.textContent = `× ${text.clearAll} (${count})`;
+}
+dismissAll.addEventListener('click', () => sky.send({ type: 'erase' }));
 
 function node(name: string, attributes: Record<string, string | number>) {
   const element = document.createElementNS(svg, name);
@@ -233,7 +243,7 @@ const inside = ({ left, top, right, bottom }: DOMRect, { clientX: x, clientY: y 
   x > left - margin && x < right + margin && y > top - margin && y < bottom + margin;
 
 function hover(event: MouseEvent) {
-  let over = false;
+  let over = !dismissAll.hidden && inside(dismissAll.getBoundingClientRect(), event, 6);
   for (const element of layer.querySelectorAll<HTMLElement>('.mark:not(.gone)')) {
     const label = element.querySelector('.label');
     const on = label ? inside(label.getBoundingClientRect(), event, 8) : inside(element.querySelector('.close')!.getBoundingClientRect(), event, 3);
@@ -257,6 +267,7 @@ sky.on((message: ToOverlay) => {
   switch (message.type) {
     case 'draw': return draw(message.id, message.mark, message.anchor);
     case 'erase': return erase(message.id);
+    case 'count': return updateDismissAll(message.count, message.bottom);
     case 'release':
       holdingPointer = false;
       touching = false;
@@ -267,6 +278,7 @@ sky.on((message: ToOverlay) => {
       document.documentElement.lang = message.locale;
       document.documentElement.style.setProperty('--note', message.look.background);
       document.documentElement.style.setProperty('--note-text', message.look.text);
+      updateDismissAll(markCount);
       return;
     case 'agent':
       clearTimeout(resting);

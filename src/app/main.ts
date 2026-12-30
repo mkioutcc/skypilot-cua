@@ -50,7 +50,7 @@ const fromBar = z.discriminatedUnion('type', [
   z.object({ type: z.literal('dock'), corner: z.enum(['left', 'center', 'right']).optional() }),
 ]);
 const fromOverlay = z.discriminatedUnion('type', [
-  z.object({ type: z.literal('ready') }), z.object({ type: z.literal('erase'), id: z.number() }), z.object({ type: z.literal('touch'), on: z.boolean() }),
+  z.object({ type: z.literal('ready') }), z.object({ type: z.literal('erase'), id: z.number().optional() }), z.object({ type: z.literal('touch'), on: z.boolean() }),
   z.object({ type: z.literal('copy'), text: z.string().max(32000) }),
 ]);
 

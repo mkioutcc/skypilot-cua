@@ -61,6 +61,17 @@ html, body { background: transparent; overflow: hidden; height: 100%; user-selec
   .check-icon, &[data-copied] .copy-icon { display: none; }
   &[data-copied] { color: #80eedb; .check-icon { display: block; } }
 }
+#clear-all {
+  position: fixed; inset-inline-end: 20px; inset-block-end: 20px; z-index: 2; padding: 7px 14px; border: 0; border-radius: 999px;
+  background: color-mix(in srgb, var(--note) 94%, transparent); color: var(--note-text);
+  font: 500 13px/1.2 "Segoe UI Variable Text", "Segoe UI", "Microsoft JhengHei UI", sans-serif; cursor: pointer;
+  box-shadow: 0 8px 22px rgb(0 0 0 / .42), 0 0 0 1px rgb(174 218 255 / .24);
+  transition: background-color 140ms, color 140ms, transform 140ms var(--ease);
+  @media (prefers-reduced-motion: no-preference) { animation: rise 200ms var(--ease) both; }
+  &[hidden] { display: none; }
+  &:hover { background: #e5484d; color: #fff; }
+  &:focus-visible { outline: 2px solid var(--sky); outline-offset: 2px; }
+}
 .copy-tip {
   position: absolute; inset-block-end: calc(100% + 9px); inset-inline-end: 0; padding: 2px 9px; border-radius: 8px; white-space: nowrap; pointer-events: none;
   background: var(--note); color: var(--note-text); font-size: 12px; box-shadow: 0 3px 10px rgb(0 0 0 / .4);

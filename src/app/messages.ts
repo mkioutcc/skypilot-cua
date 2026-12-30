@@ -56,10 +56,11 @@ export type Drawn =
 export type ToOverlay =
   | { type: 'draw'; id: number; mark: Drawn; anchor: { top: number; avoid?: Rect } }
   | { type: 'erase'; id?: number }
+  | { type: 'count'; count: number; bottom: number }
   | { type: 'look'; look: Look; locale: string }
   | { type: 'agent'; at?: Point }
   | { type: 'release' };
-export type FromOverlay = { type: 'ready' } | { type: 'erase'; id: number } | { type: 'touch'; on: boolean } | { type: 'copy'; text: string };
+export type FromOverlay = { type: 'ready' } | { type: 'erase'; id?: number } | { type: 'touch'; on: boolean } | { type: 'copy'; text: string };
 
 export type SettingsState = Omit<Preferences, 'model' | 'welcomed' | 'hidden'> & {
   locale: string; version: string;

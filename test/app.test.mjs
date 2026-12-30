@@ -823,10 +823,15 @@ test('an agent question is answered with marks at the right place on the visible
 
 test('agent notes stay side by side after standby, copy, close one by one, and go with the next request', options, async t => {
   const next = Promise.withResolvers();
+  const third = Promise.withResolvers();
   await withApp(async (res, n, data) => {
-    if (n > 1) {
+    if (n === 2) {
       await next.promise;
       return stream(res, [{ say: '先記下重點。' }, { done: '第二個回答' }]);
+    }
+    if (n > 2) {
+      await third.promise;
+      return stream(res, [{ done: '第三個回答' }]);
     }
     const [, width, height] = /(\d+)×(\d+)/.exec(told(data)).map(Number);
     await stream(res, [
@@ -865,18 +870,27 @@ test('agent notes stay side by side after standby, copy, close one by one, and g
     await until(async () => (await cards()).length === 2, 'one closed note');
     await evaluate('overlay', "for (const mark of document.querySelectorAll('.mark')) mark.classList.add('near')");
     await delay(250);
+    assert.equal((await evaluate('overlay', "document.getElementById('clear-all')?.checkVisibility()")).some(Boolean), true, 'Clear all pill appears when multiple cards are open.');
+    assert.ok((await evaluate('overlay', "document.getElementById('clear-all')?.textContent")).some(t => t?.includes('(2)')));
     await capture('overlay', 'overlay-multi-notes.png');
+    await evaluate('overlay', "document.getElementById('clear-all')?.click()");
+    await until(async () => !(await cards()).length, 'one click on Clear all to dismiss every card');
     await invoke(['app'], env);
     await bar(submit('下一個問題'));
-    await until(async () => !(await cards()).length, 'the next request to clear the screen', 3000);
     assert.equal(await bar('document.getElementById("card").dataset.busy'), 'true', 'Replies go before the model answers.');
     next.resolve();
     await until(async () => (await cards()).join() === '第二個回答', 'the final answer without silent say');
+    assert.equal((await evaluate('overlay', "document.getElementById('clear-all')?.checkVisibility()")).some(Boolean), false, 'Clear all pill stays hidden when only one card is open.');
     const [replyBox] = (await evaluate('overlay', `(() => {
       const r = document.querySelector('.mark:not(.gone) .label')?.getBoundingClientRect();
       return r && { left: r.left / innerWidth, right: r.right / innerWidth };
     })()`)).filter(Boolean);
     assert.ok(replyBox.left > .55 && replyBox.right > .9, 'Default replies sit on the right edge, not the center: ' + JSON.stringify(replyBox));
+    await bar(submit('第三個問題'));
+    await until(async () => !(await cards()).length, 'the next request to clear the screen', 3000);
+    assert.equal(await bar('document.getElementById("card").dataset.busy'), 'true', 'Replies go before the model answers.');
+    third.resolve();
+    await until(async () => (await cards()).join() === '第三個回答', 'the third answer');
   }, { settings: { welcomed: true } });
 });
 

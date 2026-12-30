@@ -277,7 +277,10 @@ export class Overlay {
   private watch() {
     const used = new Set(Array.from(this.marks.values(), mark => mark.displayId));
     for (const [id, sheet] of this.sheets) {
+      const { bounds, workArea } = sheet.display;
+      const bottom = Math.max(20, bounds.y + bounds.height - (workArea.y + workArea.height) + 18);
       const shouldWatch = used.has(id);
+      this.send(sheet, { type: 'count', count: shouldWatch ? this.marks.size : 0, bottom });
       if (sheet.watched === shouldWatch || sheet.window.isDestroyed()) continue;
       sheet.watched = shouldWatch;
       if (!this.shielded) sheet.window.setIgnoreMouseEvents(true, { forward: sheet.watched });

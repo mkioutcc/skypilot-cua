@@ -1,5 +1,5 @@
 const zh = {
-  activity: '動作紀錄', noActivity: '還沒有動作。', copy: '複製內容', copied: '已複製', close: '關閉', pending: '執行中', returned: '已回傳', uncertain: '未確認',
+  activity: '動作紀錄', noActivity: '還沒有動作。', copy: '複製內容', copied: '已複製', close: '關閉', clearAll: '全部關閉', pending: '執行中', returned: '已回傳', uncertain: '未確認',
   activityHint: '只保留本次任務最近 50 筆。已回傳不代表任務成功。',
   display: '螢幕 {number}',
   placeholder: '想做什麼？打字或直接說', send: '送出', stop: '停止（或連按兩下 Esc）', mic: '開始聆聽', mute: '關閉麥克風',
@@ -27,7 +27,7 @@ const zh = {
 };
 export type Text = typeof zh;
 const en: Text = {
-  activity: 'Activity', noActivity: 'No activity yet.', copy: 'Copy text', copied: 'Copied', close: 'Close', pending: 'Running', returned: 'Returned', uncertain: 'Unconfirmed',
+  activity: 'Activity', noActivity: 'No activity yet.', copy: 'Copy text', copied: 'Copied', close: 'Close', clearAll: 'Clear all', pending: 'Running', returned: 'Returned', uncertain: 'Unconfirmed',
   activityHint: 'Last 50 calls for this task only. A returned call does not prove task success.',
   display: 'Display {number}',
   placeholder: 'What should we do? Type or just speak', send: 'Send', stop: 'Stop (or press Esc twice)', mic: 'Start listening', mute: 'Mute microphone',
