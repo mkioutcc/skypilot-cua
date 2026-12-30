@@ -904,38 +904,37 @@ for (const mode of ['', 'wide']) test(`marks and notes land on a background wind
   }, mode);
 });
 
-test('mid-task say and notes wait until completion, and cards avoid the top bar and hold area', options, async () => {
+test('say is silent by default, opt-in with show:true, notes close cleanly, and cards avoid the top bar and hold area', options, async () => {
   const finish = Promise.withResolvers();
   await withApp(async (res, n, data) => {
-    const [, width, height] = /(\d+)×(\d+)/.exec(told(data)).map(Number);
+    const [, width] = /(\d+)×(\d+)/.exec(told(data)).map(Number);
     if (n === 1) {
       return stream(res, [
-        { say: '中間思考紀錄不該出現在畫面上' },
-        { note: '這張刻意指定在頂部正中央的卡片，應避開膠囊與前景警告區。', at: [Math.round(width * .5) - 100, 40] },
+        { say: '預設靜音的內部紀錄' },
+        { say: '主動顯示的中途提示', show: true },
+        { note: '刻意指定在頂部正中央的卡片，應避開膠囊與前景警告區。', at: [Math.round(width * .5) - 100, 40] },
       ]);
     }
     await finish.promise;
-    return stream(res, [
-      { note: '左側重點卡片', at: [Math.round(width * .08), Math.round(height * .4)] },
-      { done: '簡短總結' },
-    ]);
+    return stream(res, [{ done: '這是最後的結論。' }]);
   }, async ({ env, bar, evaluate, cards, requests }) => {
     await invoke(['app'], env);
     await bar(submit('整理畫面重點'));
-    await until(async () => requests.length === 2, 'the second turn to start');
-    await delay(300);
-    assert.deepEqual(await cards(), [], 'No text card may appear while the task is still working.');
-    finish.resolve();
-    await until(async () => (await cards()).length === 2 && await bar('document.getElementById("card").dataset.busy') === 'false', 'the final cards');
+    await until(async () => requests.length === 2 && (await cards()).length === 2, 'shown say and note');
     assert.deepEqual(await cards(), [
-      '這張刻意指定在頂部正中央的卡片，應避開膠囊與前景警告區。',
-      '左側重點卡片',
+      '主動顯示的中途提示',
+      '刻意指定在頂部正中央的卡片，應避開膠囊與前景警告區。',
     ]);
     const boxes = (await evaluate('overlay', `(async () => {
       await Promise.all(document.getAnimations().map(a => a.finished));
-      return [...document.querySelectorAll('.mark:not(.gone) .label')].map(e => { const r = e.getBoundingClientRect(); return { y: r.y, bottom: r.bottom }; });
+      return [...document.querySelectorAll('.mark:not(.gone) .label')].map(e => { const r = e.getBoundingClientRect(); return { left: r.left / innerWidth, y: r.y }; });
     })()`)).flat();
-    assert.ok(boxes[0].y >= 140, 'Card overlapping the centered bar/hold zone must slide below it: ' + JSON.stringify(boxes));
+    assert.ok(boxes[0].left > .55, 'Opt-in say sits on the right edge: ' + JSON.stringify(boxes));
+    assert.ok(boxes[1].y >= 140, 'Card overlapping the centered bar/hold zone must slide below it: ' + JSON.stringify(boxes));
+    await evaluate('overlay', "document.querySelectorAll('.mark')[1]?.querySelector('.close').click()");
+    await until(async () => (await cards()).join() === '主動顯示的中途提示', 'closing the note');
+    finish.resolve();
+    await until(async () => (await cards()).join() === '主動顯示的中途提示,這是最後的結論。', 'final done after user closed the note');
   }, { settings: { welcomed: true } });
 });
 

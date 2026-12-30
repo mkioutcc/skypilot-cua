@@ -62,9 +62,8 @@ test('open-ended choices require comparing candidates, retaining details and exp
     assert.match(instructions, /open-ended.*compare.*before deciding/i);
     assert.match(instructions, /details.*say.*before leaving/i);
     assert.match(instructions, /explain.*choice.*done/i);
-    assert.match(instructions, /do not narrate intermediate progress/i);
-    assert.match(instructions, /split multi-point answers into several short/i);
-    assert.match(instructions, /avoid covering the center of the main screen/i);
+    assert.match(instructions, /actively highlight them with \{"circle"/i);
+    assert.match(instructions, /add "show":true only when/i);
   }
 });
 
@@ -313,5 +312,8 @@ test('steps are normalized, and unusable ones explain what to fix', () => {
   assert.throws(() => step({ drag: [[1, 1]] }), /Invalid "drag"/);
   assert.throws(() => step({ key: 'hyper+q' }), /Unknown modifier/);
   assert.throws(() => step({ shell: 'dir' }), /Unknown step/);
+  assert.deepEqual(step({ say: 'internal' }), { kind: 'say', text: 'internal' });
+  assert.deepEqual(step({ say: 'visible', show: true }), { kind: 'say', text: 'visible', show: true });
+  assert.deepEqual(step({ say: 'hidden', show: false }), { kind: 'say', text: 'hidden' });
   assert.equal(brief({ drag: Array.from({ length: 40 }, (_, i) => [i, i]) }), '{"drag":"40 points from [0,0] to [39,39]"}');
 });
