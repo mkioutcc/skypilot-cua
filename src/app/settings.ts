@@ -1,6 +1,6 @@
 import { efforts } from '../effort.js';
 import { historyBudgetNames, historyBudgets } from '../history.js';
-import type { ContextBudget, Preferences } from '../preferences.js';
+import type { ContextBudget, Preferences, SpeechEngine } from '../preferences.js';
 import { find } from './bridge.js';
 import type { SettingsState, ToMain } from './messages.js';
 
@@ -32,7 +32,14 @@ const zh = {
   routeStats: '{steps} 步 · 已重用 {uses} 次', retired: '已停用，等待重新學習', forgotten: '已忘記這組步驟',
   open: '開啟與停止', shortcut: '快捷鍵', press: '請按下新的組合鍵…', startWithWindows: '登入 Windows 時在背景啟動',
   pushToTalk: '按住說話快捷鍵', off: '已停用', pttHint: '按住說話，放開送出。建議用單一功能鍵（預設 F8）。按 Delete 停用。',
-  voice: '語音', microphone: '麥克風', systemMic: '系統預設', voiceNote: '語音在這台電腦上辨識，聲音不會上傳。首次使用需下載約 237 MB。',
+  voice: '語音', microphone: '麥克風', systemMic: '系統預設', engine: '辨識引擎', light: '輕量本機', accurate: '高精準本機', cloud: '雲端 API',
+  downloaded: '已下載', firstUse: '首次使用時下載', speechSave: '雲端語音需按「儲存」才會套用',
+  lightHint: 'SenseVoice-Small + Silero VAD（約 229 MB，{status}）。適用所有 Windows 電腦，錄音不離開本機。',
+  accurateHint: 'Qwen3-ASR 0.6B + Silero VAD（約 942 MB，{status}）。支援視窗熱詞，中英混合辨識更準確。建議使用 16 GB 以上記憶體。',
+  lowMemory: '這台電腦有 {gb} GB 記憶體，建議選擇「輕量本機」或「雲端 API」。',
+  cloudHint: '錄音與最近使用的程式名稱會傳送至你設定的 API 服務，不需下載本機模型。預設沿用「模型連線」。',
+  speechModel: '雲端語音模型', enterSpeech: '請輸入雲端語音模型名稱。', testSpeech: '測試語音連線',
+  customSpeech: '自訂語音 API 網址與金鑰', separateKey: '使用不同網址時，請提供該服務的金鑰。',
   diagnostics: '診斷', log: '記錄操作 log', logNote: '只在這台電腦記錄程式名稱、動作與輸入方式、終端讀回狀態、耗時和重問原因，不含輸入文字、視窗標題和截圖。檔案在使用者資料夾的 .skypilot\\logs。',
   notes: '螢幕註記', background: '背景', text: '文字', sample: '看這裡', saved: '已儲存', version: '版本 {version}',
 };
@@ -64,7 +71,14 @@ const en: typeof zh = {
   routeStats: 'Steps: {steps} · Reuses: {uses}', retired: 'Paused until learned again', forgotten: 'Route removed',
   open: 'Open and stop', shortcut: 'Keyboard shortcut', press: 'Press the new shortcut…', startWithWindows: 'Start in the background when you sign in',
   pushToTalk: 'Push-to-talk shortcut', off: 'Off', pttHint: 'Hold to talk, release to send. Use a single function key (default: F8). Press Backspace or Delete to turn off.',
-  voice: 'Voice', microphone: 'Microphone', systemMic: 'System default', voiceNote: 'Speech is recognized on this computer and never uploaded. The first use downloads about 237 MB.',
+  voice: 'Voice', microphone: 'Microphone', systemMic: 'System default', engine: 'Recognition engine', light: 'Light local', accurate: 'Accurate local', cloud: 'Cloud API',
+  downloaded: 'downloaded', firstUse: 'downloads on first use', speechSave: 'Select Save to apply cloud speech settings',
+  lightHint: 'SenseVoice-Small + Silero VAD (about 229 MB, {status}). Works on all Windows PCs. Audio stays on this computer.',
+  accurateHint: 'Qwen3-ASR 0.6B + Silero VAD (about 942 MB, {status}). Uses app names as hints for mixed Chinese and English. Recommended for PCs with 16 GB of RAM or more.',
+  lowMemory: 'This PC has {gb} GB of RAM. Try Light local or Cloud API instead.',
+  cloudHint: 'Sends audio and recent app names to your API service. Uses your model connection by default. No local download.',
+  speechModel: 'Cloud speech model', enterSpeech: 'Enter a cloud speech model name.', testSpeech: 'Test speech connection',
+  customSpeech: 'Custom speech API address and key', separateKey: 'Enter a separate key if you use a different address.',
   diagnostics: 'Diagnostics', log: 'Keep an action log', logNote: 'Records app names, actions, input methods, terminal checks, timing and retry reasons on this computer only. Typed text, window titles and screenshots are never included. Files are in .skypilot\\logs in your user folder.',
   notes: 'Notes on the screen', background: 'Background', text: 'Text', sample: 'Look here', saved: 'Saved', version: 'Version {version}',
 };
@@ -120,7 +134,7 @@ type Page = 'model' | 'work' | 'memory' | 'general';
 let current: Page = 'model';
 const section = (id: Page, ...children: Node[]) => el('section', { id, 'aria-labelledby': `${id}-heading` },
   el('div', { class: 'heading' }, el('h1', { id: `${id}-heading` }, id === 'model' ? t.connection : t[id]),
-    ...(id === 'model' ? [] : [el('small', {}, t.autoSave)])), ...children);
+    ...(id === 'model' ? [] : [el('small', {}, id === 'general' ? t.speechSave : t.autoSave)])), ...children);
 
 function selectPage(page: Page) {
   current = page;
@@ -159,7 +173,7 @@ function speedSettings(isChat: () => boolean) {
   return { element: group(el('div', { class: 'model-speed' }, mode, field(t.effort, select)), note), update };
 }
 
-function modelSection() {
+function modelSection(speechModels: HTMLDataListElement) {
   const { model } = state;
   const url = el('input', { value: model.baseUrl, placeholder: 'https://api.openai.com/v1', spellcheck: 'false', type: 'url' });
   const key = el('input', { type: 'password', autocomplete: 'off' });
@@ -218,6 +232,9 @@ function modelSection() {
     const inherited = !state.model.hasKey && !key.value && state.model.inherited?.name;
     picker.replaceChildren();
     if (inherited) picker.append(el('option', { value: '' }, fill(t.useDefault, { name: inherited })));
+    const candidates = ids.filter(id => /speech|whisper|transcrib|realtime|asr/i.test(id));
+    const suggestions = new Set([...candidates, 'gpt-realtime-whisper', 'gpt-4o-mini-transcribe']);
+    speechModels.replaceChildren(...Array.from(suggestions, value => el('option', { value })));
     if (name && !ids.includes(name)) ids.unshift(name);
     for (const id of ids) picker.append(el('option', { value: id }, id));
     picker.append(manual);
@@ -328,6 +345,85 @@ async function microphones(select: HTMLSelectElement) {
   for (const { deviceId, label } of devices) select.append(el('option', { value: deviceId, selected: deviceId === state.microphone }, label));
 }
 
+function speechSettings(models: HTMLDataListElement) {
+  const { speech } = state;
+  const hint = el('small', { id: 'speech-hint', role: 'status' });
+  const warning = el('small', { class: 'bad' }, fill(t.lowMemory, { gb: String(state.totalMemoryGb) }));
+  const model = el('input', { id: 'speech-model', list: models.id, value: speech.cloudModel, maxlength: '180',
+    placeholder: 'gpt-4o-mini-transcribe / gpt-realtime-whisper', spellcheck: 'false', autocomplete: 'off' });
+  const url = el('input', { id: 'speech-url', type: 'url', value: speech.cloudBaseUrl, maxlength: '500',
+    placeholder: 'https://api.openai.com/v1', spellcheck: 'false' });
+  const key = el('input', { id: 'speech-key', type: 'password', autocomplete: 'off', 'aria-describedby': 'speech-key-hint' });
+  const keyHint = el('small', { id: 'speech-key-hint' });
+  const remove = el('button', { class: 'act remove', type: 'button', click: () => void submit('remove') }, t.forget);
+  const save = el('button', { class: 'act main', type: 'button', click: () => void submit('save') }, t.save);
+  const test = el('button', { class: 'act', type: 'button', click: () => void submit('test') }, t.testSpeech);
+  const result = el('div', { class: 'result', role: 'status' });
+  const details = el('details', { open: !!speech.cloudBaseUrl || speech.hasCloudKey }, el('summary', {}, t.customSpeech),
+    field(t.baseUrl, url), field(t.key, key), el('div', { class: 'actions' }, keyHint, remove));
+  const cloud = el('div', { class: 'cloud' }, field(t.speechModel, model), models, details,
+    el('div', { class: 'actions' }, save, test), result);
+  let engine = speech.engine;
+  const picker = choices<SpeechEngine>(t.engine, 'speech-engine', [['light', t.light], ['accurate', t.accurate], ['cloud', t.cloud]], engine, value => {
+    engine = value;
+    show();
+    if (engine !== 'cloud') void submit('local');
+  });
+  picker.setAttribute('aria-describedby', hint.id);
+  const show = () => {
+    result.textContent = '';
+    cloud.hidden = engine !== 'cloud';
+    warning.hidden = engine !== 'accurate' || state.totalMemoryGb >= 12;
+    hint.textContent = engine === 'cloud' ? t.cloudHint : fill(engine === 'light' ? t.lightHint : t.accurateHint,
+      { status: state.speech.downloaded[engine] ? t.downloaded : t.firstUse });
+    remove.hidden = !state.speech.hasCloudKey;
+    key.placeholder = remove.hidden ? '' : '••••••••••••';
+    keyHint.textContent = remove.hidden ? t.separateKey : t.keySaved;
+  };
+  const submit = async (action: 'save' | 'remove' | 'test' | 'local') => {
+    const saved = state.speech;
+    const draft = action === 'local' || action === 'remove'
+      ? { cloudModel: saved.cloudModel, cloudBaseUrl: saved.cloudBaseUrl, cloudKey: action === 'remove' ? '' : undefined }
+      : { cloudModel: model.value.trim(), cloudBaseUrl: url.value.trim(), cloudKey: key.value.trim() || undefined };
+    if (!draft.cloudModel && (action === 'save' || action === 'test')) {
+      result.className = 'result bad';
+      result.textContent = t.enterSpeech;
+      model.focus();
+      return;
+    }
+    const testing = action === 'test';
+    result.className = 'result';
+    result.textContent = testing ? t.testing : '';
+    const selection = picker.querySelector('input:focus');
+    picker.disabled = true;
+    save.disabled = test.disabled = remove.disabled = true;
+    model.readOnly = url.readOnly = key.readOnly = true;
+    const reply = await sky.ask(testing ? { type: 'test-speech', ...draft } :
+      { type: 'speech', engine: action === 'remove' ? saved.engine : engine, ...draft });
+    picker.disabled = save.disabled = test.disabled = remove.disabled = false;
+    model.readOnly = url.readOnly = key.readOnly = false;
+    if (selection instanceof HTMLInputElement && document.activeElement === document.body) selection.focus({ preventScroll: true });
+    if (reply.ok && reply.state) {
+      state = reply.state;
+      if (action !== 'local') {
+        url.value = state.speech.cloudBaseUrl;
+        key.value = '';
+      }
+      show();
+    }
+    if (action === 'local') {
+      if (!reply.ok) render();
+      toast(reply.ok ? t.saved : reply.detail, !reply.ok);
+    } else {
+      result.className = 'result ' + (reply.ok ? 'good' : 'bad');
+      result.textContent = !reply.ok ? reply.detail : testing ? fill(t.works, { detail: reply.detail ?? '' }) : t.saved;
+    }
+  };
+  cloud.addEventListener('input', () => { result.textContent = ''; });
+  show();
+  return [picker, hint, warning, cloud];
+}
+
 function noteSection() {
   const sample = el('span', { class: 'sample' }, t.sample);
   const { note } = state;
@@ -424,15 +520,16 @@ function render() {
   marks.addEventListener('change', () => void save({ visualMarks: marks.checked }));
   const log = el('input', { id: 'keep-log', type: 'checkbox', checked: state.log, 'aria-describedby': 'keep-log-hint' });
   log.addEventListener('change', () => void save({ log: log.checked }));
+  const speechModels = el('datalist', { id: 'speech-models' });
   find('form', HTMLElement).replaceChildren(
-    modelSection(),
+    modelSection(speechModels),
     section('work', group(choices(t.actionSpeed, 'pace', [['deliberate', t.deliberate], ['balanced', t.balanced], ['fast', t.fast]], state.pace, pace => void save({ pace })),
       el('div', { class: 'field' }, el('label', { class: 'switch' }, t.quiet, background), el('small', { id: 'window-input-hint' }, t.quietNote)),
       el('div', { class: 'field' }, el('label', { class: 'switch' }, t.visualMarks, marks), el('small', { id: 'visual-marks-hint' }, t.visualMarksNote))),
       group(field(t.instructions, instructions))),
     section('memory', memoryField()),
     section('general', group(el('h2', {}, t.open), shortcutField('shortcut'), el('label', { class: 'switch' }, t.startWithWindows, start)),
-      group(el('h2', {}, t.voice), field(t.microphone, select, t.voiceNote), shortcutField('pushToTalk')), noteSection(),
+      group(el('h2', {}, t.voice), ...speechSettings(speechModels), field(t.microphone, select), shortcutField('pushToTalk')), noteSection(),
       group(el('h2', {}, t.diagnostics), el('label', { class: 'switch' }, t.log, log), el('small', { id: 'keep-log-hint' }, t.logNote))),
   );
   selectPage(current);

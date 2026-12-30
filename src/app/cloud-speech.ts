@@ -200,12 +200,13 @@ class Realtime {
         this.item = event.item_id;
         return;
     }
-    if (!this.committed || (this.item && event.item_id && this.item !== event.item_id)) return;
+    if (this.updating || !this.session || (this.item && event.item_id && this.item !== event.item_id)) return;
     switch (event.type) {
       case 'conversation.item.input_audio_transcription.delta':
         this.partial += event.delta ?? '';
         return callbacks.delta(this.partial);
       case 'conversation.item.input_audio_transcription.completed':
+        if (!this.committed) return;
         clearTimeout(this.timeout);
         this.callbacks = undefined;
         return callbacks.completed(event.transcript ?? this.partial);
@@ -362,7 +363,7 @@ export class CloudSpeechBackend implements SpeechBackend {
 
   private words(turn: Turn, text: string, final: boolean) {
     const result = this.convert(normalizeSpeech(text));
-    if (result) this.events.words(result, final, turn.mode, turn.id);
+    if (result || (final && turn.mode === 'open')) this.events.words(result, final, turn.mode, turn.id);
   }
 
   private finish(turn: Turn, text: string) {

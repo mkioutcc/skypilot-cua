@@ -93,6 +93,16 @@ fieldset + small, .switch + small { margin-top: -8px; }
 .picker-row button { min-height: 40px; }
 .model-speed { grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr); gap: 18px; }
 .model-speed select { min-height: 42px; }
+.cloud {
+  display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px;
+  border-bottom: 1px solid var(--line); padding-bottom: 16px;
+  details { border-block: 1px solid var(--line); padding-block: 3px; }
+  details[open] { padding-bottom: 10px; }
+  .field + .field, details .actions { margin-top: 10px; }
+  .actions small { flex: 1 1 190px; }
+}
+#general .choices label { text-align: center; padding: 4px; }
+#speech-hint + .bad { margin-top: -10px; color: #ffd296; }
 #effort-note { white-space: pre-line; }
 @supports (appearance: base-select) {
   #model select, #model select::picker(select) { appearance: base-select; }

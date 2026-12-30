@@ -18,7 +18,7 @@ const hooks = registerHooks({
   resolve(name, context, next) {
     const stub = name === 'electron' ? 'export let shell, BrowserWindow, desktopCapturer, screen; export const utilityProcess = {};' :
       name.endsWith('/speech-model.js') ? 'export const speechReady = async () => true; export let fetchSpeech; export const speechPaths = () => ({});' :
-      name.endsWith('/win32.js') ? 'export const watchForeground = () => ({enabled:0,close(){}}); export let belongsTo, captureRect, desktopReachable, device, foreground, identify, nonActivating, ownedBy, raise, refusesInput, standaloneWindow, toolWindow, windowAt, windowRect, windowVisible, wake;' : undefined;
+      name.endsWith('/win32.js') ? 'export const productNames = () => [], watchForeground = () => ({enabled:0,close(){}}); export let belongsTo, captureRect, desktopReachable, device, foreground, identify, nonActivating, ownedBy, raise, refusesInput, standaloneWindow, toolWindow, windowAt, windowRect, windowVisible, wake;' : undefined;
     return stub ? { url: `data:text/javascript,${encodeURIComponent(stub)}`, shortCircuit: true } : next(name, context);
   },
 });
@@ -361,6 +361,7 @@ for (const type of ['transcription', 'realtime']) test('Realtime ' + type + ' st
       if (m.type === 'input_audio_buffer.append') {
         const size = Buffer.from(m.audio, 'base64').length;
         assert.ok(size > 0 && size <= 48000);
+        if (!bytes) send({ type: 'conversation.item.input_audio_transcription.delta', delta: '打' });
         bytes += size;
         return;
       }
@@ -371,7 +372,7 @@ for (const type of ['transcription', 'realtime']) test('Realtime ' + type + ' st
         if (type === 'realtime') return socket.close();
         return send({ type: prefix + 'failed' });
       }
-      send({ type: prefix + 'delta', delta: '打' });
+      if (commits > 1) send({ type: prefix + 'delta', delta: '打' });
       send({ type: prefix + 'delta', delta: ' 开' });
       send({ type: prefix + 'completed', transcript: '打 开 GitHub ' + commits });
     });
@@ -380,7 +381,8 @@ for (const type of ['transcription', 'realtime']) test('Realtime ' + type + ' st
   const { backend, events } = await cloud(t, provider);
   backend.setMode('ptt', 1, ['GitHub']);
   backend.hear(new Float32Array(17600).fill(.2), 1);
-  await until(() => bytes === 52800);
+  await until(() => bytes === 52800 && events.length === 1);
+  assert.deepEqual(events[0], ['打', false, 'ptt', 1]);
   assert.equal(commits, 0);
   for (const id of [1, 2]) {
     if (id === 2) backend.setMode('ptt', id, ['Chrome']);
@@ -446,6 +448,13 @@ function task(cancelPtt) {
   };
   return { conductor, events, session };
 }
+
+test('speech hints include only short distinct app names, not window titles or system hosts', () => {
+  const { conductor } = task();
+  conductor.userWindow = { app_name: 'Chrome.exe' };
+  conductor.focus.snapshot = () => ['chrome', 'VS Code', 'ShellHost', 'ApplicationFrameHost.exe', 'x,y', '', 'GitHub'].map(app_name => ({ app_name, title: 'private' }));
+  assert.deepEqual(conductor.recentApps(), ['Chrome', 'VS Code', 'GitHub']);
+});
 
 test('typed corrections resume a taken hold without approving stale input', async () => {
   const { conductor, events, session } = task();

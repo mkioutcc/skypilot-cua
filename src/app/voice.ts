@@ -140,7 +140,9 @@ export class Voice {
     if (this.ready) {
       const id = ++this.nextId;
       this.activeId = this.audioTargetId = id;
-      this.backend?.setMode(mode, id, this.config.engine === 'light' ? undefined : this.hotwords?.());
+      if (mode !== 'ptt' || id > this.cancelledThrough) {
+        this.backend?.setMode(mode, id, this.config.engine === 'light' ? undefined : this.hotwords?.());
+      }
       if (this.activeId === id) this.events.state({ state: 'on', mode, id });
     } else {
       this.events.state({ state: 'starting', mode });

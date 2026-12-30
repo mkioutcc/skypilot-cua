@@ -33,7 +33,7 @@
 >
 > 「從 Excel 讀取合計，填入記事本空白文件，不要存檔。」
 
-SkyPilot 透過系統懸浮列、離線語音辨識與 Cua Driver 操作 Windows 桌面。你可以直接開口或打字派工，也可以把它接進 Claude Code、Codex、Cursor 等 AI 開發工具當作視覺操作手。
+SkyPilot 透過系統懸浮列、語音辨識與 Cua Driver 操作 Windows 桌面。你可以直接開口或打字派工，也可以把它接進 Claude Code、Codex、Cursor 等 AI 開發工具當作視覺操作手。
 
 ## 快速開始
 
@@ -52,7 +52,7 @@ npm install -g skypilot-cua
 skypilot app
 ```
 
-首次執行 `skypilot app` 時，程式會自動下載桌面執行環境（約 140 MB）。第一次按下麥克風按鈕時，會自動下載並驗證本機語音模型（約 237 MB）。
+首次執行 `skypilot app` 時，程式會自動下載桌面執行環境（約 140 MB）。首次使用語音時，預設下載並驗證輕量本機模型（約 229 MB）。在「設定 → 一般 → 語音」可改選高精準本機模型（約 942 MB），或自行啟用雲端 API，免下載語音模型。
 
 ### 設定模型
 
@@ -74,7 +74,9 @@ skypilot app
 
 - **背景優先，必要時才借用前景。** 預設「自動」模式會觀察指定視窗，可辨識的控制項直接在背景操作，把滑鼠和鍵盤留給你。遇到需要鍵盤焦點或純像素的區域（例如網頁遠端桌面、小畫家），才切到前景並在任務結束後交還控制。若要操作整個桌面，送出前可按懸浮列上的圖層圖示，從 **自動** 切換為 **前景**。
 - **只指不點，或直接操作。** 請它先在畫面上圈出目標按鈕並附上說明，確認沒問題再讓它執行。回覆和標記會直接放在畫面上的相關位置，文字可以選取或一鍵複製，並保留到你關閉、清除或送出下一個要求。
-- **本機離線中英雙語語音。** 語音辨識使用 `sherpa-onnx` 與 `Paraformer` 串流模型，下載時會做 SHA-256 校驗。錄音與轉文字全部在本機完成。開放麥克風模式下，說出明確的程式名稱後即可開始準備。按住說話模式則等放開按鍵再送出。
+- **輕量本機（預設）。** SenseVoice-Small int8 搭配 Silero VAD，適用於 8 GB 記憶體的 Windows 電腦。支援中英混合與即時預覽。開放麥克風時可先準備工作，按住說話則等放開按鍵才送出。
+- **高精準本機。** Qwen3-ASR 0.6B int8 搭配 Silero VAD，以最近使用的程式名稱作為熱詞，適合中英夾雜的指令。建議使用 16 GB 以上記憶體，放開按鍵或說完一段話後才辨識。兩種本機引擎都會驗證下載檔案大小與 SHA-256，錄音不離開本機。
+- **雲端 API（選用）。** 在語音設定輸入服務支援的模型名稱，按「測試語音連線」驗證，再按「儲存」啟用。預設沿用「模型連線」，也能另設網址與金鑰。模型名稱含 `realtime`（如 `gpt-realtime-whisper`）時使用 WebSocket `/realtime`，其他模型使用 HTTP `POST /audio/transcriptions`。
 - **連用多個控制項。** 模型可在一輪內操作同一個視窗上最多 6 個互相獨立的按鈕或核取方塊。每次點擊前會重新定位。若目標移動或出現同名按鈕，會先讓模型看新畫面。也可以請它等指定文字出現、消失或欄位改變。
 - **連續繪圖。** 支援曲線、圓弧、橢圓及矩形，一批筆畫完成後再看整體結果。原生視窗建議用自動模式，讓 SkyPilot 在需要時借用前景。只允許背景輸入時，部分程式即使收到滑鼠事件也不會留下筆跡。
 - **自訂視覺模型。** 支援相容 OpenAI Responses 或 Chat Completions 的雲端服務、中轉站和本機模型。模型須能讀圖並依照指示回傳 JSON。等待模型超過六秒時，懸浮列會顯示等待秒數。
@@ -141,7 +143,7 @@ flowchart LR
 ## 隱私提醒與進階設定
 
 > [!NOTE]
-> 需要模型判斷時，SkyPilot 會將指令、螢幕畫面與操作結果傳送給你設定的模型服務。操作前請先關閉含有敏感資訊的視窗。語音辨識在下載模型後完全於本機離線執行。
+> 需要模型判斷時，SkyPilot 會將指令、螢幕畫面與操作結果傳送給你設定的模型服務。操作前請先關閉含有敏感資訊的視窗。預設的語音辨識在下載模型後離線執行。只有啟用雲端語音時，錄音和最近使用的程式名稱才會送往語音 API；開放麥克風時先在本機過濾靜音。
 >
 > Windows 懸浮列會在本機記憶體保留最近 5 個前景視窗的識別碼與切換時間。手動任務的首輪請求可附上 30 秒內切換過的程式名稱和視窗識別碼。從螢幕總覽開始時，最多列出 5 個候選視窗，並在可取得時提供原視窗標題、前景文件名稱和網址摘要。近期視窗提示不會自動切換焦點。
 
@@ -170,4 +172,4 @@ npm test
 
 ---
 
-[MIT 授權](https://github.com/mkioutcc/skypilot-cua/blob/main/LICENSE) · 語音辨識採用 [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) 與 [Paraformer](https://www.modelscope.cn/models/damo/speech_paraformer_asr_nat-zh-cn-16k-common-vocab8404-online/summary)。
+[MIT 授權](https://github.com/mkioutcc/skypilot-cua/blob/main/LICENSE) · 本機語音辨識採用 [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx)、[SenseVoice](https://github.com/FunAudioLLM/SenseVoice)、[Qwen3-ASR](https://github.com/QwenLM/Qwen3-ASR) 與 [Silero VAD](https://github.com/snakers4/silero-vad)。

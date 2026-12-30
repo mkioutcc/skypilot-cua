@@ -166,7 +166,7 @@ function labelMic() {
 async function listen() {
   let stream: MediaStream | undefined;
   try {
-    const wanted = { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true };
+    const wanted = { channelCount: 1, echoCancellation: false, noiseSuppression: true, autoGainControl: true };
     stream = await navigator.mediaDevices.getUserMedia({ audio: { ...wanted, ...(microphone ? { deviceId: { ideal: microphone } } : {}) } });
     const context = new AudioContext({ sampleRate: 16000 });
     await context.audioWorklet.addModule(new URL('worklet.js', import.meta.url));

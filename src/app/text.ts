@@ -23,6 +23,7 @@ const zh = {
   cloud: '雲端語音辨識失敗。請到設定檢查語音模型與 API 連線。',
   download: '語音辨識下載失敗。請檢查網路後再按一次麥克風。', engine: '語音辨識無法啟動。仍可打字。',
   welcome: '我看得到螢幕，也能替你操作。試試看：「深色模式要在哪裡開？」\n隨時按 {shortcut} 叫我。',
+  noSpeechModel: '請在「一般」的「語音」設定中輸入雲端語音模型。',
   noModel: '還沒有設定模型。請在設定中填入模型與金鑰。', keyNeeded: '這個 API 網址需要自己的 API 金鑰。', shortcutTaken: '無法使用快捷鍵 {shortcut}。請在設定中換一組。',
   busy: '還有一項工作正在進行。',
 };
@@ -52,6 +53,7 @@ const en: Text = {
   cloud: 'Cloud speech recognition failed. Check the voice model and API connection in Settings.',
   download: 'Speech recognition could not be downloaded. Check the connection and select the microphone again.', engine: 'Speech recognition could not start. You can still type.',
   welcome: 'I can see your screen and work with it. Try: “Where do I turn on dark mode?”\nPress {shortcut} any time.',
+  noSpeechModel: 'Enter a cloud speech model under General → Voice.',
   noModel: 'No model is set up yet. Add one in Settings.', keyNeeded: 'This API address needs its own API key.', shortcutTaken: '{shortcut} is unavailable. Choose a different shortcut in Settings.',
   busy: 'Another task is still running.',
 };

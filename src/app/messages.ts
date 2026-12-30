@@ -71,6 +71,8 @@ export type ToMain =
   | { type: 'memory'; action: 'list' | 'on' | 'off' | 'forget' | 'forget-method'; id?: number }
   | { type: 'load' }
   | { type: 'save'; values: Partial<Omit<Preferences, 'model' | 'speech' | 'welcomed' | 'hidden'>> }
+  | { type: 'speech'; engine: SpeechEngine; cloudModel: string; cloudBaseUrl: string; cloudKey?: string }
+  | { type: 'test-speech'; cloudModel: string; cloudBaseUrl: string; cloudKey?: string }
   | { type: 'models'; baseUrl: string; key?: string }
   | { type: 'model'; name: string; baseUrl: string; key?: string }
   | { type: 'test' };

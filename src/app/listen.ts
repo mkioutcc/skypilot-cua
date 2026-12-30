@@ -33,7 +33,7 @@ export interface SpeechVad {
   acceptWaveform(samples: Float32Array): void;
   isDetected(): boolean;
   isEmpty(): boolean;
-  front(): { samples: Float32Array };
+  front(externalBuffer: boolean): { samples: Float32Array; start?: number };
   pop(): void;
   reset(): void;
 }
@@ -92,6 +92,8 @@ export class Listener {
   private hotwords = '';
   private live = new Utterance();
   private preRoll: Float32Array[] = [];
+  private position = 0;
+  private leadEnd = 0;
   private previewAt = 0;
   private last = '';
   private convert = (text: string) => text;
@@ -112,6 +114,7 @@ export class Listener {
     this.mode = mode;
     this.activeId = id;
     this.hotwords = hotwords.join(',');
+    this.position = 0;
     this.vad.reset();
     this.reset();
   }
@@ -121,6 +124,19 @@ export class Listener {
     this.preRoll = [];
     this.previewAt = 0;
     this.last = '';
+  }
+
+  // Silero can mark the start after the first syllable. Recover only the frames before that offset.
+  private withLead({ samples, start }: { samples: Float32Array; start?: number }) {
+    if (start === undefined || !this.preRoll.length) return samples;
+    const lead = new Utterance();
+    for (const frame of this.preRoll) lead.append(frame);
+    const count = start - (this.leadEnd - lead.length);
+    if (count <= 0 || count > lead.length) return samples;
+    const audio = new Float32Array(count + samples.length);
+    audio.set(lead.audio().subarray(0, count));
+    audio.set(samples, count);
+    return audio;
   }
 
   private decode(samples: Float32Array, final: boolean) {
@@ -139,21 +155,23 @@ export class Listener {
       this.live.append(samples);
       if (this.engine === 'accurate' || this.live.length - this.previewAt < 14400 || rms(samples) < 0.004) return;
     } else {
+      this.position += samples.length;
       this.vad.acceptWaveform(samples);
       while (!this.vad.isEmpty()) {
-        const segment = this.vad.front();
+        // Electron's V8 sandbox cannot wrap a native external ArrayBuffer.
+        const segment = this.vad.front(false);
         this.vad.pop();
-        this.decode(segment.samples, true);
+        this.decode(this.withLead(segment), true);
         this.reset();
       }
-      if (this.engine === 'accurate') return;
       if (!this.vad.isDetected()) {
+        this.leadEnd = this.position;
         this.preRoll.push(samples);
-        if (this.preRoll.length > 4) this.preRoll.shift();
+        if (this.preRoll.length > 8) this.preRoll.shift();
         return;
       }
-      for (const chunk of this.preRoll) this.live.append(chunk);
-      this.preRoll.length = 0;
+      if (this.engine === 'accurate') return;
+      if (!this.live.length) for (const chunk of this.preRoll.slice(-4)) this.live.append(chunk);
       this.live.append(samples);
       if (this.live.length < 16000 || this.live.length - this.previewAt < 12800) return;
     }

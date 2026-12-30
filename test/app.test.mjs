@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { mkdtemp, readdir, readFile, rm, symlink, mkdir, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
 import { homedir, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -462,6 +463,66 @@ test('automatic window input and whole-desktop mode can be selected in settings'
     await until(async () => ownWindow(env.pid)?.visible, 'the restored bar');
     assert.equal(await bar("document.getElementById('capsule').checkVisibility()"), true);
     assert.equal(await bar("document.getElementById('input').value"), '未送出的草稿');
+  });
+});
+
+test('speech settings test drafts, bind encrypted keys to their endpoint and keep cloud opt-in', options, async t => {
+  const calls = [];
+  const api = createServer(async (req, res) => {
+    for await (const _chunk of req) { /* drain the WAV */ }
+    calls.push([req.url, req.headers.authorization]);
+    res.writeHead(200, { 'Content-Type': 'application/json' }).end('{"text":"Chrome"}');
+  });
+  await new Promise(resolve => api.listen(0, '127.0.0.1', resolve));
+  t.after(() => { api.closeAllConnections(); api.close(); });
+  const url = 'http://127.0.0.1:' + api.address().port + '/v1';
+  await withApp(() => assert.fail('No vision request expected'), async ({ env, dir, bar, evaluate, capture }) => {
+    const settings = async expression => (await evaluate('settings', expression))[0];
+    const saved = async () => JSON.parse(await readFile(join(dir, 'settings.json'), 'utf8')).speech;
+    const click = selector => settings('document.querySelector(' + JSON.stringify(selector) + ').click()');
+    const choose = engine => click('input[name=speech-engine][value=' + engine + ']');
+    await invoke(['app'], env);
+    await bar("document.getElementById('settings').click()");
+    await until(() => settings("!!document.querySelector('#speech-model')"), 'speech settings');
+    await click('[aria-controls=general]');
+    assert.equal(await settings("document.querySelector('input[name=speech-engine]:checked').value"), 'light');
+    await settings("document.querySelector('#speech-hint').closest('.group').scrollIntoView()");
+    await delay(240);
+    await capture('settings', 'speech-light.png');
+    await choose('accurate');
+    await until(async () => (await saved()).engine === 'accurate' && await settings("!document.querySelector('#general fieldset').disabled"), 'local tier');
+    assert.match(await settings("document.querySelector('#speech-hint').innerText"), /Qwen3-ASR.*942 MB/);
+    await capture('settings', 'speech-accurate.png');
+    await choose('cloud');
+    await settings("document.querySelector('#speech-model').value = 'whisper-1'");
+    await click('.cloud summary');
+    await settings("document.querySelector('#speech-url').value = '" + url + "'; document.querySelector('#speech-key').value = 'speech-only'");
+    await click('.cloud .act:not(.main,.remove)');
+    await until(() => settings("!!document.querySelector('.cloud .result.good')"), 'successful draft test');
+    assert.equal((await saved()).engine, 'accurate');
+    await click('.cloud .main');
+    await until(async () => (await saved()).engine === 'cloud' && await settings("document.querySelector('.cloud .remove').checkVisibility()"), 'saved cloud model');
+    const secret = (await saved()).cloudKey;
+    assert.ok(secret && !secret.includes('speech-only'));
+    const state = await settings("sky.ask({type:'load'}).then(r => r.state)");
+    assert.equal(state.speech.hasCloudKey, true);
+    assert.equal('cloudKey' in state.speech, false);
+    assert.ok(state.totalMemoryGb > 0);
+    await settings("document.querySelector('#speech-hint').closest('.group').scrollIntoView()");
+    await capture('settings', 'speech-cloud.png');
+    await click('.cloud .act:not(.main,.remove)');
+    await until(async () => calls.length === 2 && await settings("!!document.querySelector('.cloud .result.good')"), 'saved key test');
+    await settings("document.querySelector('#speech-url').value += '/other'");
+    await click('.cloud .act:not(.main,.remove)');
+    await until(() => settings("!!document.querySelector('.cloud .result.bad')"), 'key required for a different URL');
+    assert.deepEqual(calls, Array(2).fill(['/v1/audio/transcriptions', 'Bearer speech-only']));
+    await click('.cloud .remove');
+    await until(async () => (await saved()).cloudKey === '' && (await saved()).cloudBaseUrl === '', 'separate key removed');
+    await until(() => settings("document.querySelector('.cloud .remove').hidden"), 'cleared key indicator');
+    await settings("sky.ask({type:'model',name:'vision',baseUrl:'" + url + "/chat/completions',key:'main-only'})");
+    await click('.cloud .act:not(.main,.remove)');
+    await until(async () => calls.length === 3, 'reused model connection');
+    assert.deepEqual(calls.at(-1), ['/v1/audio/transcriptions', 'Bearer main-only']);
   });
 });
 

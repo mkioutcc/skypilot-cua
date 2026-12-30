@@ -15,7 +15,7 @@ import { Session, type Limits, type Result } from '../session.js';
 import { openTrace, type Trace } from '../trace.js';
 import { Apps, displayLaunch, refersToCurrent, soleTarget, startTarget, WindowWorld } from '../targets.js';
 import { egoRequest, EgoWorld } from '../ego.js';
-import { belongsTo, desktopReachable, device, foreground, identify, ownedBy, captureRect, raise, refusesInput, windowAt, windowRect, windowVisible, wake } from '../win32.js';
+import { belongsTo, desktopReachable, device, foreground, identify, ownedBy, captureRect, productNames, raise, refusesInput, windowAt, windowRect, windowVisible, wake } from '../win32.js';
 import type { Frame } from '../view.js';
 import type { Stage, WindowTarget, World } from '../world.js';
 import { LiveEye } from './eye.js';
@@ -119,6 +119,23 @@ export class Conductor {
     const now = foreground();
     if (!this.busy && now && !this.ours(now) && windowVisible(now)) this.focus.remember(now);
     this.lastUserWindow(now);
+  }
+
+  recentApps(): string[] {
+    const names = new Map<string, string>();
+    for (const window of [this.userWindow, ...this.focus.snapshot()]) {
+      if (!window || window.pid === process.pid) continue;
+      const apps = window.app_name ? [window.app_name] : productNames(window.pid);
+      for (const app of apps) {
+        const name = app.trim().replace(/\.exe$/i, '').replace(/\s+/gu, ' ');
+        if (!/^[\p{L}\p{N}][\p{L}\p{N} .+#_-]{0,39}$/u.test(name) ||
+            /^(?:ShellHost|ApplicationFrameHost|ShellExperienceHost|SearchHost|StartMenuExperienceHost|System|Windows Shell Experience Host|Microsoft Windows Operating System)$/i.test(name)) continue;
+        const key = name.toLowerCase();
+        if (!names.has(key)) names.set(key, name);
+        if (names.size === 8) return [...names.values()];
+      }
+    }
+    return [...names.values()];
   }
 
   clearFocusHistory() { this.focus.clear(); }
