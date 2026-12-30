@@ -1,14 +1,15 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { EventSourceParserStream } from 'eventsource-parser/stream';
 import { z } from 'zod';
-import type { ResponsesSocket } from './socket.js';
+import type { ResponsesSocket, StreamEvent } from './socket.js';
 import type { RequestEvent } from './timing.js';
 import { chatEndpoint, type ModelConfig } from './config.js';
 import type { Preferences } from './preferences.js';
 import { AgentError, groupKeys, StepError } from './contract.js';
 
 export type Message = { role: 'user' | 'assistant'; text: string };
-export type Request = { instructions: string; talk: Message[]; image?: { data: string; mimeType: string }; cacheKey?: string; singleAttempt?: boolean };
+export type Request = { instructions: string; talk: Message[]; image?: { data: string; mimeType: string }; cacheKey?: string;
+  singleAttempt?: boolean; onStream?: (event: StreamEvent) => void };
 export type RelayConfig = ModelConfig & { transport?: Preferences['transport']; fastModel?: string };
 
 /** A retry needs a fresh ledger snapshot, not the request from before the correction. */
@@ -81,9 +82,10 @@ export class ConversationConnection {
       socket = undefined;
     }
     socket ??= await modelSocket(config);
-    return { socket, release: (ok: boolean) => {
+    return { socket, release: (mode: 'cancel' | 'retire' | 'reuse') => {
       if (!socket) return;
-      if (!ok || generation !== this.generation || !socket.readyFor(config, true)) return socket.close();
+      if (mode === 'cancel' || generation !== this.generation) return socket.close();
+      if (mode === 'retire' || !socket.readyFor(config)) return socket.close(true);
       this.idle = { socket, id, expiry: setTimeout(() => this.clear(), 60000).unref() };
     } };
   }
@@ -111,7 +113,7 @@ export class ObjectScanner {
   private parse(start: number): unknown {
     const source = this.text.slice(start, this.at + 1);
     try { return JSON.parse(source); }
-    catch { throw new StepError(`Not valid JSON: ${source.slice(0, 120)}`); }
+    catch { throw new StepError(`Not valid JSON: ${source.slice(0, 120)}`, 'invalid json'); }
   }
 
   push(chunk: string) {
@@ -230,7 +232,7 @@ async function open(config: ModelConfig, request: Request, signal: AbortSignal, 
   const payload = payloadFor(config, request, cacheKey);
   let response: Response;
   try {
-    const persistent = await socket?.request(payload, signal);
+    const persistent = await socket?.request(payload, signal, request.onStream);
     // A cancelled upgrade wait hasn't sent a request. Count the actual create or HTTP fallback.
     signal.throwIfAborted();
     onRequest?.();
@@ -282,7 +284,7 @@ function chatText(value: unknown, streamed: boolean) {
   return (streamed ? choice?.delta : choice?.message)?.content ?? '';
 }
 
-async function* texts(response: Response, chat: boolean): AsyncGenerator<TextEvent> {
+async function* texts(response: Response, chat: boolean, onStream: Request['onStream']): AsyncGenerator<TextEvent> {
   if (!response.body) return;
   if (!response.headers.get('content-type')?.includes('text/event-stream')) {
     const data: unknown = await response.json();
@@ -310,10 +312,14 @@ async function* texts(response: Response, chat: boolean): AsyncGenerator<TextEve
       if (!streamed) yield { kind: 'delta', text: finalText(item.response) };
       return;
     } else if (item.type === 'response.incomplete') {
-      if (incompleteReason(item) !== 'steered') return;
+      if (incompleteReason(item) !== 'steered') {
+        onStream?.('incomplete');
+        return;
+      }
       streamed = false;
       yield { kind: 'steered' };
     } else if (item.type === 'error' || item.type === 'response.failed') {
+      onStream?.('response failed');
       const nested = z.object({ error: problem }).safeParse(item.response).data?.error ?? problem.safeParse(item.error).data;
       throw new Transient(`The model stopped with an error. ${nested?.message.slice(0, 200) ?? ''}`.trim());
     }
@@ -330,7 +336,7 @@ export async function* think(config: RelayConfig, request: Request, signal: Abor
   try {
     yield* streamSteps(config, request, signal, report, connection, batchCursor);
   } finally {
-    if (!socket) connection?.close();
+    if (!socket) connection?.close(!signal.aborted);
   }
 }
 
@@ -351,7 +357,7 @@ async function* streamSteps(config: RelayConfig, request: Request, signal: Abort
       });
       report?.(socket?.owns(response) ? 'connected' : 'headers');
       let started = false;
-      for await (const part of texts(response, chatEndpoint(config.url))) {
+      for await (const part of texts(response, chatEndpoint(config.url), request.onStream)) {
         if (part.kind === 'steered') {
           steered = true;
           scanner = new ObjectScanner();
@@ -366,22 +372,19 @@ async function* streamSteps(config: RelayConfig, request: Request, signal: Abort
           yield step;
         }
       }
-      if (scanner.unfinished) throw new StepError('Your last line was cut off. Use shorter replies.');
-      if (!count) throw new StepError('Reply with JSON lines only.');
+      if (scanner.unfinished) throw new StepError('Your last line was cut off. Use shorter replies.', 'truncated json');
+      if (!count) throw new StepError('Reply with JSON lines only.', 'no actions');
       return;
     } catch (error) {
       if (requested && (signal.aborted || deadline.aborted)) report?.('cancelled');
       signal.throwIfAborted();
       const reason = error instanceof Transient || error instanceof StepError || error instanceof AgentError ? error.message :
         deadline.aborted ? 'The model took too long to answer.' : 'The model connection was interrupted.';
-      // Acceptance can precede both the steered marker and a disconnect.
-      if (steered || (response && socket?.wasSteered(response))) {
-        if (count) throw new StepError(reason);
-        throw new SteeredInterruptedError(reason);
-      }
       // Even a provider error may arrive after a complete action. Surface the
       // partial work to the caller for a fresh observation, never replay it.
-      if (count) throw new StepError(reason);
+      if (count) throw error instanceof StepError ? error : new StepError(reason, 'stream interrupted');
+      // Acceptance can precede both the steered marker and a disconnect.
+      if (steered || (response && socket?.wasSteered(response))) throw new SteeredInterruptedError(reason);
       if (error instanceof AgentError || error instanceof StepError) throw error;
       if (request.singleAttempt || attempt === 3) throw new AgentError(reason);
       await delay(Math.max(error instanceof Transient ? error.after : 0, 400 * 2 ** attempt), undefined, { signal });

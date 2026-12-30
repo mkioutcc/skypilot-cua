@@ -247,7 +247,7 @@ async function begin(background: boolean) {
           leave();
           void conductor.request(message.text).catch(log);
           break;
-        case 'stop': conductor.stop(); break;
+        case 'stop': conductor.stop('bar'); break;
         case 'fold': fold(); break;
         case 'unfold': conductor.acknowledgeBarClick(); show(); break;
         case 'leave': leave(); break;
@@ -305,12 +305,12 @@ async function begin(background: boolean) {
   tray.on('click', () => show());
   tray.setContextMenu(Menu.buildFromTemplate([
     { label: text.open, click: () => show() }, { label: text.settings, click: openSettings }, { type: 'separator' },
-    { label: text.stop, click: () => conductor.stop() }, { label: text.clear, click: () => overlay.erase() }, { label: text.remove, click: remove }, { type: 'separator' },
+    { label: text.stop, click: () => conductor.stop('tray') }, { label: text.clear, click: () => overlay.erase() }, { label: text.remove, click: remove }, { type: 'separator' },
     { label: text.quit, click: () => app.quit() },
   ]));
-  const pause = () => { conductor.stop(); conductor.clearFocusHistory(); silence(); };
-  powerMonitor.on('suspend', pause);
-  powerMonitor.on('lock-screen', pause);
+  const pause = (source: 'suspend' | 'lock') => { conductor.stop(source); conductor.clearFocusHistory(); silence(); };
+  powerMonitor.on('suspend', () => pause('suspend'));
+  powerMonitor.on('lock-screen', () => pause('lock'));
 
   app.on('before-quit', event => {
     if (quitting) return;

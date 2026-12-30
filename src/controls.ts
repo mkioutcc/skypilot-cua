@@ -386,6 +386,6 @@ export function ground(raw: unknown, frame: Frame) {
       }
     }
   }
-  if (!item || (field === 'at' && item.role !== 'Edit')) throw new StepError('No unique current control. Use the new image, not an old reference.');
+  if (!item || (field === 'at' && item.role !== 'Edit')) throw new StepError('No unique current control. Use the new image, not an old reference.', 'reference');
   return { raw: { ...raw, [field]: center(item.rect) }, item };
 }

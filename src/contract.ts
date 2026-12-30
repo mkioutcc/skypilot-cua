@@ -4,7 +4,11 @@ import { curve, ellipse } from './stroke.js';
 export { AgentError } from './agent-error.js';
 
 /** The model wrote a step that cannot run. It gets the message back and another try. */
-export class StepError extends Error {}
+export class StepError extends Error {
+  constructor(message: string, readonly code: 'invalid json' | 'truncated json' | 'no actions' | 'unknown action' |
+    'multiple actions' | 'arguments' | 'out of bounds' | 'reference' | 'stream interrupted' | 'context' = 'context',
+    readonly action?: Verb) { super(message); }
+}
 
 export const goalSchema = z.string().trim().min(1).max(8000);
 export const aliasSchema = z.string().regex(/^[a-zA-Z][a-zA-Z0-9_-]{0,31}$/);
@@ -83,11 +87,11 @@ export function parseChord(text: string): Chord {
   const key = plus ? '+' : parts.pop() ?? '';
   const hold: Modifier[] = [];
   for (const part of parts) {
-    if (!isModifier(part)) throw new StepError(`Unknown modifier in key "${text}".`);
+    if (!isModifier(part)) throw new StepError(`Unknown modifier in key "${text}".`, 'arguments');
     if (!hold.includes(part)) hold.push(part);
   }
   const usable = known.has(key) || /^f([1-9]|1\d|2[0-4])$/.test(key) || /^[!-~]$/.test(key);
-  if (!usable) throw new StepError(`Unknown key "${text}".`);
+  if (!usable) throw new StepError(`Unknown key "${text}".`, 'arguments');
   return { hold, key };
 }
 
@@ -97,17 +101,22 @@ const area = z.tuple([coordinate, coordinate, coordinate, coordinate]);
 const path = z.tuple([point, point], point).refine(points => points.length <= 600);
 const radius = z.number().min(1).max(16384);
 const degrees = z.number().min(-360).max(360);
-const stroke = z.union([
-  z.strictObject({ stroke: path, smooth: z.boolean().optional() })
-    .transform(v => v.smooth ? curve(v.stroke) : v.stroke),
-  z.strictObject({ stroke: z.strictObject({ ellipse: z.tuple([coordinate, coordinate, radius, radius]) }) })
-    .transform(v => ellipse(...v.stroke.ellipse)),
-  z.strictObject({ stroke: z.strictObject({ arc: z.tuple([coordinate, coordinate, radius, radius, degrees, degrees])
-    .refine(([, , , , a, b]) => a !== b && Math.abs(a - b) <= 360) }) })
-    .transform(v => ellipse(...v.stroke.arc)),
-  z.strictObject({ stroke: z.strictObject({ rect: area }) }).transform(({stroke: {rect: [l,t,r,b]}}) =>
-    [[l,t],[r,t],[r,b],[l,b],[l,t]]),
-]).pipe(path);
+const stroke = z.strictObject({
+  stroke: z.union([
+    path,
+    z.strictObject({ ellipse: z.tuple([coordinate, coordinate, radius, radius]) }),
+    z.strictObject({ arc: z.tuple([coordinate, coordinate, radius, radius, degrees, degrees])
+      .refine(([, , , , a, b]) => a !== b && Math.abs(a - b) <= 360) }),
+    z.strictObject({ rect: area }),
+  ]),
+  smooth: z.boolean().optional(),
+}).transform(({ stroke, smooth }) => {
+  if (Array.isArray(stroke)) return smooth ? curve(stroke) : stroke;
+  if ('ellipse' in stroke) return ellipse(...stroke.ellipse);
+  if ('arc' in stroke) return ellipse(...stroke.arc);
+  const [l,t,r,b] = stroke.rect;
+  return [[l,t],[r,t],[r,b],[l,b],[l,t]];
+}).pipe(path);
 const hold = z.array(z.string()).max(4).default([]).transform((keys, ctx) => keys.flatMap(raw => {
   const key = names[raw.toLowerCase()] ?? raw.toLowerCase();
   if (isModifier(key)) return [key];
@@ -216,29 +225,34 @@ function points(step: Step): Point[] {
 }
 
 export function parseStep(raw: unknown, view: Size): Step {
-  if (typeof raw !== 'object' || raw === null) throw new StepError('Each line must be one JSON object.');
+  if (typeof raw !== 'object' || raw === null) throw new StepError('Each line must be one JSON object.', 'arguments');
   // "type" may carry "at"; "point" and "note" labels never collide with other verbs.
   const found = Object.keys(raw).filter(isVerb);
   const [verb, other] = found;
-  if (!verb) throw new StepError(`Unknown step: ${JSON.stringify(raw).slice(0, 120)}`);
-  if (other) throw new StepError(`Write "${verb}" and "${other}" as two lines.`);
-  const parsed = verbs[verb].safeParse(raw);
-  if (!parsed.success) throw new StepError(`Invalid "${verb}": ${parsed.error.issues[0]?.message ?? 'wrong format'}.`);
+  if (!verb) throw new StepError(`Unknown step: ${JSON.stringify(raw).slice(0, 120)}`, 'unknown action');
+  if (other) throw new StepError(`Write "${verb}" and "${other}" as two lines.`, 'multiple actions', verb);
+  let parsed;
+  try { parsed = verbs[verb].safeParse(raw); }
+  catch (error) {
+    if (error instanceof StepError) throw new StepError(error.message, error.code, error.action ?? verb);
+    throw error;
+  }
+  if (!parsed.success) throw new StepError(`Invalid "${verb}": ${parsed.error.issues[0]?.message ?? 'wrong format'}.`, 'arguments', verb);
   const step: Step = parsed.data;
   if (step.kind === 'zoom') {
     const [left, top, right, bottom] = step.area;
     if (right - left < 24 || bottom - top < 24 || right > view.width || bottom > view.height) {
-      throw new StepError('Zoom needs a visible [left,top,right,bottom] region at least 24×24 pixels.');
+      throw new StepError('Zoom needs a visible [left,top,right,bottom] region at least 24×24 pixels.', 'arguments', 'zoom');
     }
   }
   if (step.kind === 'done' && step.evidenceArea) {
     const [left, top, right, bottom] = step.evidenceArea;
     if (!step.proof || left >= right || top >= bottom || right > view.width || bottom > view.height) {
-      throw new StepError('Provide proof and a visible evidenceArea [left,top,right,bottom] in this image.');
+      throw new StepError('Provide proof and a visible evidenceArea [left,top,right,bottom] in this image.', 'arguments', 'done');
     }
   }
   for (const [x, y] of points(step)) {
-    if (x >= view.width || y >= view.height) throw new StepError(`[${x},${y}] is outside the ${view.width}×${view.height} image.`);
+    if (x >= view.width || y >= view.height) throw new StepError(`[${x},${y}] is outside the ${view.width}×${view.height} image.`, 'out of bounds', verb);
   }
   return step;
 }

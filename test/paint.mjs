@@ -61,7 +61,7 @@ function paths({x,y,width,height}) {
     // run below its diameter, the two eye arcs above their diameters.
     const [cx,cy] = point([50,50]);
     const r = Math.floor(height * .32), h = Math.round(r / 2), q = Math.round(r / 4);
-    const face = (shape, points) => ({ action:{stroke:shape}, marks:points.map(([dx,dy])=>[cx+dx,cy+dy]) });
+    const face = (shape, points) => ({ action:{stroke:shape,smooth:true}, marks:points.map(([dx,dy])=>[cx+dx,cy+dy]) });
     const tail = [[81,37],[88,46],[81,58],[88,65]].map(point);
     return [
       face({rect:[cx-2*r,cy-r-12,cx+2*r,cy+r+12]}, [[-2*r,0],[2*r,0],[0,-r-12],[0,r+12]]),

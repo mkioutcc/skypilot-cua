@@ -454,7 +454,8 @@ export class Conductor {
     this.session.steer(words);
   }
 
-  stop() {
+  stop(source: 'bar' | 'tray' | 'command' | 'escape' | 'review' | 'voice' | 'reset' | 'quit' | 'suspend' | 'lock' = 'command') {
+    if (this.session) this.trace?.('stop', { source });
     this.connection.clear();
     this.session?.stop();
     clearTimeout(this.pendingWords);
@@ -465,7 +466,7 @@ export class Conductor {
   answerReview(go: boolean) {
     this.lease?.heard();
     if (go) this.approve?.();
-    else this.stop();
+    else this.stop('review');
   }
 
   /** The first clear words already start the work. The rest of the sentence refines it. */
@@ -477,7 +478,7 @@ export class Conductor {
       if (final || mode === 'ptt') this.spoken = undefined;
       if (mode === 'open' && (!final || words.trim())) return spoken.hear(words, final);
       // Never let an interrupted open-mic guess become a request on timeout.
-      this.stop();
+      this.stop('voice');
     }
     if (!words.trim() || noise.test(words)) return;
     if (this.session) {
@@ -498,12 +499,12 @@ export class Conductor {
 
   /** Reads one key only: whether Escape is down. */
   private watchEscape() {
-    const notice = doubleEscape(() => this.stop());
+    const notice = doubleEscape(() => this.stop('escape'));
     return setInterval(() => notice(device.escapeDown(), this.hand.escaping), 20);
   }
 
   reset() {
-    this.stop();
+    this.stop('reset');
     this.ledger = new ConversationLedger();
     this.last = undefined;
     this.nextForeground = undefined;
@@ -514,7 +515,7 @@ export class Conductor {
 
   async close() {
     this.focus.close();
-    this.stop();
+    this.stop('quit');
     this.hand.release();
     this.hand.restoreLanguage();
     await this.driver.close().catch(() => {});

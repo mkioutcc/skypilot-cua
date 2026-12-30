@@ -1,8 +1,11 @@
 import { once } from 'node:events';
+import type { Socket } from 'node:net';
 import WebSocket from 'ws';
 import { endpointCapabilities, incompleteReason, setSteerCapability, steerCapability, useWebSocket, type RelayConfig } from './model.js';
 
 export type SteerResult = 'accepted' | 'unsupported' | 'failed' | 'unavailable';
+export type StreamEvent = 'draining' | 'drained' | 'drain timeout' | 'drain limit' | 'cancelled' |
+  'peer closed' | 'invalid frame' | 'send failed' | 'response failed' | 'incomplete';
 
 type PendingSteer = { input: string; resolver: PromiseWithResolvers<SteerResult> };
 type TurnPhase =
@@ -14,13 +17,17 @@ type Turn = { model: string; phase: TurnPhase; enqueue: (line: string) => void; 
 
 const unsupportedSteer = /steering_not_supported|steer.*not.*support|unsupported.*steer|unknown.*(?:event|type)|invalid.*type/i;
 const rejectedSteer = /response\.steer|response_not_active|already completed/i;
+const maxDrains = 2;
+const drainTimeoutMs = 10_000;
 
 /** One conversation per connection. Keep store=false and the same bounded
  * context as HTTP: don't retain old screenshots through previous_response_id. */
 export class ResponsesSocket {
   private socket?: WebSocket;
+  private transport?: Socket;
   private readonly streams = new WeakMap<Response, Turn>();
   private activeTurn?: Turn;
+  private readonly drains = new Map<WebSocket, (reason: StreamEvent) => void>();
   private connecting?: Promise<WebSocket | undefined>;
   private completed = false;
 
@@ -31,9 +38,9 @@ export class ResponsesSocket {
   get awaitingHandshake(): boolean { return this.socket?.readyState === WebSocket.CONNECTING; }
   get currentModel() { return this.activeTurn?.model ?? this.config.model; }
 
-  readyFor(config: RelayConfig, parking = false) {
+  readyFor(config: RelayConfig) {
     const finished = this.completed && !this.activeTurn;
-    return (finished || (parking && !!this.activeTurn?.draining)) && this.socket?.readyState === WebSocket.OPEN &&
+    return (finished || !!this.activeTurn?.draining) && this.socket?.readyState === WebSocket.OPEN &&
       config.url === this.config.url && config.apiKey === this.config.apiKey &&
       config.model === this.config.model && config.transport === this.config.transport && useWebSocket(config);
   }
@@ -41,7 +48,7 @@ export class ResponsesSocket {
   async steer(input: string): Promise<SteerResult> {
     const turn = this.activeTurn;
     if (steerCapability(this.config.url, this.currentModel) === 'unsupported') return 'unsupported';
-    if (!turn || this.socket?.readyState !== WebSocket.OPEN) return 'unavailable';
+    if (!turn || turn.draining || this.socket?.readyState !== WebSocket.OPEN) return 'unavailable';
     const { phase } = turn;
     if (phase.kind === 'steering' || phase.kind === 'switching' || (phase.kind === 'starting' && phase.pending)) return 'unavailable';
     const pending = { input, resolver: Promise.withResolvers<SteerResult>() };
@@ -62,9 +69,9 @@ export class ResponsesSocket {
   }
 
   private endTurn(turn: Turn) {
+    clearTimeout(turn.draining);
     if (this.activeTurn !== turn) return;
     this.activeTurn = undefined;
-    clearTimeout(turn.draining);
     const { phase } = turn;
     if (phase.kind === 'starting') phase.pending?.resolver.resolve('failed');
     if (phase.kind === 'steering') phase.resolver.resolve('failed');
@@ -79,7 +86,8 @@ export class ResponsesSocket {
   }
 
   private async connect(signal: AbortSignal) {
-    this.close();
+    // Detach any draining tail instead of sharing the wire or blocking the next turn.
+    this.close(true);
     const caps = endpointCapabilities(this.config.url);
     const target = new URL(this.config.url);
     target.protocol = target.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -89,6 +97,7 @@ export class ResponsesSocket {
         perMessageDeflate: false, handshakeTimeout: 1500, maxPayload: 4 << 20,
       });
       this.socket = socket;
+      socket.once('upgrade', response => { this.transport = response.socket; });
       socket.on('error', () => socket.terminate());
       await once(socket, 'open', { signal });
       caps.websocket = 'supported';
@@ -103,7 +112,7 @@ export class ResponsesSocket {
 
   /** Fall back to HTTP only before sending. An interrupted reply must obey the
    * normal stream retry rules instead of silently resubmitting after a click. */
-  async request(body: { model?: string }, signal: AbortSignal) {
+  async request(body: { model?: string }, signal: AbortSignal, report?: (event: StreamEvent) => void) {
     // A session's eager handshake outlives individual turns. Let a correction
     // stop waiting without consuming the probe or cancelling the next turn's socket.
     if (this.connecting && this.socket && this.awaitingHandshake) {
@@ -116,32 +125,51 @@ export class ResponsesSocket {
     if (!connection || connection.readyState !== WebSocket.OPEN) return;
     let turn!: Turn;
     const encode = new TextEncoder();
-    const terminate = () => {
-      this.endTurn(turn);
+    let terminated = false;
+    let cancelled = false;
+    let finish: ((error?: Error) => void) | undefined;
+    const terminate = (reason: StreamEvent) => {
+      if (terminated) return;
+      terminated = true;
+      this.drains.delete(connection);
       connection.terminate();
+      report?.(reason);
+      finish?.(new Error('Response stream closed.'));
     };
+    const abort = () => terminate('cancelled');
     const events = new ReadableStream<Uint8Array>({
       start: controller => {
         this.completed = false;
         turn = { model: body.model ?? this.config.model, phase: { kind: 'starting' }, enqueue: line => controller.enqueue(encode.encode(line)) };
         this.activeTurn = turn;
         let size = 0;
+        let done = false;
         const complete = (error?: Error) => {
-          signal.removeEventListener('abort', terminate);
+          if (done) return;
+          done = true;
+          signal.removeEventListener('abort', abort);
           connection.off('message', message);
           connection.off('close', closed);
           this.endTurn(turn);
+          this.drains.delete(connection);
           if (error) connection.terminate();
-          if (turn.draining) return;
+          if (turn.draining || cancelled) {
+            if (this.socket !== connection) connection.terminate();
+            return;
+          }
           if (error) controller.error(error);
           else controller.close();
         };
-        const closed = () => complete(new Error('Response stream closed.'));
+        finish = complete;
+        const closed = () => {
+          if (!terminated) report?.('peer closed');
+          complete(new Error('Response stream closed.'));
+        };
         const message = (data: WebSocket.RawData) => {
           try {
             const raw = data.toString();
             size += raw.length;
-            if (size > 8 << 20) return closed();
+            if (size > 8 << 20) return terminate('invalid frame');
             const item = JSON.parse(raw);
             const { phase } = turn;
             if (item.type === 'response.created') {
@@ -157,7 +185,10 @@ export class ResponsesSocket {
             const terminal = !steered && ['response.completed', 'response.incomplete', 'response.failed', 'error'].includes(item.type);
             if (terminal && this.activeTurn === turn) this.completed = item.type === 'response.completed';
             if (turn.draining) {
-              if (terminal) complete();
+              if (terminal) {
+                report?.(item.type === 'response.completed' ? 'drained' : item.type === 'response.incomplete' ? 'incomplete' : 'response failed');
+                complete();
+              } else turn.draining.refresh();
               return;
             }
             const line = 'data: ' + JSON.stringify(item) + '\n\n';
@@ -188,21 +219,22 @@ export class ResponsesSocket {
             }
             turn.enqueue(line);
             if (terminal) complete();
-          } catch { closed(); }
+          } catch { terminate('invalid frame'); }
         };
-        signal.addEventListener('abort', terminate, { once: true });
+        signal.addEventListener('abort', abort, { once: true });
         connection.on('message', message);
         connection.once('close', closed);
-        connection.send(JSON.stringify({ type: 'response.create', ...body }), err => { if (err) terminate(); });
+        connection.send(JSON.stringify({ type: 'response.create', ...body }), err => { if (err) terminate('send failed'); });
       },
       cancel: () => {
+        cancelled = true;
         if (this.activeTurn !== turn) return;
         if (signal.aborted || turn.phase.kind === 'steering' ||
-            (turn.phase.kind === 'starting' && turn.phase.pending)) return terminate();
-        // A complete JSON line often precedes response.completed by one packet.
-        // Discard the tail while the app observes the result. Never wait for
-        // it to start new work or reuse this connection before the terminal.
-        turn.draining = setTimeout(terminate, 450).unref();
+            (turn.phase.kind === 'starting' && turn.phase.pending)) return terminate('cancelled');
+        if (this.drains.size >= maxDrains) this.drains.values().next().value!('drain limit');
+        this.drains.set(connection, terminate);
+        turn.draining = setTimeout(() => terminate('drain timeout'), drainTimeoutMs).unref();
+        report?.('draining');
       },
     });
     const response = new Response(events, { headers: { 'Content-Type': 'text/event-stream' } });
@@ -210,11 +242,18 @@ export class ResponsesSocket {
     return response;
   }
 
-  close() {
+  close(allowDrain = false) {
     this.completed = false;
-    this.socket?.terminate();
+    if (!allowDrain) for (const terminate of this.drains.values()) terminate('cancelled');
+    if (!this.activeTurn?.draining) {
+      this.socket?.terminate();
+      if (this.activeTurn) this.endTurn(this.activeTurn);
+    } else {
+      this.transport?.unref();
+      this.activeTurn = undefined;
+    }
     this.socket = undefined;
+    this.transport = undefined;
     this.connecting = undefined;
-    if (this.activeTurn) this.endTurn(this.activeTurn);
   }
 }

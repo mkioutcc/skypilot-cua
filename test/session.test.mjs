@@ -227,6 +227,40 @@ test('zoom ends a turn without input, maps a crop click once and then restores t
   assert.equal(picture(requests[2]),picture(requests[0]));
 });
 
+test('model-supplied smooth preserves precise shapes and only interpolates freehand paths', async () => {
+  const world = new Fake('window');
+  const shapes = [{rect:[370,210,600,400]}, {ellipse:[435,275,18,22]}, {ellipse:[535,275,18,22]},
+    {arc:[485,325,85,45,25,155]}, [[635,270],[645,260],[655,250],[665,245],[675,250]]];
+  const {result, requests} = await play([shapes.map(stroke => ({stroke, smooth:true})), [verified]], world);
+  assert.equal(result.kind, 'done', result.reason);
+  assert.equal(requests.length, 2);
+  assert.equal(world.sent.length, 5);
+  assert.deepEqual(world.sent[0].path, [[370,210],[600,210],[600,400],[370,400],[370,210]]);
+  assert.deepEqual(world.sent[1].path[0], [453,275]);
+  assert.deepEqual(world.sent[3].path.at(-1), [408,344]);
+  assert.ok(world.sent[4].path.length > shapes[4].length);
+});
+
+test('guidance preserves followsDrag while wait and review break it', async () => {
+  for (const verb of ['stroke', 'drag']) {
+    for (const [middle, expected] of [
+      [{ say: 'next mark' }, true],
+      [{ wait: 1 }, undefined],
+      [{ review: 'Continue drawing' }, undefined],
+    ]) {
+      const world = new Fake('window');
+      const batch = [{ [verb]: [[100, 100], [180, 100]] }, middle, { [verb]: [[180, 100], [180, 180]] }];
+      const { result, requests } = await play([batch, [verified]], world,
+        { stage: { phase() {}, show() {}, async review() {} } });
+      assert.equal(result.kind, 'done', result.reason);
+      assert.equal(requests.length, 2);
+      assert.equal(world.sent.length, 2);
+      assert.equal(world.sent[0].followsDrag, undefined);
+      assert.equal(world.sent[1].followsDrag, expected);
+    }
+  }
+});
+
 test('a zoomed stroke stays inside its source region, including interpolated points', async () => {
   const {world} = visualWindow();
   const zoom = {zoom:[100,100,300,260]};
@@ -907,9 +941,10 @@ async function socketRelay(t) {
   await once(server, 'listening');
   const url = 'http://127.0.0.1:' + server.address().port + '/responses';
   async function run(model, respond, { connections: expected = 1, kind = 'done' } = {}) {
-    const world = new Fake(), requests = [], steers = [];
+    const world = new Fake(), requests = [], steers = [], log = [];
     const session = new Session({ model: async () => ({ url, model, apiKey: 'fixture', transport: 'websocket' }),
-      execute: true, instructions: '', maxTurns: 4, timeoutMs: 4000 }, 'check the view');
+      execute: true, instructions: '', maxTurns: 4, timeoutMs: 4000,
+      trace: (event, detail) => log.push({event, ...detail}) }, 'check the view');
     let connections = 0;
     const connected = socket => {
       connections++;
@@ -926,11 +961,108 @@ async function socketRelay(t) {
     server.off('connection', connected);
     assert.equal(result.kind, kind, result.reason);
     assert.equal(connections, expected);
-    assert.equal(result.metrics.cancelledRequests, 0);
-    return { world, requests, steers, result };
+    assert.equal(result.metrics.cancelledRequests, kind === 'stopped' ? 1 : 0);
+    return { world, requests, steers, result, log };
   }
   return { url, run };
 }
+
+test('a fresh view proceeds before the old array finishes, discards late actions and drains after task completion', async t => {
+  const {run} = await socketRelay(t);
+  let tail, first;
+  const {world, requests, log} = await run('slow', (message, n, session, send, socket) => {
+    if (n === 1) {
+      first = socket;
+      tail = send;
+      return send({type:'response.output_text.delta', delta:'{"steps":[{"click":[30,30]},{"zoom":[10,10,50,50]}'});
+    }
+    send({type:'response.completed', response:complete([verified])});
+  }, {connections:2});
+  assert.equal(requests.length, 2);
+  assert.equal(first.readyState, first.OPEN);
+  const closed = once(first, 'close');
+  tail({type:'response.output_text.delta', delta:',{"click":[45,45]}]}'});
+  tail({type:'response.completed', response:complete([])});
+  await closed;
+  assert.deepEqual(world.sent.map(step => step.at), [[30,30]]);
+  assert.deepEqual(log.filter(e => e.event === 'stream').map(e => [e.turn,e.reason]), [[1,'draining'],[1,'drained']]);
+});
+
+test('a local stop aborts both the current response and a discarded tail immediately', async t => {
+  const {run} = await socketRelay(t);
+  const closed = [];
+  const {world, log} = await run('stop', (message, n, session, send, socket) => {
+    closed.push(once(socket, 'close', {signal:AbortSignal.timeout(1500)}));
+    if (n === 1) return send({type:'response.output_text.delta', delta:'{"click":[30,30]}{"zoom":[10,10,50,50]}'});
+    session.stop();
+  }, {connections:2, kind:'stopped'});
+  await Promise.all(closed);
+  assert.deepEqual(sent(world), ['click']);
+  assert.equal(log.find(e => e.event === 'end').stop, 'local');
+  assert.equal(log.filter(e => e.reason === 'cancelled').length, 2);
+});
+
+const wsTextFrame = text => {
+  const body = Buffer.from(text);
+  const head = body.length < 126 ? Buffer.from([0x81, body.length])
+    : Buffer.from([0x81, 126, body.length >> 8, body.length & 255]);
+  return Buffer.concat([head, body]);
+};
+
+test('a corrupt WebSocket frame stops later actions in the same packet', async t => {
+  const { run } = await socketRelay(t);
+  const { world, requests, log } = await run('corrupt', (message, n, _session, send, socket) => {
+    if (n === 1) {
+      socket._socket.write(Buffer.concat([
+        wsTextFrame(JSON.stringify({ type: 'response.output_text.delta', delta: '{"click":[30,30]}\n' })),
+        wsTextFrame('not json'),
+        wsTextFrame(JSON.stringify({ type: 'response.output_text.delta', delta: '{"click":[80,80]}\n' })),
+        wsTextFrame(JSON.stringify({ type: 'response.completed', response: complete([]) })),
+      ]));
+      return;
+    }
+    send({ type: 'response.completed', response: complete([verified]) });
+  }, { connections: 2 });
+  assert.equal(requests.length, 2);
+  assert.deepEqual(world.sent.map(step => step.at), [[30, 30]]);
+  assert.deepEqual(log.filter(e => e.event === 'stream').map(e => [e.turn, e.reason]), [[1, 'invalid frame']]);
+});
+
+test('a detached draining tail exits immediately even when the peer ignores close frames', async t => {
+  const { createHash } = await import('node:crypto');
+  const { spawn } = await import('node:child_process');
+  const { createServer } = await import('node:http');
+  const sockets = new Set();
+  const server = createServer();
+  server.on('upgrade', (req, socket) => {
+    sockets.add(socket);
+    socket.on('close', () => sockets.delete(socket));
+    const accept = createHash('sha1').update(req.headers['sec-websocket-key'] + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64');
+    socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
+    socket.once('data', () => {
+      socket.write(wsTextFrame(JSON.stringify({ type: 'response.output_text.delta', delta: '{"click":[1,1]}' })));
+      setTimeout(() => {
+        if (!socket.destroyed) socket.write(wsTextFrame(JSON.stringify({ type: 'response.completed', response: complete([]) })));
+      }, 150);
+    });
+  });
+  t.after(() => { for (const s of sockets) s.destroy(); server.close(); });
+  await once(server.listen(0, '127.0.0.1'), 'listening');
+  const url = `http://127.0.0.1:${server.address().port}/responses`;
+  const script = `import { ResponsesSocket } from './dist/socket.js';
+    const ws = new ResponsesSocket({ url: ${JSON.stringify(url)}, model: 'm', apiKey: 'k', transport: 'websocket' });
+    const res = await ws.request({ model: 'm' }, new AbortController().signal);
+    const reader = res.body.getReader();
+    await reader.read();
+    await reader.cancel();
+    ws.close(true);
+    setTimeout(() => {}, 350);`;
+  const child = spawn(process.execPath, ['--input-type=module', '-e', script], { cwd: process.cwd(), stdio: ['ignore', 'pipe', 'pipe'] });
+  let err = '';
+  child.stderr.on('data', chunk => { err += chunk; });
+  const [code] = await once(child, 'exit', { signal: AbortSignal.timeout(4000) });
+  assert.equal(code, 0, err);
+});
 
 test('native steering replaces partial JSON on the same socket and records the correction before the successor steps', async t => {
   const { url, run } = await socketRelay(t);
@@ -993,7 +1125,7 @@ test('complete old steps wait for the steer decision and only run on rejection',
 test('an accepted steer survives a disconnect or failed successor before the first step', async t => {
   const { run } = await socketRelay(t);
   for (const failure of ['disconnect', 'failed']) {
-    const { requests, result } = await run(failure, (message, n, session, send, socket) => {
+    const { requests, result, log } = await run(failure, (message, n, session, send, socket) => {
       if (n > 1) return send({ type: 'response.completed', response: complete([verified]) });
       if (message.type === 'response.create') {
         session.steer('use the replacement view');
@@ -1005,6 +1137,8 @@ test('an accepted steer survives a disconnect or failed successor before the fir
       send({ type: 'response.created', response: { id: 'new' } });
       send({ type: 'response.failed', response: { error: { message: 'interrupted' } } });
     }, { connections: failure === 'disconnect' ? 2 : 1 });
+    assert.deepEqual(log.filter(e => e.event === 'stream').map(e => e.reason),
+      [failure === 'disconnect' ? 'peer closed' : 'response failed']);
     assert.equal(requests.length, 2);
     assert.equal(result.metrics.turns, 1);
     assert.match(JSON.stringify(requests[1].input), /use the replacement view/);
@@ -1263,6 +1397,23 @@ test('invalid steps get feedback and another try, but not forever', async () => 
   const broken = await play([[{ fly: true }]], new Fake());
   assert.equal(broken.result.kind, 'failed');
   assert.equal(broken.requests.length, 4);
+});
+
+test('invalid actions are classified without logging model text or executing ambiguous shapes', async () => {
+  const log = [];
+  for (const turns of [
+    [[{stroke:{rect:[1,2,3,4]},smooth:true,extra:'private'}], [{click:[5000,1]}], [{private:'private'}], [verified]],
+    [[{key:'bogus'}], [{zoom:[0,0,10,10]}], [{done:'ok',evidenceArea:[0,0,50,50]}], [verified]],
+  ]) {
+    const world = new Fake();
+    const {result} = await play(turns, world, {options:{trace:(event,detail) => log.push({event,...detail})}});
+    assert.equal(result.kind, 'done');
+    assert.deepEqual(world.sent, []);
+  }
+  assert.deepEqual(log.filter(e=>e.event==='invalid').map(e=>[e.reason,e.action]),
+    [['arguments','stroke'],['out of bounds','click'],['unknown action',undefined],
+      ['arguments','key'],['arguments','zoom'],['arguments','done']]);
+  assert.doesNotMatch(JSON.stringify(log), /private/);
 });
 
 test('a refused background step never gets replayed on the visible desktop', async () => {

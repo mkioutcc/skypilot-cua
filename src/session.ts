@@ -13,7 +13,7 @@ import { draftRequest, exactTask, fieldChanged, fieldMatches, sameWindow } from 
 import { ConversationLedger } from './ledger.js';
 import { focusImage, zoomImage, type Lens } from './lens.js';
 import { annotateFrame, WindowPixels } from './som.js';
-import type { ResponsesSocket } from './socket.js';
+import type { ResponsesSocket, StreamEvent } from './socket.js';
 import { diagnostics, parseQuery, type Query } from './terminal.js';
 import { Timing, type RequestEvent } from './timing.js';
 import type { Trace } from './trace.js';
@@ -242,8 +242,8 @@ export class Session {
       else outcome = { kind: 'failed', reason: error instanceof AgentError ? error.message : `Unexpected problem: ${error instanceof Error ? error.message : 'unknown'}` };
     }
     this.pixels = undefined;
-    if (loan) loan.release(!signal.aborted && (outcome.kind === 'done' || outcome.kind === 'blocked'));
-    else this.socket?.close();
+    if (loan) loan.release(signal.aborted ? 'cancel' : outcome.kind === 'done' || outcome.kind === 'blocked' ? 'reuse' : 'retire');
+    else this.socket?.close(!signal.aborted);
     this.socket = undefined;
     this.enter('closing');
     await this.computer?.close().catch(() => {});
@@ -265,6 +265,7 @@ export class Session {
     await world?.close().catch(() => {});
     const { requests, cancelledRequests } = this.timing.status();
     this.trace('end', { kind: outcome.kind, turns: this.turns, requests, cancelledRequests, inputs: this.dispatched,
+      stop: outcome.kind !== 'stopped' ? undefined : timeout?.aborted ? 'timeout' : caller.aborted ? 'caller' : 'local',
       foregroundLoans: this.stats.foregroundLoans, modelMs: Math.round(this.modelMs), observeMs: this.stats.observeMs, inputMs: this.stats.inputMs,
       firstActionMs: this.stats.firstActionMs ?? undefined, terminalSubmissions: this.stats.terminalSubmissions,
       terminalWaitMs: this.stats.terminalWaitMs, uncertainInputs: this.stats.uncertainInputs, captures: this.stats.captures,
@@ -511,7 +512,9 @@ export class Session {
     const view = (uiDiff ? uiDiff + '\n' : '') + now + displays + destination + pinned + start + (this.turns === 1 && world.note ? `\n[${world.note}]` : '') +
       (this.computer?.context ?? '') + schema + '\n' + directives;
     const talk = this.ledger.buildMessages(this.words.final ? this.words.text : '', this.corrections, [], view);
-    const request = { instructions: this.rules, cacheKey: this.ledger.id, talk, image: image.data ? image : undefined };
+    const turn = this.turns;
+    const onStream = (reason: StreamEvent) => this.trace('stream', { turn, reason });
+    const request = { instructions: this.rules, cacheKey: this.ledger.id, talk, image: image.data ? image : undefined, onStream };
     const record = this.timing.record(this.turns, Buffer.byteLength(image.data, 'base64'));
     const report = (event: RequestEvent) => {
       if (event === 'request' || event === 'connected' || event === 'headers') this.steerPhase = 'thinking';
@@ -1106,7 +1109,7 @@ export class Session {
             throw new StepError('No matching unconfirmed pixel edit. Inspect the current view first.');
           }
           if (step.kind === 'zoom' && (!final || acted)) { ended = 'look first'; break; }
-          const previous = steps.at(-1);
+          const previous = steps.findLast(step => !isGuidance(step));
           if (step.kind === 'drag' && previous?.kind === 'drag' && previous.stroke === step.stroke) step.followsDrag = true;
           // Pending corrections were not part of this reply, even if a live steer was attempted.
           const delivered = this.corrections.length - this.pendingSteers.length;
@@ -1149,7 +1152,7 @@ export class Session {
             // Scope this to consecutive literal clicks in this reply. A wait,
             // a control, a new observation or a failed input ends the sequence.
             const pixelClick = plain && !target && !step.localEdit && !seen.controls?.items.some(c => contains(c.rect, step.at));
-            if (pixelClick && lastPixelClick && steps.at(-2) === lastPixelClick) step.followsPixelClick = true;
+            if (pixelClick && lastPixelClick && previous === lastPixelClick) step.followsPixelClick = true;
             if (world.kind === 'desktop') this.stage.foreground?.(true, channel(step) === 'keyboard');
             try {
               assisted = (await followAction(this.stage, reuse ? 'navigate' : step.kind, () =>
@@ -1245,6 +1248,7 @@ export class Session {
         task = undefined;
         fromMemory = false;
         this.navigation?.cancel(!revision.aborted);
+        if (signal.aborted) ended = 'stopped';
         signal.throwIfAborted();
         ended = stale.signal.aborted ? 'view changed while thinking' : revision.aborted && !(error instanceof AgentError) ? 'new words' :
           error instanceof InputLanguageError ? 'keyboard layout' : error instanceof Changed ? error.reason :
@@ -1275,6 +1279,7 @@ export class Session {
           fact = error.message + (error instanceof Unsent ? ' No input sent.' : ' Delivery uncertain. Do not repeat the action.') +
             ' Remaining actions cancelled. Inspect the new view before choosing another action.';
         } else if (error instanceof StepError) {
+          this.trace('invalid', { turn: this.turns, reason: error.code, action: error.action });
           if (++confused > 3) throw new AgentError(`The model could not continue: ${error.message}`);
           fact = error.message + (nativeStep ? ' Inspect the earlier Cua receipts. Do not replay them.' :
             acted ? ' The steps before it were sent.' : ' Nothing was sent.');
@@ -1291,7 +1296,7 @@ export class Session {
         if (this.liveSteerReset) resetCompletion(preTurnSaid);
         const timing = local ? undefined : this.timing.samples.at(-1);
         this.trace('turn', { turn: this.turns, view: initialView, local, steps: steps.length, inputs: acted, ended,
-          firstTextMs: timing?.firstTextMs, validStepMs: timing?.validStepMs, ms: Math.round(performance.now() - began) });
+          transport: timing?.transport, firstTextMs: timing?.firstTextMs, validStepMs: timing?.validStepMs, ms: Math.round(performance.now() - began) });
         if (written.length) this.tell('assistant', written.join('\n'));
       }
       if (stale.signal.aborted) {
