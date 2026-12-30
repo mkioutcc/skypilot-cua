@@ -1,6 +1,6 @@
 import type { Point, Rect } from '../contract.js';
 import type { Hold } from '../lease.js';
-import type { Preferences } from '../preferences.js';
+import type { LocalSpeechEngine, Preferences, SpeechEngine } from '../preferences.js';
 import type { Phase } from '../world.js';
 
 export type Look = { background: string; text: string };
@@ -12,7 +12,7 @@ export type Microphone =
   | { state: 'on'; mode: VoiceMode; id: number }
   | { state: 'flushing'; id: number }
   | { state: 'downloading'; share: number; mode: VoiceMode }
-  | { state: 'failed'; reason: 'denied' | 'missing' | 'download' | 'engine' };
+  | { state: 'failed'; reason: 'denied' | 'missing' | 'download' | 'engine' | 'cloud' };
 
 export type ToBar =
   | { type: 'activity'; name: string; returned?: boolean; ms?: number }
@@ -62,14 +62,17 @@ export type ToOverlay =
   | { type: 'release' };
 export type FromOverlay = { type: 'ready' } | { type: 'erase'; id?: number } | { type: 'touch'; on: boolean } | { type: 'copy'; text: string };
 
-export type SettingsState = Omit<Preferences, 'model' | 'welcomed' | 'hidden'> & {
-  locale: string; version: string;
+export type SettingsState = Omit<Preferences, 'model' | 'speech' | 'welcomed' | 'hidden'> & {
+  locale: string; version: string; totalMemoryGb: number;
+  speech: { engine: SpeechEngine; cloudModel: string; cloudBaseUrl: string; hasCloudKey: boolean; downloaded: Record<LocalSpeechEngine, boolean> };
   model: { name: string; baseUrl: string; hasKey: boolean; inherited?: { name: string; host: string; effort?: string; chat: boolean } };
 };
 export type ToMain =
   | { type: 'memory'; action: 'list' | 'on' | 'off' | 'forget' | 'forget-method'; id?: number }
   | { type: 'load' }
-  | { type: 'save'; values: Partial<Omit<Preferences, 'model' | 'welcomed' | 'hidden'>> }
+  | { type: 'save'; values: Partial<Omit<Preferences, 'model' | 'speech' | 'welcomed' | 'hidden'>> }
+  | { type: 'speech'; engine: SpeechEngine; cloudModel: string; cloudBaseUrl: string; cloudKey?: string }
+  | { type: 'test-speech'; cloudModel: string; cloudBaseUrl: string; cloudKey?: string }
   | { type: 'models'; baseUrl: string; key?: string }
   | { type: 'model'; name: string; baseUrl: string; key?: string }
   | { type: 'test' };

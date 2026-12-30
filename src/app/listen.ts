@@ -2,12 +2,14 @@ import { lstatSync, readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import type { LocalSpeechEngine } from '../preferences.js';
+import { normalizeSpeech, rms, traditionalConverter, Utterance } from './speech.js';
 import type { VoiceMode } from './messages.js';
 
 /** Runs in its own process, so recognition never delays the pointer or the interface. */
 export type ToListener =
-  | { type: 'load'; folder: string; traditional: boolean }
-  | { type: 'mode'; mode: VoiceMode; id: number }
+  | { type: 'load'; engine: LocalSpeechEngine; folder: string; vadPath: string; traditional: boolean }
+  | { type: 'mode'; mode: VoiceMode; id: number; hotwords?: string[] }
   | { type: 'audio'; samples: Float32Array; id: number }
   | { type: 'flush'; id: number };
 export type FromListener =
@@ -16,14 +18,25 @@ export type FromListener =
   | { type: 'flushed'; id: number }
   | { type: 'failed' };
 
+export { normalizeSpeech };
+
 type Stream = {
   acceptWaveform(input: { samples: Float32Array; sampleRate: number }): void;
-  setOption(name: string, value: string): void;
+  setOption?(name: string, value: string): void;
 };
-type Recognizer = {
-  createStream(): Stream; isReady(stream: Stream): boolean; decode(stream: Stream): void; isEndpoint(stream: Stream): boolean;
-  reset(stream: Stream): void; getResult(stream: Stream): { text: string };
-};
+export interface OfflineEngine {
+  createStream(): Stream;
+  decode(stream: Stream): void;
+  getResult(stream: Stream): { text: string };
+}
+export interface SpeechVad {
+  acceptWaveform(samples: Float32Array): void;
+  isDetected(): boolean;
+  isEmpty(): boolean;
+  front(externalBuffer: boolean): { samples: Float32Array; start?: number };
+  pop(): void;
+  reset(): void;
+}
 
 /** Let ONNX Runtime sleep between audio chunks, keeping both threads during inference. */
 function cpuProvider() {
@@ -39,15 +52,29 @@ function cpuProvider() {
   return 'cpu';
 }
 
-function loadRecognizer(folder: string) {
+export function loadListener(engine: LocalSpeechEngine, folder: string, vadPath: string, words: Words, flushed: (id: number) => void) {
   const require = createRequire(import.meta.url);
-  const { OnlineRecognizer }: { OnlineRecognizer: new (config: object) => Recognizer } = require('sherpa-onnx-node');
-  return new OnlineRecognizer({
-    featConfig: { sampleRate: 16000, featureDim: 80 },
-    modelConfig: { paraformer: { encoder: join(folder, 'encoder.int8.onnx'), decoder: join(folder, 'decoder.int8.onnx') }, tokens: join(folder, 'tokens.txt'), numThreads: 2, provider: cpuProvider(), debug: 0 },
-    decodingMethod: 'greedy_search',
-    enableEndpoint: 1, rule1MinTrailingSilence: 2.4, rule2MinTrailingSilence: 0.9, rule3MinUtteranceLength: 30,
+  const { OfflineRecognizer, Vad }: {
+    OfflineRecognizer: new (config: object) => OfflineEngine;
+    Vad: new (config: object, seconds: number) => SpeechVad;
+  } = require('sherpa-onnx-node');
+  const model = engine === 'light' ? {
+    senseVoice: { model: join(folder, 'model.int8.onnx'), language: '', useInverseTextNormalization: 1 }, tokens: join(folder, 'tokens.txt'),
+  } : {
+    qwen3Asr: {
+      convFrontend: join(folder, 'conv_frontend.onnx'), encoder: join(folder, 'encoder.int8.onnx'), decoder: join(folder, 'decoder.int8.onnx'),
+      tokenizer: join(folder, 'tokenizer'), maxNewTokens: 256, maxTotalLen: 512,
+    }, tokens: '',
+  };
+  const provider = cpuProvider();
+  const recognizer = new OfflineRecognizer({
+    featConfig: { sampleRate: 16000, featureDim: 80 }, modelConfig: { ...model, numThreads: 2, provider, debug: 0 },
   });
+  const vad = new Vad({
+    sileroVad: { model: vadPath, threshold: 0.45, minSilenceDuration: 0.65, minSpeechDuration: 0.25, windowSize: 512, maxSpeechDuration: 20 },
+    sampleRate: 16000, numThreads: 1, provider, debug: 0,
+  }, 30);
+  return new Listener(engine, recognizer, vad, words, flushed);
 }
 
 export function joinSpeech(left: string, right: string): string {
@@ -57,95 +84,165 @@ export function joinSpeech(left: string, right: string): string {
   return `${left} ${right}`;
 }
 
+type Words = (text: string, final: boolean, mode: VoiceMode, id: number) => void;
+
+// SenseVoice re-decodes the entire utterance. Limit previews, not the final recording.
+const maxPreviewSamples = 160000;
+
 export class Listener {
-  private stream: Stream;
   private mode: VoiceMode = 'open';
   private activeId = 0;
-  private buffered = '';
+  private hotwords = '';
+  private live = new Utterance();
+  private preRoll: Float32Array[] = [];
+  private position = 0;
+  private leadEnd = 0;
+  private previewAt = 0;
+  private lastPreviewMs = 0;
+  private previewPending = false;
   private last = '';
   private convert = (text: string) => text;
 
   constructor(
-    folder: string,
-    private readonly words: (text: string, final: boolean, mode: VoiceMode, id: number) => void,
-    private readonly recognizer: Recognizer = loadRecognizer(folder),
-    private readonly flushed: (id: number) => void = () => {},
-  ) {
-    this.stream = recognizer.createStream();
-  }
+    private readonly engine: LocalSpeechEngine,
+    private readonly recognizer: OfflineEngine,
+    private readonly vad: SpeechVad,
+    private readonly words: Words,
+    private readonly flushed: (id: number) => void,
+    private readonly now = () => performance.now(),
+  ) {}
 
   async useTraditional() {
-    const { Converter } = await import('opencc-js');
-    this.convert = Converter({ from: 'cn', to: 'tw' });
+    this.convert = await traditionalConverter();
   }
 
-  setMode(mode: VoiceMode, id: number) {
+  setMode(mode: VoiceMode, id: number, hotwords: string[] = []) {
     this.mode = mode;
     this.activeId = id;
+    this.hotwords = hotwords.join(',');
+    this.position = 0;
+    this.vad.reset();
     this.reset();
   }
 
-  private decode(samples: Float32Array) {
-    this.stream.acceptWaveform({ samples, sampleRate: 16000 });
-    while (this.recognizer.isReady(this.stream)) this.recognizer.decode(this.stream);
-    // Chinese can come out with gaps between characters.
-    const { text } = this.recognizer.getResult(this.stream);
-    const lower = text.toLowerCase().replace(/(?<=[\u3400-\u9fff])\s+(?=[\u3400-\u9fff])/gu, '').replace(/\s+/g, ' ').trim();
-    // Keep the original characters across PTT pauses. A word such as 头发
-    // can span decoder endpoints and needs both halves to become 頭髮.
-    return this.mode === 'ptt' ? lower : this.convert(lower);
+  private reset() {
+    this.live = new Utterance();
+    this.preRoll = [];
+    this.previewAt = 0;
+    this.lastPreviewMs = 0;
+    this.previewPending = false;
+    this.last = '';
   }
 
-  hear(samples: Float32Array, id: number) {
-    if (id !== this.activeId) return;
-    const text = this.decode(samples);
-    const ended = this.recognizer.isEndpoint(this.stream);
+  // Silero can mark the start after the first syllable. Recover only the frames before that offset.
+  private withLead({ samples, start }: { samples: Float32Array; start?: number }) {
+    if (start === undefined || !this.preRoll.length) return samples;
+    const lead = new Utterance();
+    for (const frame of this.preRoll) lead.append(frame);
+    const count = start - (this.leadEnd - lead.length);
+    if (count <= 0 || count > lead.length) return samples;
+    const audio = new Float32Array(count + samples.length);
+    audio.set(lead.audio().subarray(0, count));
+    audio.set(samples, count);
+    return audio;
+  }
+
+  private decode(samples: Float32Array, final: boolean) {
+    const stream = this.recognizer.createStream();
+    if (this.engine === 'accurate' && this.hotwords) stream.setOption?.('hotwords', this.hotwords);
+    stream.acceptWaveform({ samples, sampleRate: 16000 });
+    this.recognizer.decode(stream);
+    const text = this.convert(normalizeSpeech(this.recognizer.getResult(stream).text));
+    if (text && (final || text !== this.last)) this.words(text, final, this.mode, this.activeId);
+    this.last = text;
+  }
+
+  hear(samples: Float32Array, id: number, deferPreview = false) {
+    if (!id || id !== this.activeId) return;
     if (this.mode === 'ptt') {
-      // An endpoint restarts the decoder, not the user's sentence.
-      const combined = joinSpeech(this.buffered, text);
-      if (ended && text) this.buffered = combined;
-      if (combined && combined !== this.last) this.words(this.convert(combined), false, 'ptt', id);
-      this.last = combined;
+      this.live.append(samples);
+      if (this.engine === 'accurate') return;
     } else {
-      if (text && (ended || text !== this.last)) this.words(text, ended, 'open', id);
-      this.last = ended ? '' : text;
+      this.position += samples.length;
+      this.vad.acceptWaveform(samples);
+      while (!this.vad.isEmpty()) {
+        // Electron's V8 sandbox cannot wrap a native external ArrayBuffer.
+        const segment = this.vad.front(false);
+        this.vad.pop();
+        this.previewPending = false;
+        this.decode(this.withLead(segment), true);
+        this.reset();
+      }
+      if (!this.vad.isDetected()) {
+        this.leadEnd = this.position;
+        this.preRoll.push(samples);
+        if (this.preRoll.length > 8) this.preRoll.shift();
+        return;
+      }
+      if (this.engine === 'accurate') return;
+      if (!this.live.length) for (const chunk of this.preRoll.slice(-4)) this.live.append(chunk);
+      this.live.append(samples);
+      if (this.live.length < 16000) return;
     }
-    if (ended) this.recognizer.reset(this.stream);
+    if (this.live.length > maxPreviewSamples) return;
+    // At 16 samples/ms, wait for at least four times the last decode's duration in audio.
+    const baseStep = this.mode === 'ptt' ? 14400 : 12800;
+    const step = Math.max(baseStep, Math.ceil(this.lastPreviewMs * 4 * 16));
+    if (this.live.length - this.previewAt < step || (this.mode === 'ptt' && rms(samples) < 0.004)) return;
+    this.previewPending = true;
+    if (deferPreview) return true;
+    this.runPreview();
+  }
+
+  runPreview() {
+    if (!this.previewPending || !this.activeId) return;
+    this.previewPending = false;
+    if (this.live.length > maxPreviewSamples) return;
+    this.previewAt = this.live.length;
+    const start = this.now();
+    this.decode(this.live.audio(), false);
+    this.lastPreviewMs = this.now() - start;
   }
 
   flush(id: number) {
-    if (id !== this.activeId) return this.flushed(id);
-    // Paraformer otherwise waits for a full chunk, even after inputFinished().
-    // This stream is discarded on release, so a later press starts in streaming mode.
-    this.stream.setOption('is_final', '1');
-    // Give the streaming decoder enough right context to emit the final syllables.
-    const text = joinSpeech(this.buffered, this.decode(new Float32Array(6400)));
-    if (text) this.words(this.convert(text), true, 'ptt', id);
+    if (!id || id !== this.activeId || this.mode !== 'ptt') return this.flushed(id);
+    this.previewPending = false;
+    if (this.live.length >= 1600) {
+      const samples = this.live.audio();
+      // SenseVoice can hallucinate a filler word on digital silence.
+      if (rms(samples) > 0) this.decode(samples, true);
+    }
     this.activeId = 0;
     this.reset();
     this.flushed(id);
   }
-
-  private reset() {
-    this.stream = this.recognizer.createStream();
-    this.buffered = this.last = '';
-  }
 }
 
-const port = process.parentPort as Electron.ParentPort | undefined;
+const port = process.parentPort;
 if (port) {
   let listener: Listener | undefined;
+  let previewTimer: NodeJS.Immediate | undefined;
   const send = (message: FromListener) => port.postMessage(message);
   port.on('message', ({ data }: { data: ToListener }) => {
     void (async () => {
       try {
+        if (data.type !== 'audio' && previewTimer) {
+          clearImmediate(previewTimer);
+          previewTimer = undefined;
+        }
         if (data.type === 'load') {
-          listener = new Listener(data.folder, (text, final, mode, id) => send({ type: 'words', text, final, mode, id }),
-            undefined, id => send({ type: 'flushed', id }));
+          listener = loadListener(data.engine, data.folder, data.vadPath, (text, final, mode, id) => send({ type: 'words', text, final, mode, id }),
+            id => send({ type: 'flushed', id }));
           if (data.traditional) await listener.useTraditional();
           send({ type: 'ready' });
-        } else if (data.type === 'audio') listener?.hear(data.samples, data.id);
-        else if (data.type === 'mode') listener?.setMode(data.mode, data.id);
+        } else if (data.type === 'audio') {
+          if (listener?.hear(data.samples, data.id, true) && !previewTimer) {
+            previewTimer = setImmediate(() => {
+              previewTimer = undefined;
+              try { listener?.runPreview(); } catch { send({ type: 'failed' }); }
+            });
+          }
+        } else if (data.type === 'mode') listener?.setMode(data.mode, data.id, data.hotwords);
         else if (data.type === 'flush') listener?.flush(data.id);
       } catch {
         send({ type: 'failed' });

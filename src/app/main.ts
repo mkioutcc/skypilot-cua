@@ -1,10 +1,12 @@
 import { app, BrowserWindow, clipboard, globalShortcut, ipcMain, Menu, nativeImage, powerMonitor, safeStorage, screen, session, shell, Tray } from 'electron';
 import { appendFileSync, mkdirSync } from 'node:fs';
+import { totalmem } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
 import { chatEndpoint, loadProvider } from '../config.js';
-import { connection, desktopModel, listModels } from './provider.js';
+import { connection, desktopModel, desktopSpeechProvider, listModels, speechConnection } from './provider.js';
+import { cloudApiRoot, testCloudSpeech } from './cloud-speech.js';
 import { hold } from '../control.js';
 import { AgentError } from '../contract.js';
 import { manageMemory } from '../memory.js';
@@ -16,8 +18,9 @@ import { Conductor } from './conductor.js';
 import { page } from './eye.js';
 import type { FromBar, FromOverlay, Reply, ReplyTone, SettingsState, ToMain } from './messages.js';
 import { parseAccelerator, type KeySpec } from './shortcut.js';
+import { speechReady } from './speech-model.js';
 import { fill, texts } from './text.js';
-import { Voice } from './voice.js';
+import { Voice, type SpeechConfig } from './voice.js';
 import { Bar, Overlay } from './windows.js';
 
 const asset = (name: string) => fileURLToPath(new URL(`../../app/${name}`, import.meta.url));
@@ -49,6 +52,10 @@ const fromBar = z.discriminatedUnion('type', [
   z.object({ type: z.literal('drag'), x: z.int(), y: z.int() }),
   z.object({ type: z.literal('dock'), corner: z.enum(['left', 'center', 'right']).optional() }),
 ]);
+const speechDraft = z.object({
+  cloudModel: z.string().trim().max(180), cloudBaseUrl: z.string().trim().max(500), cloudKey: z.string().trim().max(8000).optional(),
+});
+const speechSettings = speechDraft.extend({ engine: z.enum(['light', 'accurate', 'cloud']) });
 const fromOverlay = z.discriminatedUnion('type', [
   z.object({ type: z.literal('ready') }), z.object({ type: z.literal('erase'), id: z.number().optional() }), z.object({ type: z.literal('touch'), on: z.boolean() }),
   z.object({ type: z.literal('copy'), text: z.string().max(32000) }),
@@ -94,13 +101,17 @@ async function begin(background: boolean) {
       overlay.style(preferences.note);
     },
   });
+  const speechConfig = (): SpeechConfig => {
+    const { engine } = preferences.speech;
+    return engine === 'cloud' ? { engine, connect: () => desktopSpeechProvider(preferences, text.noSpeechModel, text.keyNeeded) } : { engine };
+  };
   const voice: Voice = new Voice(/^zh-(tw|hk|mo|hant)/i.test(locale), {
     state: mic => {
       bar.send({ type: 'mic', mic, open: voice.open });
       if (mic.state === 'failed') overlay.reply(text[mic.reason], 'problem');
     },
     words: (words, final, mode) => conductor.hear(words, final, mode),
-  });
+  }, speechConfig(), () => conductor.recentApps());
 
   const pendingOnFirstShow: [string, ReplyTone][] = [];
   const show = (force = false) => {
@@ -188,10 +199,13 @@ async function begin(background: boolean) {
   };
 
   const state = async (): Promise<SettingsState> => {
-    const { model: own, welcomed: _welcomed, hidden: _hidden, ...rest } = preferences;
+    const { model: own, speech: { cloudKey, ...speech }, welcomed: _welcomed, hidden: _hidden, ...rest } = preferences;
     const inherited = await loadProvider({}).then(m => ({ name: m.model ?? '', host: new URL(m.url).host,
       effort: m.effort, chat:chatEndpoint(m.url) }), () => undefined);
-    return { ...rest, locale, version, model: { name: own.name, baseUrl: own.baseUrl, hasKey: Boolean(own.key), inherited } };
+    const [light, accurate] = await Promise.all([speechReady('light'), speechReady('accurate')]);
+    return { ...rest, locale, version, totalMemoryGb: Math.round(totalmem() / 1073741824),
+      speech: { ...speech, hasCloudKey: Boolean(cloudKey), downloaded: { light, accurate } },
+      model: { name: own.name, baseUrl: own.baseUrl, hasKey: Boolean(own.key), inherited } };
   };
 
   const answer = async (message: ToMain): Promise<Reply> => {
@@ -203,6 +217,9 @@ async function begin(background: boolean) {
       }
       case 'load': return { ok: true, state: await state() };
       case 'save': {
+        if ('model' in message.values || 'speech' in message.values || 'hidden' in message.values || 'welcomed' in message.values) {
+          return { ok: false, detail: 'Not allowed.' };
+        }
         const before = preferences;
         const next = { ...before, ...message.values };
         if (next.shortcut !== before.shortcut || next.pushToTalk !== before.pushToTalk) {
@@ -220,6 +237,37 @@ async function begin(background: boolean) {
         hello();
         return { ok: true, state: await state() };
       }
+      case 'speech': {
+        const draft = speechSettings.parse(message);
+        const saved = preferences.speech;
+        const { engine, cloudModel } = draft;
+        let cloudBaseUrl = draft.cloudBaseUrl;
+        let cloudKey = saved.cloudKey;
+        if (cloudBaseUrl) cloudApiRoot(cloudBaseUrl);
+        if (draft.cloudKey === '') {
+          cloudKey = cloudBaseUrl = '';
+        } else {
+          if (engine === 'cloud' && !cloudModel) throw new AgentError(text.noSpeechModel);
+          if (engine === 'cloud' || draft.cloudKey || cloudBaseUrl !== saved.cloudBaseUrl) {
+            const provider = await speechConnection(preferences.model, saved, draft, text.keyNeeded);
+            if (draft.cloudKey) {
+              cloudBaseUrl ||= provider.baseUrl;
+              cloudKey = safeStorage.encryptString(draft.cloudKey).toString('base64');
+              if (cloudKey.length > 8000 || cloudBaseUrl.length > 500) throw new AgentError(text.keyNeeded);
+            }
+          }
+        }
+        update({ speech: { engine, cloudModel, cloudBaseUrl, cloudKey } });
+        voice.configure(speechConfig());
+        return { ok: true, state: await state() };
+      }
+      case 'test-speech': {
+        const draft = speechDraft.parse(message);
+        if (!draft.cloudModel) throw new AgentError(text.noSpeechModel);
+        const provider = await speechConnection(preferences.model, preferences.speech, draft, text.keyNeeded);
+        const ms = await testCloudSpeech({ ...provider, model: draft.cloudModel });
+        return { ok: true, detail: `${(ms / 1000).toFixed(1)} s` };
+      }
       case 'models': {
         const provider = await connection(preferences.model, message, text.keyNeeded);
         return { ok: true, models: await listModels(provider) };
@@ -228,6 +276,7 @@ async function begin(background: boolean) {
         if (message.key !== '') await connection(preferences.model, message, text.keyNeeded);
         const key = message.key === undefined ? preferences.model.key : message.key ? safeStorage.encryptString(message.key).toString('base64') : '';
         update({ model: { name: message.name.trim(), baseUrl: message.baseUrl.trim(), key } });
+        if (preferences.speech.engine === 'cloud' && !preferences.speech.cloudKey) voice.configure(speechConfig());
         return { ok: true, state: await state() };
       }
       case 'test': {

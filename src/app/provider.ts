@@ -4,6 +4,7 @@ import { chatEndpoint, loadModel, loadProvider, modelUrl, type ModelConfig } fro
 import { AgentError } from '../contract.js';
 import type { RelayConfig } from '../model.js';
 import type { Preferences } from '../preferences.js';
+import { cloudApiRoot } from './cloud-speech.js';
 
 const endpoint = (baseUrl: string) => modelUrl(baseUrl || 'https://api.openai.com/v1');
 const decrypt = async (key: string) => (await safeStorage.decryptStringAsync(Buffer.from(key, 'base64'))).result;
@@ -33,6 +34,32 @@ export async function connection(saved: Preferences['model'], draft: { baseUrl: 
   });
   if (baseUrl && inherited.url !== modelUrl(baseUrl)) throw new AgentError(keyNeeded);
   return inherited;
+}
+
+type SpeechDraft = { cloudBaseUrl: string; cloudKey?: string };
+
+export async function speechConnection(savedModel: Preferences['model'], savedSpeech: Preferences['speech'], draft: SpeechDraft, keyNeeded: string) {
+  const address = draft.cloudBaseUrl.trim();
+  const root = address ? cloudApiRoot(address) : '';
+  if (draft.cloudKey === undefined && savedSpeech.cloudKey) {
+    if (!root || root !== cloudApiRoot(savedSpeech.cloudBaseUrl)) throw new AgentError(keyNeeded);
+    return { baseUrl: root, apiKey: await decrypt(savedSpeech.cloudKey) };
+  }
+  if (draft.cloudKey && (root || savedModel.baseUrl)) {
+    return { baseUrl: root || cloudApiRoot(savedModel.baseUrl), apiKey: draft.cloudKey };
+  }
+  const main = await connection(savedModel, { baseUrl: savedModel.key ? savedModel.baseUrl : '' }, keyNeeded);
+  const baseUrl = cloudApiRoot(main.url);
+  if (root && root !== baseUrl) throw new AgentError(keyNeeded);
+  return { baseUrl, apiKey: draft.cloudKey || main.apiKey };
+}
+
+export async function desktopSpeechProvider(preferences: Preferences, missingModel: string, missingKey: string) {
+  const { speech } = preferences;
+  const model = speech.cloudModel.trim();
+  if (!model) throw new AgentError(missingModel);
+  const provider = await speechConnection(preferences.model, speech, { cloudBaseUrl: speech.cloudBaseUrl }, missingKey);
+  return { ...provider, model };
 }
 
 const catalogue = z.object({ data: z.array(z.object({ id: z.string().trim().min(1).max(180) })) });
