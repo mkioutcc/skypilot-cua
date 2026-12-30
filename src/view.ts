@@ -49,12 +49,15 @@ export function pathCells(grid: Grid, path: Point[], pad = 0, cells = new Set<nu
 }
 
 /** A blinking caret or a spinner next to the target does not invalidate a plan. A moved control does. */
-export function targetMoved(seen: Grid, now: Grid, at: Point, step?: Input, ink?: ReadonlySet<number>) {
+export function targetMoved(seen: Grid, now: Grid, at: Point, step?: Input,
+  drawn?: { base: Grid; ink: ReadonlySet<number> }) {
   if (changedCells(seen, now, { at, reach: 3 }) <= 9) return false;
-  // Ignore only cells along earlier strokes in this turn while checking the rest of the view.
-  if (step?.kind === 'drag' && step.stroke && ink?.size &&
-      changedCells(seen, now, { at, reach: 3 }, visible, ink) <= 9 &&
-      changedCells(seen, now, undefined, visible, ink) <= seen.columns * seen.rows * 0.02) return false;
+  // Ignore only cells along earlier strokes in this turn; check the target
+  // against seen and the surrounding/whole view against the post-focus base.
+  if (step?.kind === 'drag' && step.stroke && drawn?.ink.size &&
+      changedCells(seen, now, { at, reach: 3 }, visible, drawn.ink) <= 9 &&
+      changedCells(drawn.base, now, { at, reach: 10 }, visible, drawn.ink) <= 16 &&
+      changedCells(drawn.base, now, undefined, visible, drawn.ink) <= drawn.base.columns * drawn.base.rows * 0.02) return false;
   // An earlier click can repaint the neighbourhood of the next one. Keep
   // comparing the target itself and the layout to the agent's original view.
   if (step?.kind === 'click' && step.followsPixelClick &&

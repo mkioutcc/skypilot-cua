@@ -7,14 +7,14 @@ import { channel } from './input.js';
 import { Lease, type Desk } from './lease.js';
 import type { Trace } from './trace.js';
 import { belongsTo, captureRect, desktopReachable, device, foreground, identify, nonActivating, ownedBy, raise, refusesInput, standaloneWindow, windowAt, windowVisible } from './win32.js';
-import { pathCells, sameView, targetMoved, type Frame } from './view.js';
+import { pathCells, sameView, targetMoved, type Frame, type Grid } from './view.js';
 import { Changed, NeedsDesktop, Taken } from './world.js';
 
 export type Assistance = { hand: Hand; lease: Lease; shield: Shell['shield'] };
 export const desk: Desk = { foreground, raise: window => !refusesInput(window) && raise(window), pid: window => identify(window)?.pid, visible: windowVisible };
 
-// Physical bounds and accumulated ink of this frame's strokes, valid only within its focus lease.
-const drawingState = new WeakMap<Frame, { bounds: Rect; ink: Set<number> }>();
+// Physical bounds, post-focus base grid, and accumulated ink of this frame's strokes, valid only within its focus lease.
+const drawingState = new WeakMap<Frame, { bounds: Rect; base: Grid; ink: Set<number> }>();
 
 // The CLI, like the desktop host, must recognize its own last input between
 // consecutive gestures. Never share this history with another task.
@@ -45,7 +45,7 @@ export async function borrow(pid: number, window: number, signal: AbortSignal, r
     const entry = seen && address?.entry(step, seen);
     if (!seen || (!entry && target && !frame.grid.columns)) throw new Changed('No comparable target image. No input sent.', 'view unavailable');
     if (!sameView(seen, frame)) throw new Changed('The target window or its dimensions changed.', 'window changed');
-    if (!entry && target && targetMoved(seen.grid, frame.grid, target, step, saved?.ink)) {
+    if (!entry && target && targetMoved(seen.grid, frame.grid, target, step, saved)) {
       throw new Changed('Pixels near the target changed since the last observation. No input sent. Inspect the new image.', 'target pixels changed');
     }
     check();
@@ -86,7 +86,7 @@ export async function borrow(pid: number, window: number, signal: AbortSignal, r
     if (drawing && area) {
       const ink = saved?.ink ?? new Set<number>();
       pathCells(seen.grid, step.path, 1, ink);
-      drawingState.set(seen, { bounds: area, ink });
+      drawingState.set(seen, { bounds: area, base: saved?.base ?? frame.grid, ink });
     }
     address?.sent(step, seen);
   }, { pointer: !!step && channel(step) === 'pointer', continuing: step?.kind === 'drag' && step.followsDrag });

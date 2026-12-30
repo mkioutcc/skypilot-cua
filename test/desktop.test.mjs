@@ -128,31 +128,42 @@ test('keys never go to a window the user switched to, but follow a window the st
 });
 
 test('own stroke ink allows overlapping strokes while menus and ordinary drags stay blocked', () => {
-  const blank = () => ({ columns: 100, rows: 75, light: new Uint8Array(7500).fill(255) });
+  const blank = (columns = 100, rows = 75) => ({ columns, rows, light: new Uint8Array(columns * rows).fill(255) });
   const paint = (grid, cells) => { for (const i of cells) grid.light[i] = 40; };
   const fillBox = (grid, left, top, right, bottom) => {
     for (let y = top; y <= bottom; y++) grid.light.fill(40, y * grid.columns + left, y * grid.columns + right + 1);
   };
   const seen = blank();
+  const base = blank();
+  fillBox(base, 0, 0, 99, 3); // title bar changed on foreground activation
   const prior = [[110, 160], [160, 160], [110, 172], [160, 172], [110, 184], [160, 184]];
-  const ink = pathCells(seen, prior, 1);
+  const drawn = { base, ink: pathCells(seen, prior, 1) };
   const stroke = { kind: 'drag', stroke: true, path: [[135, 172], [260, 172]], hold: [] };
   const drag = { kind: 'drag', path: [[135, 172], [260, 172]], hold: [] };
 
   const withSwatch = blank();
+  fillBox(withSwatch, 0, 0, 99, 3);
   paint(withSwatch, pathCells(seen, prior));
-  fillBox(withSwatch, 2, 2, 4, 4);
-  assert.equal(targetMoved(seen, withSwatch, [135, 172], stroke, ink), false);
-  assert.equal(targetMoved(seen, withSwatch, [135, 172], drag, ink), true);
+  fillBox(withSwatch, 2, 6, 4, 8);
+  assert.equal(targetMoved(seen, withSwatch, [135, 172], stroke, drawn), false);
+  assert.equal(targetMoved(seen, withSwatch, [135, 172], drag, drawn), true);
 
   const menuElsewhere = blank();
+  fillBox(menuElsewhere, 0, 0, 99, 3);
   paint(menuElsewhere, pathCells(seen, prior));
   fillBox(menuElsewhere, 34, 18, 46, 30);
-  assert.equal(targetMoved(seen, menuElsewhere, [300, 180], stroke, ink), true);
+  assert.equal(targetMoved(seen, menuElsewhere, [300, 180], stroke, drawn), true);
 
   const menuOverStroke = blank();
-  fillBox(menuOverStroke, 10, 14, 34, 34);
-  assert.equal(targetMoved(seen, menuOverStroke, [135, 172], stroke, ink), true);
+  fillBox(menuOverStroke, 0, 0, 99, 3);
+  fillBox(menuOverStroke, 10, 14, 30, 34);
+  assert.equal(targetMoved(seen, menuOverStroke, [135, 172], stroke, drawn), true);
+
+  const wideSeen = blank(160, 100);
+  const wideDrawn = { base: blank(160, 100), ink: pathCells(wideSeen, prior, 1) };
+  const smallMenuOverStroke = blank(160, 100);
+  fillBox(smallMenuOverStroke, 12, 16, 31, 35); // 160x160 menu (<2% of 1280x800) covering dense stroke
+  assert.equal(targetMoved(wideSeen, smallMenuOverStroke, [135, 172], stroke, wideDrawn), true);
 });
 
 test('an administrator window in front gives way to a normal one that is clicked, and is itself explained', async () => {
