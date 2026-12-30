@@ -1,10 +1,13 @@
 import type { Point } from '../contract.js';
 import { find } from './bridge.js';
 import type { Drawn, ToOverlay } from './messages.js';
+import { texts } from './text.js';
 
 const layer = find('marks', HTMLElement);
 const agent = find('agent', HTMLElement);
 const svg = 'http://www.w3.org/2000/svg';
+let text = texts(navigator.language);
+type Corner = NonNullable<Extract<ToOverlay, { type: 'draw' }>['anchor']>['corner'];
 
 function node(name: string, attributes: Record<string, string | number>) {
   const element = document.createElementNS(svg, name);
@@ -49,10 +52,8 @@ function loop({ x, y, width, height }: Box) {
 function shape(mark: Drawn): { box: Box; path?: string } {
   switch (mark.kind) {
     case 'point': return { box: { x: mark.at[0], y: mark.at[1], width: 30, height: 30 } };
-    case 'note': {
-      const at = mark.at ?? [innerWidth / 2 - 150, innerHeight * 0.62];
-      return { box: { x: at[0], y: at[1], width: 0, height: 0 } };
-    }
+    // placeNote() finds the position once the size of the text is known.
+    case 'note': return { box: { x: 0, y: 0, width: 0, height: 0 } };
     case 'sketch': {
       const box = around(mark.path);
       return { box, path: curve(mark.path.map(([x, y]) => [x - box.x, y - box.y])) };
@@ -77,59 +78,130 @@ function shape(mark: Drawn): { box: Box; path?: string } {
   }
 }
 
-/** Puts the text next to the mark, and always fully on the screen. */
+/** A note is placed on its own. Every other label goes next to its drawing, always fully on the screen. */
 function placeLabel(label: HTMLElement, box: Box, kind: Drawn['kind']) {
-  const gap = kind === 'note' ? 0 : 12;
   const { offsetWidth: width, offsetHeight: height } = label;
-  const below = box.y + box.height + gap;
-  const top = kind === 'note' ? box.y : below + height < innerHeight - 8 ? below : box.y - gap - height;
-  const left = kind === 'point' ? box.x + 20 : kind === 'note' ? box.x : box.x + (box.width - width) / 2;
-  label.style.left = `${Math.max(8, Math.min(innerWidth - width - 8, left)) - box.x}px`;
-  label.style.top = `${Math.max(8, Math.min(innerHeight - height - 8, top)) - box.y}px`;
+  const below = box.y + box.height + 12;
+  const top = below + height < innerHeight - 8 ? below : box.y - 12 - height;
+  const left = kind === 'point' ? box.x + 20 : box.x + (box.width - width) / 2;
+  label.style.left = `${clamp(left, innerWidth - width) - box.x}px`;
+  label.style.top = `${clamp(top, innerHeight - height) - box.y}px`;
 }
 
-function draw(id: number, mark: Drawn) {
+const clamp = (value: number, free: number) => Math.max(8, Math.min(free - 8, value));
+
+/** Layout position, which an entry animation does not move. */
+const spot = (label: HTMLElement): Box => {
+  const mark = label.offsetParent instanceof HTMLElement ? label.offsetParent : label;
+  return { x: mark.offsetLeft + label.offsetLeft, y: mark.offsetTop + label.offsetTop, width: label.offsetWidth, height: label.offsetHeight };
+};
+
+/** Notes must not cover each other: go below what is in the way, or above it near the bottom of the screen. */
+function placeNote(element: HTMLElement, label: HTMLElement, at: Point | undefined, corner: Corner) {
+  const { offsetWidth: width, offsetHeight: height } = label;
+  const left = clamp(at ? at[0] : corner === 'left' ? 20 : corner === 'right' ? innerWidth - width - 20 : (innerWidth - width) / 2, innerWidth - width);
+  const start = clamp(at ? at[1] : 70, innerHeight - height);
+  const others = [...layer.querySelectorAll<HTMLElement>('.mark:not(.gone) .label')].filter(other => other !== label).map(spot)
+    .filter(other => left < other.x + other.width && left + width > other.x);
+  const blocked = (top: number) => others.find(other => top < other.y + other.height && top + height > other.y);
+  const slide = (next: (other: Box) => number) => {
+    let top = start;
+    for (let other = blocked(top); other; other = blocked(top)) top = next(other);
+    return top >= 8 && top + height <= innerHeight - 8 ? top : undefined;
+  };
+  const top = slide(other => other.y + other.height + 12) ?? slide(other => other.y - height - 12) ?? start;
+  Object.assign(element.style, { left: `${left}px`, top: `${top}px` });
+}
+
+const icon = (name: string, ...shapes: string[]) => {
+  const picture = node('svg', { viewBox: '0 0 24 24', class: name, 'aria-hidden': 'true' });
+  for (const d of shapes) picture.append(node('path', { d }));
+  return picture;
+};
+
+function closer(id: number) {
+  const close = document.createElement('button');
+  close.type = 'button';
+  close.className = 'card-btn close';
+  close.textContent = '×';
+  close.setAttribute('aria-label', text.close);
+  close.addEventListener('click', () => sky.send({ type: 'erase', id }));
+  return close;
+}
+
+/** Copying goes through the main process: this window never has the focus Chromium wants for the clipboard. */
+function copier(words: string) {
+  const copy = document.createElement('button');
+  copy.type = 'button';
+  copy.className = 'card-btn copy-btn';
+  copy.setAttribute('aria-label', text.copy);
+  copy.append(icon('copy-icon', 'M9 9h11v11H9z', 'M5 15H4V4h11v1'), icon('check-icon', 'm5 12.5 4.5 4.5L19 7.5'));
+  const tip = document.createElement('span');
+  tip.className = 'copy-tip';
+  tip.setAttribute('role', 'status');
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  copy.addEventListener('click', () => {
+    sky.send({ type: 'copy', text: words });
+    clearTimeout(timer);
+    copy.dataset.copied = '';
+    tip.textContent = text.copied;
+    timer = setTimeout(() => {
+      delete copy.dataset.copied;
+      tip.textContent = '';
+    }, 1800);
+  });
+  return [copy, tip];
+}
+
+function card(id: number, mark: Drawn) {
+  const label = document.createElement('div');
+  label.className = 'label';
+  if (mark.kind === 'note') {
+    label.classList.add('standalone');
+    label.dataset.tone = mark.tone ?? 'note';
+  }
+  const body = document.createElement('div');
+  body.className = 'card-body';
+  body.textContent = mark.label;
+  const actions = document.createElement('div');
+  actions.className = 'card-actions';
+  actions.append(...copier(mark.label), closer(id));
+  label.append(body, actions);
+  return label;
+}
+
+function draw(id: number, mark: Drawn, corner: Corner) {
   const { box, path } = shape(mark);
   const element = document.createElement('div');
   element.className = 'mark';
   element.dataset.id = String(id);
   Object.assign(element.style, { left: `${box.x}px`, top: `${box.y}px`, width: `${box.width}px`, height: `${box.height}px` });
   if (path) {
-    const picture = node('svg', { width: box.width, height: box.height });
+    const picture = node('svg', { width: box.width, height: box.height, class: 'drawing' });
     picture.append(node('path', { d: path, pathLength: 1, class: 'draw' }));
     element.append(picture);
   } else if (mark.kind === 'point') {
     const ring = document.createElement('div');
     ring.className = 'ring';
-    const pointer = node('svg', { viewBox: '0 0 30 30', class: 'pointer' });
+    const pointer = node('svg', { viewBox: '0 0 30 30', class: 'drawing pointer' });
     pointer.append(node('path', { d: 'M1 1l7.6 23.4 4.9-9.7 9.9-4.7z' }));
     element.append(ring, pointer);
   }
   layer.append(element);
   if (mark.label) {
-    const label = document.createElement('div');
-    label.className = 'label';
-    label.textContent = mark.label;
+    const label = card(id, mark);
     element.append(label);
-    placeLabel(label, box, mark.kind);
+    const body = label.firstElementChild!;
+    label.classList.toggle('scrolls', body.scrollHeight > body.clientHeight);
+    if (mark.kind === 'note') placeNote(element, label, mark.at, corner);
+    else placeLabel(label, box, mark.kind);
+    find('announcer', HTMLElement).textContent = mark.label;
+    return;
   }
-  const close = document.createElement('button');
-  close.className = 'close';
-  close.textContent = '×';
-  const area = extent(element);
-  close.style.left = `${Math.max(4, area.left - 14) - box.x}px`;
-  close.style.top = `${Math.max(4, area.top - 14) - box.y}px`;
-  close.addEventListener('click', () => sky.send({ type: 'erase', id }));
+  const close = closer(id);
+  close.style.left = `${Math.max(4, box.x - 14) - box.x}px`;
+  close.style.top = `${Math.max(4, box.y - 14) - box.y}px`;
   element.append(close);
-}
-
-/** Drawing plus label, since either may be larger. */
-function extent(element: HTMLElement) {
-  const boxes = [element, ...element.querySelectorAll('.label')].map(e => e.getBoundingClientRect()).filter(r => r.width || r.height);
-  return {
-    left: Math.min(...boxes.map(r => r.left)), top: Math.min(...boxes.map(r => r.top)),
-    right: Math.max(...boxes.map(r => r.right)), bottom: Math.max(...boxes.map(r => r.bottom)),
-  };
 }
 
 function erase(id?: number) {
@@ -137,6 +209,7 @@ function erase(id?: number) {
     element.classList.add('gone');
     setTimeout(() => element.remove(), 200);
   }
+  dragging = false;
   touch(false);
 }
 
@@ -147,24 +220,39 @@ function touch(on: boolean) {
   sky.send({ type: 'touch', on });
 }
 
-addEventListener('mousemove', ({ clientX: x, clientY: y }) => {
+const inside = ({ left, top, right, bottom }: DOMRect, { clientX: x, clientY: y }: MouseEvent, margin: number) =>
+  x > left - margin && x < right + margin && y > top - margin && y < bottom + margin;
+
+/** Only cards and close buttons take the mouse. The rest of the screen belongs to the apps below. */
+function hover(event: MouseEvent) {
   let over = false;
   for (const element of layer.querySelectorAll<HTMLElement>('.mark:not(.gone)')) {
-    const { left, top, right, bottom } = extent(element);
-    const near = x > left - 22 && x < right + 10 && y > top - 22 && y < bottom + 10;
-    element.classList.toggle('near', near);
-    const close = near && element.querySelector('.close')?.getBoundingClientRect();
-    if (close && x > close.left - 3 && x < close.right + 3 && y > close.top - 3 && y < close.bottom + 3) over = true;
+    const label = element.querySelector('.label');
+    const on = label ? inside(label.getBoundingClientRect(), event, 8) : inside(element.querySelector('.close')!.getBoundingClientRect(), event, 3);
+    element.classList.toggle('near', on || (!label && inside(element.getBoundingClientRect(), event, 22)));
+    over ||= on;
   }
-  touch(over);
+  return over;
+}
+
+/** Selecting text may leave the card before the button is released. */
+let dragging = false;
+addEventListener('mousemove', event => touch(hover(event) || dragging));
+addEventListener('mousedown', () => { dragging = true; });
+addEventListener('mouseup', event => {
+  dragging = false;
+  touch(hover(event));
 });
+addEventListener('blur', () => { dragging = false; });
 
 let resting: ReturnType<typeof setTimeout> | undefined;
 sky.on((message: ToOverlay) => {
   switch (message.type) {
-    case 'draw': return draw(message.id, message.mark);
+    case 'draw': return draw(message.id, message.mark, message.anchor?.corner ?? 'center');
     case 'erase': return erase(message.id);
     case 'look':
+      text = texts(message.locale);
+      document.documentElement.lang = message.locale;
       document.documentElement.style.setProperty('--note', message.look.background);
       document.documentElement.style.setProperty('--note-text', message.look.text);
       return;

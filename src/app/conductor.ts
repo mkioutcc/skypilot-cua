@@ -15,12 +15,13 @@ import { Session, type Limits, type Result } from '../session.js';
 import { openTrace, type Trace } from '../trace.js';
 import { Apps, displayLaunch, refersToCurrent, soleTarget, startTarget, WindowWorld } from '../targets.js';
 import { egoRequest, EgoWorld } from '../ego.js';
-import { belongsTo, desktopReachable, device, foreground, identify, ownedBy, raise, refusesInput, windowAt, windowRect, windowVisible, wake } from '../win32.js';
+import { belongsTo, desktopReachable, device, foreground, identify, ownedBy, captureRect, raise, refusesInput, windowAt, windowRect, windowVisible, wake } from '../win32.js';
+import type { Frame } from '../view.js';
 import type { Stage, WindowTarget, World } from '../world.js';
 import { LiveEye } from './eye.js';
 import { FocusHistory, startingWindows } from './focus.js';
-import type { Mood, VoiceMode } from './messages.js';
-import type { Text } from './text.js';
+import type { Mood, ReplyTone, VoiceMode } from './messages.js';
+import { explain, type Text } from './text.js';
 import type { Bar, Overlay } from './windows.js';
 
 type Setup = { cancelPtt?: () => boolean; bar: Bar; overlay: Overlay; text: Text; preferences: () => Preferences; model: () => Promise<RelayConfig>; restyle: (look: { background?: string; text?: string }) => void };
@@ -70,7 +71,8 @@ export class Conductor {
   private location?: { screen: string; app?: string };
   nextForeground?: boolean;
   private halo?: NodeJS.Timeout;
-  private oldMarks = false;
+  /** The model already put its words on the screen, so its final answer would only repeat them. */
+  private notedOnScreen = false;
 
   constructor(private readonly setup: Setup) {
     this.ledger = this.newLedger();
@@ -94,8 +96,6 @@ export class Conductor {
   syncContext(budget: ContextBudget) { this.ledger.setBudget(budgetFor(budget)); }
 
   get conversation() { return this.ledger.id; }
-
-  get needsAttention() { return Boolean(this.hold || this.approve); }
 
   get busy() {
     return Boolean(this.session);
@@ -195,10 +195,7 @@ export class Conductor {
     if (hold === this.hold) return;
     this.hold = hold;
     this.trace?.('hold', { state: hold ?? 'released' });
-    if (hold) {
-      if (!this.setup.bar.visible) this.setup.bar.show(false);
-      this.setup.bar.promote();
-    }
+    if (hold && !this.setup.bar.visible) this.setup.bar.show(false);
     this.setup.bar.send({ type: 'hold', hold });
     this.feel(this.mood);
   }
@@ -206,11 +203,17 @@ export class Conductor {
   /** The user lets a paused task go on. */
   proceed() { this.lease?.resume(); }
 
-  /** Marks explain one answer. They stay for follow-up questions and go once the next request does something. */
-  private clearOldMarks() {
-    if (!this.oldMarks) return;
-    this.oldMarks = false;
-    this.setup.overlay.erase();
+  private reply(text: string, tone: ReplyTone) {
+    const { bar, overlay } = this.setup;
+    overlay.reply(text, tone, bar.display, bar.corner);
+  }
+
+  /** Where the image of a background window is on the desktop. */
+  private windowArea(frame: Frame) {
+    const target = this.target;
+    if (frame.screen || !target || !belongsTo(target.window_id, target.pid) || !windowVisible(target.window_id)) return;
+    // Window images leave out the invisible resize border that windowRect includes.
+    return captureRect(target.window_id) ?? windowRect(target.window_id);
   }
 
   private stage(conversation: string): Stage {
@@ -242,24 +245,26 @@ export class Conductor {
       phase: phase => {
         if (phase === 'closing') return;
         if (phase === 'starting' || phase === 'acting' || phase === 'listening' || phase === 'reviewing' || phase === 'paused') this.control = undefined;
-        if (phase === 'acting') this.clearOldMarks();
         this.feel(phase === 'starting' ? 'preparing' : phase);
       },
       show: (step, frame) => {
         if (conversation !== this.conversation) return;
-        if (step.kind === 'say') bar.send({ type: 'say', kind: 'reply', text: step.text });
-        else if (step.kind === 'clear') overlay.erase();
-        else if (step.kind === 'style') this.setup.restyle(step);
+        if (step.kind === 'say') {
+          this.reply(step.text, 'reply');
+          this.notedOnScreen = true;
+        } else if (step.kind === 'clear') {
+          overlay.erase();
+          this.notedOnScreen = false;
+        } else if (step.kind === 'style') this.setup.restyle(step);
         else {
-          this.clearOldMarks();
-          overlay.draw(step satisfies Mark, frame);
+          overlay.draw(step satisfies Mark, frame, this.windowArea(frame), bar.corner);
+          if (step.kind === 'note') this.notedOnScreen = true;
         }
       },
       review: async (text, signal) => {
         const ms = 4000;
         const approved = new Promise<void>(resolve => { this.approve = resolve; });
         if (!bar.visible) bar.show(false);
-        bar.promote();
         bar.send({ type: 'review', text, ms });
         try {
           await Promise.race([approved, delay(ms, undefined, { signal })]);
@@ -327,7 +332,7 @@ export class Conductor {
     const requested = named ?? [];
     const first = requestedDisplay ?? (initial && screenFor(displays, windowRect(initial.window_id)));
     if (first) displays.sort((a, b) => Number(b === first) - Number(a === first));
-    // Annotations need screen coordinates, not pixels relative to a background window.
+    // What someone asks to be shown can be anywhere, not only in the window they used last.
     if (initial && /圈出|標註|標示|指出|在哪裡|在哪裏|怎么|怎麼|where is|show me|point (?:at|to)|highlight/i.test(goal)) {
       initial = undefined;
       reason = 'screen coordinates';
@@ -367,7 +372,7 @@ export class Conductor {
     const origin = this.lastUserWindow() && request.from === undefined ? this.userWindow : undefined;
     this.hand.pace = pace;
     this.task = request;
-    this.oldMarks = true;
+    this.notedOnScreen = false;
     const lease = this.lease = new Lease(this.hand, desk, { attended: true, show: hold => this.show(hold),
       own: window => this.ours(window), user: () => this.lastUserWindow() });
     const session = new Session(
@@ -406,11 +411,7 @@ export class Conductor {
       unlock?.();
       // The bar keeps the keyboard if the user is in it. Leaving it leads back to where they started.
       if (home && this.ours(foreground()) && windowVisible(home)) this.userWindow = identify(home);
-      // A reset may already have put the next request in the pill while this task drained.
-      if (conversation === this.conversation) {
-        if (request.from === undefined && this.target) this.last = { target: this.target, user: this.lastUserWindow() };
-        this.setup.bar.promote();
-      }
+      if (conversation === this.conversation && request.from === undefined && this.target) this.last = { target: this.target, user: this.lastUserWindow() };
       this.target = this.location = undefined;
       this.feel('idle');
       this.finished.resolve();
@@ -419,11 +420,16 @@ export class Conductor {
   }
 
   private report(result: Result) {
-    const { bar, text } = this.setup;
-    if (result.kind === 'done') {
-      if (result.answer) bar.send({ type: 'say', kind: 'answer', text: result.answer });
-    } else if (result.kind === 'planned') bar.send({ type: 'say', kind: 'answer', text: text.finished });
-    else bar.send({ type: 'say', kind: result.kind === 'blocked' ? 'question' : result.kind === 'stopped' ? 'notice' : 'problem', text: result.kind === 'stopped' ? text.stopped : result.reason });
+    // A request sent while this one finished has already cleared the screen for its own replies.
+    if (this.session) return;
+    const { text } = this.setup;
+    switch (result.kind) {
+      case 'done': if (result.answer && !this.notedOnScreen) this.reply(result.answer, 'answer'); break;
+      case 'planned': this.reply(text.finished, 'answer'); break;
+      case 'blocked': this.reply(explain(text, result.reason), 'question'); break;
+      case 'stopped': this.reply(text.stopped, 'notice'); break;
+      default: this.reply(explain(text, result.reason), 'problem');
+    }
   }
 
   /** Words from the user: a new request, or a correction while something is running. */
@@ -444,6 +450,7 @@ export class Conductor {
       }
       return;
     }
+    this.setup.overlay.erase();
     const foreground = this.nextForeground ?? !this.setup.preferences().background;
     this.nextForeground = undefined;
     const result = await this.run({ goal, speaking, foreground }, this.ledger, new AbortController().signal);
@@ -455,7 +462,8 @@ export class Conductor {
     if (this.session) return { kind: 'busy', reason: 'SkyPilot is working on another task. Try again when it has finished.' };
     const { bar } = this.setup;
     const conversation = this.conversation;
-    if (!bar.visible) bar.show(false, 'compact', true);
+    this.setup.overlay.erase();
+    if (!bar.visible) bar.show(false, true);
     const result = await this.run({ goal, apps, foreground: visible, backgroundOnly, plan, from, maxTurns, timeoutMs }, this.newLedger(), gone);
     if (conversation === this.conversation) this.report(result);
     return result;
@@ -522,7 +530,6 @@ export class Conductor {
     this.last = undefined;
     this.nextForeground = undefined;
     this.setup.overlay.erase();
-    this.setup.bar.promote();
     this.setup.bar.send({ type: 'reset' });
   }
 

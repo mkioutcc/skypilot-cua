@@ -1,28 +1,27 @@
 import { find } from './bridge.js';
-import type { BarMode, Look, Microphone, Mood, ToBar } from './messages.js';
+import type { Look, Microphone, Mood, ToBar } from './messages.js';
 import type { CapturePacket } from './worklet.js';
-import { explain, fill, texts } from './text.js';
+import { fill, texts } from './text.js';
 
 const card = find('card', HTMLElement);
 const form = find('form', HTMLFormElement);
-const input = find('input', HTMLTextAreaElement);
+const capsule = find('capsule', HTMLElement);
+const input = find('input', HTMLInputElement);
 const orb = find('orb', HTMLButtonElement);
 const micButton = find('mic', HTMLButtonElement);
 const go = find('go', HTMLButtonElement);
 const mode = find('mode', HTMLButtonElement);
 const target = find('target', HTMLElement);
+const orbMenu = find('orb-menu', HTMLElement);
 const newChat = find('new-chat', HTMLButtonElement);
-const pillLabel = find('pill-label', HTMLElement);
-const clocks = document.querySelectorAll<HTMLElement>('.model-elapsed');
+const clock = find('model-elapsed', HTMLElement);
 const pin = find('pin', HTMLButtonElement);
-const lines = find('lines', HTMLOListElement);
-const log = find('activity', HTMLDetailsElement);
+const panel = find('activity-panel', HTMLElement);
 const steps = find('steps', HTMLElement);
 const review = find('review', HTMLElement);
 const hold = find('hold', HTMLElement);
 const holdGo = find('hold-go', HTMLButtonElement);
 const clear = find('clear', HTMLButtonElement);
-const unfold = find('unfold', HTMLButtonElement);
 let text = texts(navigator.language);
 let busy = false;
 let mood: Mood = 'idle';
@@ -31,9 +30,8 @@ let pushToTalk = '';
 let openMic = false;
 let sound: Awaited<ReturnType<typeof listen>>;
 let opening: ReturnType<typeof listen> | undefined;
-let live: HTMLLIElement | undefined;
-const compact = () => card.classList.contains('compact');
-const pill = () => card.classList.contains('pill');
+/** Shown in the empty field while the microphone gets ready. */
+let micNote = '';
 let generation = 0;
 let autoHide = true;
 let defaultForeground = false;
@@ -41,14 +39,12 @@ let nextForeground: boolean | undefined;
 let activeForeground = false;
 let caller = '';
 let idle: ReturnType<typeof setTimeout> | undefined;
-let fading: ReturnType<typeof setTimeout> | undefined;
 let modelTimer: ReturnType<typeof setTimeout> | undefined;
-let slow = false;
 
 const open = (id: string, on: boolean) => find(id, HTMLElement).classList.toggle('open', on);
+const menuOpen = () => orbMenu.matches(':popover-open');
 
 function record({ name, ms, returned }: Extract<ToBar, { type: 'activity' }>) {
-  log.hidden = false;
   const follow = steps.scrollHeight - steps.scrollTop - steps.clientHeight < 8;
   const row = steps.querySelector<HTMLElement>('[data-state="pending"]') ?? document.createElement('div');
   const state = returned === undefined ? 'pending' : returned ? 'returned' : 'uncertain';
@@ -62,16 +58,18 @@ function record({ name, ms, returned }: Extract<ToBar, { type: 'activity' }>) {
   row.replaceChildren(title, text[state], time);
   if (!row.isConnected) steps.append(row);
   if (steps.childElementCount > 50) steps.firstElementChild?.remove();
-  find('latest', HTMLElement).textContent = `${name} · ${text[state]}`;
-  if (pill()) showPill();
   if (follow) steps.scrollTop = steps.scrollHeight;
 }
-log.addEventListener('toggle', () => { if (log.open) steps.scrollTop = steps.scrollHeight; });
+
+function showActivity(on: boolean) {
+  open('activity-panel', on);
+  if (on) steps.scrollTop = steps.scrollHeight;
+}
 
 function activity() {
   clearTimeout(idle);
   card.classList.remove('departing');
-  if (!generation || !autoHide || busy || input.value || grip || (micState !== 'off' && micState !== 'failed')) return;
+  if (!generation || !autoHide || busy || input.value || grip || menuOpen() || (micState !== 'off' && micState !== 'failed')) return;
   idle = setTimeout(() => {
     card.classList.add('departing');
     idle = setTimeout(() => sky.send({ type: 'standby', generation }), 190);
@@ -93,76 +91,21 @@ function showMode() {
   label(mode, busy ? use : foreground ? text.toBack : text.toFront);
 }
 
-/** Only the previous exchange stays, so the card covers little of the screen. */
-function tidy() {
-  const asked = lines.querySelectorAll('.you');
-  const keep = asked[asked.length - 1];
-  while (lines.firstElementChild && lines.firstElementChild !== keep) lines.firstElementChild.remove();
-}
-
-function line(kind: string, words: string) {
-  if (kind.startsWith('you')) tidy();
-  const item = document.createElement('li');
-  item.className = kind;
-  item.textContent = words;
-  lines.append(item);
-  if (!(compact() && kind === 'you' && caller)) peek(kind);
-  lines.scrollTop = lines.scrollHeight;
-  activity();
-  return item;
-}
-
-/** Pinned bars fade the reply independently. In standby mode the whole panel leaves together. */
-function peek(kind = '') {
-  clearTimeout(fading);
-  open('feed', !pill() && (!compact() || Boolean(kind)));
-  if (compact() && !autoHide && kind && kind !== 'question' && kind !== 'problem' && kind !== 'you live') fading = setTimeout(fade, 7000, performance.now() + 20000);
-}
-/** Waits while the pointer rests on the text, but not forever: Windows may never report that it left. */
-function fade(latest: number) {
-  if (!compact()) return;
-  if (card.matches(':hover') && performance.now() < latest) fading = setTimeout(fade, 1500, latest);
-  else open('feed', false);
-}
-
-function shape(next: BarMode) {
-  const wasCompact = compact();
-  card.classList.toggle('compact', next === 'compact');
-  card.classList.toggle('pill', next === 'pill');
-  if (!wasCompact || !compact()) peek(live ? 'you live' : '');
-  if (next === 'expanded') {
-    open('feed', lines.childElementCount > 0);
-    lines.lastElementChild?.scrollIntoView({ block: 'end' });
-  }
-  showMood();
-}
-
-function showPill() {
-  const detail = steps.querySelector('[data-state=pending] code')?.textContent || (activeForeground ? text.front : text.back);
-  const summary = live?.textContent || pttStatus() || `${slow ? text.modelWait : text[mood]} · ${detail}`;
-  if (pillLabel.textContent !== summary) pillLabel.textContent = pillLabel.title = summary;
-}
-
 // Leave short waits alone. The clock sits outside the live region so a screen
-// reader does not announce each second, and stays put across bar layout changes.
+// reader does not announce each second.
 function modelWait(waiting: boolean) {
   if (!waiting) {
     clearTimeout(modelTimer);
     modelTimer = undefined;
-    slow = false;
-    for (const clock of clocks) clock.hidden = true;
+    clock.hidden = true;
     return;
   }
   if (modelTimer !== undefined) return;
   const started = performance.now();
   const tick = () => {
     const elapsed = performance.now() - started;
-    slow = true;
-    for (const clock of clocks) {
-      clock.textContent = Math.round(elapsed / 1000) + 's';
-      clock.hidden = false;
-    }
-    if (pill()) showPill();
+    clock.textContent = Math.round(elapsed / 1000) + 's';
+    clock.hidden = false;
     modelTimer = setTimeout(tick, 1000);
   };
   modelTimer = setTimeout(tick, 6000);
@@ -177,21 +120,18 @@ function showMood() {
   card.dataset.busy = String(busy);
   const origin = caller ? `${fill(text.from, { name: caller })} · ` : '';
   const status = find('mood', HTMLElement);
-  const message = pttStatus() || (busy ? `${origin}${text[mood]}` : sound ? text.listening : '');
+  const message = pttStatus() || micNote || (busy ? `${origin}${text[mood]}` : sound ? text.listening : '');
   if (status.textContent !== message) status.textContent = message;
-  find('hint', HTMLElement).textContent = busy ? text.stopHint : '';
-  open('status', mood !== 'reviewing' && Boolean(message));
-  // The narrow row has space for a few words only.
-  const brief = busy ? text[mood].split(/[，.]/)[0] ?? '' : sound ? text.listening : text.idle;
-  input.placeholder = compact() ? pttStatus() || (caller && caller.length <= 8 ? caller + ' · ' : '') + brief : busy ? text.placeholderBusy : text.placeholder;
+  // The field has space for a few words only.
+  const working = (caller && caller.length <= 8 ? caller + ' · ' : '') + (text[mood].split(/[，.]/)[0] ?? '');
+  input.placeholder = pttStatus() || micNote || (busy ? working : sound ? text.listening : text.idle);
   showMode();
-  if (pill()) showPill();
   arm();
   activity();
 }
 
 function arm() {
-  const written = !pill() && Boolean(input.value.trim());
+  const written = Boolean(input.value.trim());
   go.classList.toggle('armed', written);
   go.disabled = !written && !busy;
   label(go, !written && busy ? text.stop : text.send);
@@ -211,21 +151,16 @@ function hello(message: Extract<ToBar, { type: 'hello' }>) {
   find('input-label', HTMLElement).textContent = text.placeholder;
   autoHide = message.autoHide;
   defaultForeground = !message.background;
-  pin.setAttribute('aria-pressed', String(!autoHide));
-  label(pin, autoHide ? text.pin : text.unpin);
-  label(orb, text.move);
-  label(newChat, text.newChat);
-  label(find('settings', HTMLButtonElement), text.settings);
-  find('activity-label', HTMLElement).textContent = text.activity;
-  log.title = text.activityHint;
-  find('settings-label', HTMLElement).textContent = text.settings;
-  label(find('hide', HTMLButtonElement), text.hide);
-  label(unfold, text.unfold);
+  pin.setAttribute('aria-checked', String(!autoHide));
+  label(orb, text.menu);
+  for (const [id, words] of [['new-chat-label', text.newChat], ['pin-label', text.pin], ['activity-toggle-label', text.activity], ['clear-label', text.clear],
+    ['settings-label', text.settings], ['activity-label', text.activity]] as const) find(id, HTMLElement).textContent = words;
+  panel.title = text.activityHint;
+  steps.dataset.empty = text.noActivity;
+  label(find('activity-close', HTMLButtonElement), text.close);
   find('review-title', HTMLElement).textContent = text.reviewing;
   find('review-cancel', HTMLElement).textContent = text.cancel;
   find('review-go', HTMLElement).textContent = text.goNow;
-  clear.textContent = text.clear;
-  if (message.welcome && !lines.childElementCount) line('reply', fill(text.welcome, { shortcut: message.shortcut }));
   labelMic();
   showMood();
 }
@@ -291,6 +226,7 @@ async function showMic(mic: Microphone, keepOpen: boolean) {
     sound?.start(captureId);
   }
   micState = mic.state;
+  micNote = mic.state === 'starting' ? text.starting : mic.state === 'downloading' ? fill(text.downloading, { share: Math.floor(mic.share * 100) }) : '';
   openMic = keepOpen;
   card.dataset.mic = mic.state === 'on' ? mic.mode : mic.state;
   micButton.dataset.state = mic.state;
@@ -308,8 +244,7 @@ async function showMic(mic: Microphone, keepOpen: boolean) {
   if (mic.state !== 'on') {
     sound?.stop();
     sound = undefined;
-    live?.remove();
-    live = undefined;
+    open('speech', false);
   } else if (!sound && !opening) {
     showMood();
     opening = listen();
@@ -319,12 +254,6 @@ async function showMic(mic: Microphone, keepOpen: boolean) {
     else started?.stop();
   }
   showMood();
-  if (mic.state === 'failed') line('problem', text[mic.reason]);
-  if (mic.state === 'downloading' || mic.state === 'starting') {
-    open('status', true);
-    find('mood', HTMLElement).textContent = mic.state === 'starting' ? text.starting : fill(text.downloading, { share: Math.floor(mic.share * 100) });
-    if (compact()) input.placeholder = find('mood', HTMLElement).textContent;
-  }
 }
 
 /** Stays the same while the task holds the foreground, whatever each step does. */
@@ -348,28 +277,22 @@ sky.on((message: ToBar) => {
     case 'hello': return hello(message);
     case 'reset':
       modelWait(false);
-      clearTimeout(fading);
-      lines.replaceChildren();
-      open('feed', false);
       steps.replaceChildren();
-      find('latest', HTMLElement).textContent = '';
-      log.hidden = true;
-      log.open = false;
-      live = undefined;
+      find('activity-task', HTMLElement).textContent = '';
+      showActivity(false);
+      open('speech', false);
       nextForeground = undefined;
       input.value = '';
       showMood();
-      if (generation && !pill()) input.focus();
+      if (generation) input.focus();
       return;
     case 'activity': return record(message);
     case 'mood':
       if (!busy && message.busy) {
-        log.hidden = true;
         steps.replaceChildren();
+        find('activity-task', HTMLElement).textContent = message.task ?? '';
         caller = message.from ?? '';
-        if (caller && message.task) line('you', message.task);
-        else nextForeground = undefined;
-        if (compact()) peek(live ? 'you live' : '');
+        if (!caller) nextForeground = undefined;
       }
       ({ mood, busy } = message);
       modelWait(busy && mood === 'thinking');
@@ -382,24 +305,13 @@ sky.on((message: ToBar) => {
       activeForeground = Boolean(message.foreground);
       if (!busy) caller = '';
       return showMood();
-    case 'say': line(message.kind, message.kind === 'problem' || message.kind === 'question' ? explain(text, message.text) : message.text); return;
-    case 'words':
-      if (!message.text && message.final) {
-        live?.remove();
-        live = undefined;
-        if (pill()) showPill();
-        return;
-      }
-      live ??= line('you live', message.text);
-      live.textContent = message.text;
-      if (pill()) showPill();
-      live.scrollIntoView({ block: 'end' });
-      if (message.final) {
-        live.classList.remove('live');
-        live = undefined;
-        peek('you');
-      }
+    case 'words': {
+      const speech = find('speech-text', HTMLElement);
+      if (message.text) speech.textContent = message.text;
+      open('speech', !message.final && Boolean(message.text));
+      speech.scrollTop = speech.scrollHeight;
       return;
+    }
     case 'mic': void showMic(message.mic, message.open); return;
     case 'hold': return showHold(message.hold);
     case 'review': return showReview(message.text, message.ms);
@@ -410,7 +322,11 @@ sky.on((message: ToBar) => {
     case 'hidden':
       clearTimeout(idle);
       generation = 0;
-      if (!message.suspended) nextForeground = undefined;
+      orbMenu.togglePopover(false);
+      if (!message.suspended) {
+        nextForeground = undefined;
+        showActivity(false);
+      }
       through = true;
       input.blur();
       return;
@@ -418,7 +334,7 @@ sky.on((message: ToBar) => {
       if (!generation) card.classList.add('arriving');
       generation = message.generation;
       card.dataset.corner = message.corner;
-      shape(message.mode);
+      showMood();
       if (message.focus) input.focus();
   }
 });
@@ -436,12 +352,11 @@ mode.addEventListener('click', () => {
 
 form.addEventListener('submit', event => {
   event.preventDefault();
-  const words = pill() ? '' : input.value.trim();
+  const words = input.value.trim();
   if (!words) {
     if (busy) sky.send({ type: 'stop' });
     return;
   }
-  line('you', words);
   input.value = '';
   arm();
   sky.send({ type: 'submit', text: words });
@@ -450,13 +365,15 @@ input.addEventListener('input', arm);
 input.addEventListener('keydown', event => {
   // While an input method is composing, Enter and Escape belong to it.
   if (event.isComposing || event.keyCode === 229) return;
-  if (event.key === 'Enter' && !event.shiftKey) {
+  if (event.key === 'Enter') {
     event.preventDefault();
     form.requestSubmit();
-  } else if (event.key === 'Escape' && !busy) {
-    if (input.value) input.value = '';
-    else if (compact()) sky.send({ type: 'leave' });
-    else sky.send({ type: 'fold' });
+  } else if (event.key === 'Escape') {
+    if (menuOpen()) orbMenu.togglePopover(false);
+    else if (panel.classList.contains('open')) showActivity(false);
+    else if (busy) return;
+    else if (input.value) input.value = '';
+    else sky.send({ type: 'leave' });
     arm();
     activity();
   }
@@ -476,33 +393,84 @@ micButton.addEventListener('click', () => {
   labelMic();
   sky.send({ type: 'mic', on: openMic });
 });
-find('settings', HTMLElement).addEventListener('click', () => sky.send({ type: 'settings' }));
-newChat.addEventListener('click', () => sky.send({ type: 'new-chat' }));
-find('hide', HTMLElement).addEventListener('click', () => sky.send({ type: 'fold' }));
-unfold.addEventListener('click', () => sky.send({ type: 'unfold' }));
-lines.addEventListener('click', () => { if (compact() && !getSelection()?.toString()) unfold.click(); });
-clear.addEventListener('click', () => sky.send({ type: 'clear' }));
+const choose = (item: HTMLElement, run: () => void) => item.addEventListener('click', () => {
+  orbMenu.togglePopover(false);
+  run();
+});
+choose(find('settings', HTMLElement), () => sky.send({ type: 'settings' }));
+choose(newChat, () => sky.send({ type: 'new-chat' }));
+choose(clear, () => sky.send({ type: 'clear' }));
+choose(find('activity-toggle', HTMLElement), () => showActivity(!panel.classList.contains('open')));
+find('activity-close', HTMLElement).addEventListener('click', () => showActivity(false));
 holdGo.addEventListener('click', () => sky.send({ type: 'proceed' }));
 find('review-cancel', HTMLElement).addEventListener('click', () => sky.send({ type: 'review', go: false }));
 find('review-go', HTMLElement).addEventListener('click', () => sky.send({ type: 'review', go: true }));
 review.addEventListener('keydown', event => { if (event.key === 'Escape') sky.send({ type: 'review', go: false }); });
 
+const items = () => [...orbMenu.querySelectorAll('button')].filter(item => !item.hidden);
+
+/** Keyboard users go straight to the first item. A click leaves the focus on the button. */
+function showMenu(enter: boolean) {
+  orb.focus();
+  if (!menuOpen()) orbMenu.togglePopover({ source: orb, force: true });
+  if (enter) items()[0]?.focus();
+}
+
+orbMenu.addEventListener('toggle', event => {
+  const opened = event.newState === 'open';
+  orb.setAttribute('aria-expanded', String(opened));
+  if (opened && !CSS.supports('position-area', 'block-end')) {
+    const { left, bottom } = orb.getBoundingClientRect();
+    orbMenu.style.left = `${Math.max(8, Math.min(innerWidth - orbMenu.offsetWidth - 8, left))}px`;
+    orbMenu.style.top = `${bottom + 8}px`;
+  }
+  activity();
+});
+orbMenu.addEventListener('pointermove', event => {
+  if (event.target instanceof Element) event.target.closest('button')?.focus();
+});
+orbMenu.addEventListener('keydown', event => { if (event.key === 'Tab') orbMenu.togglePopover(false); });
+addEventListener('blur', () => orbMenu.togglePopover(false));
+if (!('focusGroup' in HTMLElement.prototype)) {
+  orbMenu.querySelector('[focusgroup]')?.setAttribute('role', 'menu');
+  for (const item of orbMenu.querySelectorAll('button:not([role])')) item.setAttribute('role', 'menuitem');
+  orbMenu.addEventListener('keydown', event => {
+    if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return;
+    const all = items();
+    const at = all.findIndex(item => item === document.activeElement);
+    const next = event.key === 'Home' ? 0 : event.key === 'End' ? all.length - 1 : (at + (event.key === 'ArrowUp' ? -1 : 1) + all.length) % all.length;
+    event.preventDefault();
+    all[next]?.focus();
+  });
+}
+
+// The browser closes an open menu before the click arrives, so a pointer click goes by what was open when it began.
+// Enter and Space have no pointer. After a drag, the click goes to the capsule instead.
+let pressedOpen = false;
+orb.addEventListener('click', event => {
+  if (event.detail ? pressedOpen : menuOpen()) orbMenu.togglePopover(false);
+  else showMenu(!event.detail);
+});
 orb.addEventListener('keydown', event => {
+  if (event.key === 'ArrowDown') {
+    event.preventDefault();
+    return showMenu(true);
+  }
   if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
   event.preventDefault();
   const side = event.key === 'ArrowLeft' ? 'left' : 'right';
   sky.send({ type: 'dock', corner: card.dataset.corner === 'center' || card.dataset.corner === side ? side : 'center' });
 });
 
-// An empty field can be a handle. Don't focus it (and widen the bar) until a click is distinct from a drag.
+// An empty field can be a handle. Don't focus it until a click is distinct from a drag.
 let grip: { start: PointerEvent; moving: boolean } | undefined;
-card.addEventListener('pointerdown', event => {
+capsule.addEventListener('pointerdown', event => {
   const target = event.target;
   if (grip || !event.isPrimary || event.button !== 0 || !(target instanceof Element)) return;
-  if (target.closest('#feed, #hold, #review, #activity, button:not(#orb)')) return;
+  if (target.closest('button:not(#orb)')) return;
   if (target === input && input.value) return;
   event.preventDefault();
-  card.setPointerCapture(event.pointerId);
+  pressedOpen = menuOpen();
   grip = { start: event, moving: false };
   activity();
 });
@@ -513,6 +481,7 @@ addEventListener('pointermove', event => {
   if (!grip.moving) {
     if (Math.hypot(event.screenX - start.screenX, event.screenY - start.screenY) < 4) return;
     grip.moving = true;
+    capsule.setPointerCapture(event.pointerId);
     card.classList.add('dragging');
   }
   sky.send({ type: 'drag', x: Math.round(event.screenX - start.clientX), y: Math.round(event.screenY - start.clientY) });
@@ -525,23 +494,22 @@ function release(event: PointerEvent) {
   if (moving) {
     card.classList.remove('dragging');
     sky.send({ type: 'dock' });
-  } else if (event.type === 'pointerup' && start.target === input && (event.target === card || event.target === input)) {
-    input.focus();
-  }
+  } else if (event.type === 'pointerup' && start.target === input) input.focus();
   activity();
-  pass(!card.matches(':hover'));
+  pass(!solid(document.elementFromPoint(event.clientX, event.clientY)));
 }
 addEventListener('pointerup', release);
 addEventListener('pointercancel', release);
-card.addEventListener('lostpointercapture', release);
+capsule.addEventListener('lostpointercapture', release);
 
-/** Everything around the card belongs to the apps below it. */
+/** Everything around the visible parts belongs to the apps below. */
+const solid = (target: EventTarget | null) => target instanceof Element && Boolean(target.closest('#capsule, #orb-menu:popover-open, .float-strip.open'));
 let through = true;
 const pass = (next: boolean) => {
   if (next === through || grip) return;
   through = next;
   sky.send({ type: 'through', through });
 };
-addEventListener('mousemove', event => pass(!(event.target instanceof Element && event.target.closest('#card'))));
+addEventListener('mousemove', event => pass(!solid(event.target)));
 document.addEventListener('mouseleave', () => pass(true));
 sky.send({ type: 'ready' });

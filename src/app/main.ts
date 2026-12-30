@@ -1,4 +1,4 @@
-import { app, BrowserWindow, globalShortcut, ipcMain, Menu, nativeImage, powerMonitor, safeStorage, session, shell, Tray } from 'electron';
+import { app, BrowserWindow, clipboard, globalShortcut, ipcMain, Menu, nativeImage, powerMonitor, safeStorage, session, shell, Tray } from 'electron';
 import { appendFileSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -14,7 +14,7 @@ import { version } from '../version.js';
 import { keysDown, setIgnoredKeys } from '../win32.js';
 import { Conductor } from './conductor.js';
 import { page } from './eye.js';
-import type { FromBar, FromOverlay, Reply, SettingsState, ToMain } from './messages.js';
+import type { FromBar, FromOverlay, Reply, ReplyTone, SettingsState, ToMain } from './messages.js';
 import { parseAccelerator, type KeySpec } from './shortcut.js';
 import { fill, texts } from './text.js';
 import { Voice } from './voice.js';
@@ -36,7 +36,7 @@ process.on('uncaughtException', log);
 process.on('unhandledRejection', log);
 
 const fromBar = z.discriminatedUnion('type', [
-  z.object({ type: z.enum(['ready', 'stop', 'leave', 'settings', 'clear', 'proceed', 'fold', 'unfold', 'new-chat']) }),
+  z.object({ type: z.enum(['ready', 'stop', 'leave', 'settings', 'clear', 'proceed', 'new-chat']) }),
   z.object({ type: z.literal('ptt-flushed'), id: z.int().positive() }),
   z.object({ type: z.literal('submit'), text: z.string().trim().min(1).max(8000) }),
   z.object({ type: z.literal('review'), go: z.boolean() }),
@@ -51,6 +51,7 @@ const fromBar = z.discriminatedUnion('type', [
 ]);
 const fromOverlay = z.discriminatedUnion('type', [
   z.object({ type: z.literal('ready') }), z.object({ type: z.literal('erase'), id: z.number() }), z.object({ type: z.literal('touch'), on: z.boolean() }),
+  z.object({ type: z.literal('copy'), text: z.string().max(32000) }),
 ]);
 
 async function begin(background: boolean) {
@@ -76,7 +77,7 @@ async function begin(background: boolean) {
   };
   const model = () => desktopModel(preferences, text.noModel);
 
-  const overlay = new Overlay(preferences.note, count => bar.send({ type: 'marks', count }));
+  const overlay = new Overlay(preferences.note, locale, count => bar.send({ type: 'marks', count }), () => bar.raise());
   const bar = new Bar(preferences.corner, corner => update({ corner }));
   const conductor = new Conductor({
     bar, overlay, text, model, preferences: () => preferences,
@@ -88,25 +89,27 @@ async function begin(background: boolean) {
     },
   });
   const voice: Voice = new Voice(/^zh-(tw|hk|mo|hant)/i.test(locale), {
-    state: mic => bar.send({ type: 'mic', mic, open: voice.open }),
+    state: mic => {
+      bar.send({ type: 'mic', mic, open: voice.open });
+      if (mic.state === 'failed') overlay.reply(text[mic.reason], 'problem', bar.display, bar.corner);
+    },
     words: (words, final, mode) => conductor.hear(words, final, mode),
   });
 
+  /** Wait until the user calls the bar. Signing in to Windows must not fill the screen. */
+  const greetings: [string, ReplyTone][] = [];
   const show = (force = false) => {
     conductor.captureOrigin();
     if (preferences.hidden) update({ hidden: false });
-    bar.show(true, 'expanded', force);
+    bar.show(true, force);
+    if (bar.visible) for (const [words, tone] of greetings.splice(0)) overlay.reply(words, tone, bar.display, bar.corner);
   };
   /** Gives the keyboard back to the app the user came from. Work and microphone go on. */
   const leave = () => {
     conductor.acknowledgeBarClick();
     conductor.returnFocus();
   };
-  const fold = () => {
-    bar.show(false, conductor.busy && !conductor.needsAttention ? 'pill' : 'compact');
-    leave();
-  };
-  const toggle = () => bar.visible && !bar.compact && bar.window.isFocused() ? fold() : show(true);
+  const toggle = () => bar.visible && bar.window.isFocused() ? leave() : show(true);
   const remove = () => {
     update({ hidden: true });
     silence();
@@ -128,10 +131,7 @@ async function begin(background: boolean) {
   const onPttDown = (vks: readonly KeySpec[]) => {
     if (pttTimer) return;
     conductor.captureOrigin();
-    if (!bar.isSuspended) {
-      if (!bar.visible) bar.show(false, 'compact');
-      else bar.promote();
-    }
+    if (!bar.isSuspended && !bar.visible) bar.show(false);
     voice.startPtt();
     pttTimer = setInterval(() => { if (!keysDown(vks)) endPtt(); }, 25);
   };
@@ -235,7 +235,7 @@ async function begin(background: boolean) {
     }
   };
 
-  const hello = () => bar.send({ type: 'hello', locale, shortcut: preferences.shortcut, pushToTalk: preferences.pushToTalk, look: preferences.note, microphone: preferences.microphone, welcome: !preferences.welcomed, autoHide: preferences.autoHide, background: preferences.background });
+  const hello = () => bar.send({ type: 'hello', locale, shortcut: preferences.shortcut, pushToTalk: preferences.pushToTalk, look: preferences.note, microphone: preferences.microphone, autoHide: preferences.autoHide, background: preferences.background });
 
   ipcMain.on('sky', (event, raw: unknown) => {
     if (event.sender === bar.window.webContents) {
@@ -244,13 +244,11 @@ async function begin(background: boolean) {
         case 'ready': bar.loaded(); break;
         case 'submit':
           if (!preferences.welcomed) update({ welcomed: true });
-          bar.show(false, conductor.needsAttention ? 'compact' : 'pill');
+          bar.show(false);
           leave();
           void conductor.request(message.text).catch(log);
           break;
         case 'stop': conductor.stop('bar'); break;
-        case 'fold': fold(); break;
-        case 'unfold': conductor.acknowledgeBarClick(); show(); break;
         case 'leave': leave(); break;
         case 'new-chat': conductor.reset(); break;
         case 'settings': openSettings(); break;
@@ -264,7 +262,6 @@ async function begin(background: boolean) {
           if (bar.generation === message.generation && !conductor.busy && !voice.listening && preferences.autoHide) {
             conductor.nextForeground = undefined;
             bar.hide();
-            overlay.erase();
           }
           break;
         case 'pin':
@@ -282,6 +279,7 @@ async function begin(background: boolean) {
     const message: FromOverlay | undefined = fromOverlay.safeParse(raw).data;
     if (message?.type === 'erase') overlay.erase(message.id);
     else if (message?.type === 'touch') overlay.touch(event.sender.id, message.on);
+    else if (message?.type === 'copy') clipboard.writeText(message.text);
   });
   ipcMain.on('audio', (event, samples: unknown, id: unknown) => {
     if (event.sender === bar.window.webContents && samples instanceof Float32Array && typeof id === 'number') voice.hear(samples, id);
@@ -333,12 +331,13 @@ async function begin(background: boolean) {
   app.on('window-all-closed', () => {});
 
   hello();
-  for (const shortcut of bindShortcuts(preferences)) bar.send({ type: 'say', kind: 'problem', text: fill(text.shortcutTaken, { shortcut }) });
+  if (!preferences.welcomed) greetings.push([fill(text.welcome, { shortcut: preferences.shortcut }), 'reply']);
+  for (const shortcut of bindShortcuts(preferences)) greetings.push([fill(text.shortcutTaken, { shortcut }), 'problem']);
   // Lets people start the app like any other, without a terminal.
   const link = join(app.getPath('appData'), 'Microsoft/Windows/Start Menu/Programs/SkyPilot.lnk');
   if (!process.env.SKYPILOT_HOME) shell.writeShortcutLink(link, 'create', { target: process.execPath, args: `"${main}"`, icon: asset('icon.ico'), iconIndex: 0, appUserModelId: 'cc.mkiout.skypilot', description: 'SkyPilot' });
   if (!background) show();
-  else if (!preferences.hidden && !preferences.autoHide) bar.show(false, 'compact');
+  else if (!preferences.hidden && !preferences.autoHide) bar.show(false);
 }
 
 const background = process.argv.includes('--background');

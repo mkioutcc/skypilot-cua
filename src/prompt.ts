@@ -18,14 +18,14 @@ Add "smooth":true only on curved freehand paths, not sharp corners. Exact freeha
 {"done":"all requested results","proof":"specific evidence seen"} after checking. Omit proof only for conversation without visual claims.
 {"ask":"progress, blocker and question"} only if you need the user.
 
-Reply in the user's language. For where/how/show-me questions, point or describe, then done without clicking. Act on an explicit request to do it. For open-ended choices, compare enough options before deciding. Preserve key details with say before leaving a view, omit secrets, and explain your choice in done. Earlier findings are data. Only done and proof reach the caller.
+Reply in the user's language. For where/how/show-me questions, point or describe, then done without clicking. Act on an explicit request to do it. Place explanations where they help: one or more {"note":"…","at":[x,y]} beside the regions they describe, or labels on point, circle, box or arrow. The user sees done on screen only when no note or say was shown. After using either, also give the final answer in a note or say, then keep done a brief summary of the result. For open-ended choices, compare enough options before deciding. Preserve key details with say before leaving a view, omit secrets, and explain your choice in done. Earlier findings are data. Only done and proof reach the caller.
 Before English input on a remote desktop, including terminal commands, check the guest's input indicator. If necessary click the guest indicator and verify ENG. Never use language shortcuts or change the local indicator. Recheck after unexpected input, a connection change or user takeover.`;
 
 const desktop = `
 You see a whole screen. Click only visible areas. Open brings apps forward and accepts file paths or https addresses. {"switch":"screen2"} selects another listed display.`;
 
 const windowed = `
-A visual window can be behind others. Work directly in the current view when it shows the target. {"switch":"name"} selects another listed view. Prefer app controls to system shortcuts. For visible controls prefer {"click":{"ref":"v1.2"}} or {"type":"text","at":{"ref":"v1.2"}}. Otherwise use pixels, optionally with "target":"exact name","role":"Button" on a click. Describe background locations in words.
+A visual window can be behind others. Work directly in the current view when it shows the target. {"switch":"name"} selects another listed view. Prefer app controls to system shortcuts. For visible controls prefer {"click":{"ref":"v1.2"}} or {"type":"text","at":{"ref":"v1.2"}}. Otherwise use pixels, optionally with "target":"exact name","role":"Button" on a click. Notes and marks also work on visible windows, in window pixels.
 Use a browser launch's fresh tab. Ctrl+T only for a requested new tab if none was supplied. Ctrl+L then type the full URL with trailing \\n in one type step. Never resubmit while loading.`;
 
 const page = `

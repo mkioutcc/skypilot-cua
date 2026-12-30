@@ -35,7 +35,14 @@ function restoreActions(size: Size, toFrame: (point: Point) => Point, split?: nu
       return {zoom: [...toFrame([l,t]), x+1, y+1]};
     }
     return Object.fromEntries(Object.entries(raw).map(([k,v]) => {
-      if (!['click','double_click','right_click','hover','scroll','at'].includes(k) ||
+      // Marks are drawn on the window, not on the enlarged image.
+      if (['circle','box','arrow'].includes(k) && Array.isArray(v) && v.length === 4 && v.every(Number.isFinite)) {
+        return [k,[...toFrame([v[0],v[1]]),...toFrame([v[2],v[3]])]];
+      }
+      if (k === 'sketch' && Array.isArray(v) && v.every(p => Array.isArray(p) && p.length === 2 && p.every(Number.isFinite))) {
+        return [k,v.map(([x,y]) => toFrame([x,y]))];
+      }
+      if (!['click','double_click','right_click','hover','scroll','point','at'].includes(k) ||
           !Array.isArray(v) || v.length !== 2 || !v.every(Number.isFinite)) return [k,v];
       return [k,toFrame([v[0],v[1]])];
     }));

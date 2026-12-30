@@ -54,7 +54,10 @@ async function inspector(port) {
     await writeFile(join(folder, file), Buffer.from(shot.data, 'base64'));
   };
   const escapePicker = () => command('settings', 'Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
-  return { capture, evaluate, mouse, escapePicker, bar: async expression => (await evaluate('bar', expression))[0] };
+  /** Every reply and label on the screen, in the order it appeared. */
+  const cards = async () => (await evaluate('overlay', "[...document.querySelectorAll('.mark:not(.gone) .card-body')].map(e => e.textContent)")).flat();
+  const answered = (words, ms) => until(async () => (await cards()).some(card => card.includes(words)), 'the reply ' + words, ms);
+  return { capture, evaluate, mouse, escapePicker, cards, answered, bar: async expression => (await evaluate('bar', expression))[0] };
 }
 
 async function withApp(reply, use, { switches = [], settings = {}, model = true } = {}) {
@@ -68,7 +71,7 @@ async function withApp(reply, use, { switches = [], settings = {}, model = true 
       app = spawn(electron, [`--remote-debugging-port=${port}`, ...switches, resolve('dist/app/main.js'), '--background'], { env: { ...process.env, ...own }, stdio: 'ignore' });
       await until(async () => (await invoke(['status'], own)).output.includes('idle'), 'the app');
       const views = await inspector(port);
-      await until(async () => await views.bar(`document.getElementById('hide').getAttribute('aria-label')`), 'the bar');
+      await until(async () => await views.bar(`document.getElementById('orb').getAttribute('aria-label')`), 'the bar');
       await use({ env: { ...own, pid: app.pid }, requests, dir, ...views });
       await invoke(['app', '--quit'], own);
       await until(async () => app.exitCode !== null, 'a clean exit', 8000);
@@ -152,6 +155,8 @@ const watchBar = `window.moods=[]; new MutationObserver(() => window.moods.push(
   window.holds=[]; new MutationObserver(() => window.holds.push(document.querySelector('#hold').classList.contains('open') ? document.querySelector('#hold').dataset.hold : ''))
   .observe(document.querySelector('#hold'),{attributes:true})`;
 
+const capsuleSize = `(() => { const { offsetWidth, offsetHeight } = document.getElementById('capsule'); return offsetWidth + '×' + offsetHeight; })()`;
+
 const submit = words => `(() => {
   const i = document.getElementById('input');
   i.value = ${JSON.stringify(words)};
@@ -159,7 +164,7 @@ const submit = words => `(() => {
   document.getElementById('form').requestSubmit();
 })()`;
 
-test('submission gives focus back and shows a pill; real bar clicks do not interrupt a foreground hold', options, async () => {
+test('submission gives focus back and keeps the capsule; real bar clicks do not interrupt a foreground hold', options, async () => {
   const { device, windowAt, windowRect, belongsTo } = await import('../dist/win32.js');
   const { default: koffi } = await import('koffi');
   const find = koffi.load('user32.dll').func('intptr_t FindWindowExW(intptr_t, intptr_t, str16, str16)');
@@ -169,7 +174,7 @@ test('submission gives focus back and shows a pill; real bar clicks do not inter
       // Losing focus can invalidate the observed frame and prompt another observation.
       await (n === 1 ? start : finish).promise;
       if (!res.destroyed) await stream(res, [n === 1 ? { key: 'ctrl+shift+f8' } : { done: '操作完成', proof: 'Shortcut received' }]);
-    }, async ({ env, bar, capture, requests }) => {
+    }, async ({ env, bar, requests, answered }) => {
       const own = (pid, title) => {
         for (let w = 0; (w = find(0, w, null, title));) if (belongsTo(w, pid)) return w;
       };
@@ -179,17 +184,15 @@ test('submission gives focus back and shows a pill; real bar clicks do not inter
       const hwnd = own(env.pid, 'SkyPilot');
       assert.ok(hwnd && raise(hwnd), 'Focus the test bar even if Windows denied activation at startup.');
       await bar(watchBar);
-      await until(async () => bar(`document.querySelector('#new-chat').checkVisibility() && !document.getAnimations().length`), 'the expanded toolbar');
-      await capture('bar', 'pr1-expanded.png');
       await bar(submit('在 SkyPilotFixture 使用快捷鍵'));
-      await until(async () => requests.length && await bar(`document.querySelector('#card.pill[data-busy=true]')?.offsetWidth === 248`), 'the working pill');
+      await until(async () => requests.length && await bar(`document.querySelector('#card').dataset.busy === 'true'`), 'the working capsule');
       assert.equal(foreground(), before);
-      assert.equal(await bar(`document.querySelector('#card').offsetHeight`), 42);
-      assert.equal(await bar(`['orb','pill-label','unfold','go'].every(id => document.getElementById(id).checkVisibility()) && document.querySelector('#go .halt').checkVisibility()`), true);
-      assert.match(await bar(`document.querySelector('#pill-label').innerText`), /等待模型回覆/);
-      await capture('bar', 'pr1-pill.png');
+      assert.equal(await bar(capsuleSize), '368×44');
+      assert.equal(await bar(`['orb','input','mode','mic','go'].every(id => document.getElementById(id).checkVisibility()) && document.querySelector('#go .halt').checkVisibility()`), true);
+      assert.equal(await bar(`document.querySelector('#input').placeholder`), '等待模型回覆');
       start.resolve();
-      await until(async () => requests.length >= 2 && await bar(`document.querySelector('#card.compact #hold.open')?.dataset.hold === 'holding'`), 'the promoted hold banner');
+      await until(async () => requests.length >= 2 && await bar(`document.querySelector('#hold.open')?.dataset.hold === 'holding'`), 'the hold banner');
+      assert.equal(await bar(capsuleSize), '368×44');
       const target = foreground();
       assert.ok(belongsTo(target, pid));
       // DOM click() alone never reaches GetAsyncKeyState. Only click a confirmed bar hit.
@@ -210,14 +213,17 @@ test('submission gives focus back and shows a pill; real bar clicks do not inter
       };
       const cursor = device.cursor();
       try {
-        await click('unfold');
-        await until(async () => bar(`document.querySelector('#hide').checkVisibility()`), 'expanded during the hold');
-        await click('hide');
-        await until(async () => foreground() === target && await bar(`!!document.querySelector('#card.compact #hold.open')`), 'focus back on the held window', 1800);
+        await click('orb');
+        await until(async () => bar(`document.querySelector('#orb-menu').matches(':popover-open')`), 'the menu during the hold');
+        await click('activity-toggle');
+        await until(async () => bar(`!!document.querySelector('#activity-panel.open')`), 'the activity panel');
+        await bar(`for (let i = 0; i < 2; i++) document.getElementById('input').dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`);
+        raise(target);
+        await until(async () => foreground() === target && await bar(`!!document.querySelector('#hold.open')`), 'focus back on the held window', 1800);
         await delay(800);
         assert.equal(await bar(`document.querySelector('#hold.open').dataset.hold`), 'holding');
         finish.resolve();
-        await until(async () => bar(`document.querySelector('#lines').innerText.includes('操作完成')`), 'completion without Continue', 4000);
+        await answered('操作完成', 4000);
         assert.equal(await bar(`window.holds.includes('taken')`), false);
         assert.equal(events.filter(e => e === 'shortcut').length, 1);
       } finally { device.move(cursor); }
@@ -225,13 +231,14 @@ test('submission gives focus back and shows a pill; real bar clicks do not inter
   }));
 });
 
-test('a review replaces the pill with visible controls and can be cancelled', options, async () => {
-  await withApp(res => stream(res, [{ review: '送出訊息' }, { done: '已送出' }]), async ({ env, bar }) => {
+test('a review floats below the capsule and can be cancelled', options, async () => {
+  await withApp(res => stream(res, [{ review: '送出訊息' }, { done: '已送出' }]), async ({ env, bar, answered }) => {
     await invoke(['app'], env);
     await bar(submit('檢查訊息'));
-    await until(async () => bar(`document.querySelector('#card.compact #review.open #review-go')?.checkVisibility()`), 'the confirmation');
+    await until(async () => bar(`document.querySelector('#review.open #review-go')?.checkVisibility()`), 'the confirmation');
+    assert.equal(await bar(capsuleSize), '368×44');
     await bar(`document.getElementById('review-cancel').click()`);
-    await until(async () => bar(`document.querySelector('#lines').innerText.includes('已停止')`), 'the cancellation notice');
+    await answered('已停止');
   });
 });
 
@@ -242,20 +249,17 @@ test('New conversation and Ctrl+N discard history, drafts and the previous windo
       if (n === 3) return; // Ctrl+N must stop this request and discard its eventual notice.
       if (n === 4) await last.promise;
       await stream(res, [{ done: '回答' + n, proof: 'seen' }]);
-    }, async ({ env, bar, requests }) => {
+    }, async ({ env, bar, requests, cards, answered }) => {
       await invoke(['app'], env);
       const ask = async (words, n) => {
         await bar(submit(words));
-        await until(async () => bar(`document.querySelector('#lines').textContent.includes('回答${n}')`), 'answer ' + n);
+        await answered('回答' + n);
       };
       const reset = async shortcut => {
-        await bar(`document.getElementById('unfold').click()`);
-        await until(async () => bar(`document.getElementById('new-chat').checkVisibility()`), 'New conversation');
         await bar(`document.getElementById('input').value = '草稿'`);
         if (shortcut) await bar(`dispatchEvent(new KeyboardEvent('keydown', { key: 'n', ctrlKey: true }))`);
-        else await bar(`document.getElementById('new-chat').click()`);
-        await until(async () => bar(`!document.querySelector('#lines').childElementCount && !document.querySelector('#feed.open') &&
-          !document.querySelector('#steps').childElementCount && document.querySelector('#activity').hidden &&
+        else await bar(`document.getElementById('orb').click(); document.getElementById('new-chat').click()`);
+        await until(async () => !(await cards()).length && await bar(`!document.querySelector('#steps').childElementCount && !document.querySelector('#orb-menu').matches(':popover-open') &&
           document.activeElement.id === 'input' && !document.activeElement.value`), 'a fresh input');
       };
       await ask('在 SkyPilotFixture 看第一個問題', 1);
@@ -271,12 +275,12 @@ test('New conversation and Ctrl+N discard history, drafts and the previous windo
       await reset(true);
       await bar(submit('在 SkyPilotFixture 重新開始'));
       await until(async () => requests.length === 4, 'the new request after cancellation');
-      assert.equal(await bar(`document.querySelector('#card').classList.contains('pill')`), true);
+      assert.equal(await bar(`document.querySelector('#card').dataset.busy`), 'true');
       last.resolve();
-      await until(async () => bar(`document.querySelector('#lines').innerText.includes('回答4')`), 'the new answer');
+      await answered('回答4');
       assert.notEqual(requests[2].prompt_cache_key, requests[3].prompt_cache_key);
       assert.doesNotMatch(JSON.stringify(requests[3].input), /第二個問題|回答2|再檢查一次|previous request worked in/);
-      assert.doesNotMatch(await bar(`document.querySelector('#lines').textContent`), /已停止/);
+      assert.deepEqual(await cards(), ['回答4']);
     });
   }));
 });
@@ -356,10 +360,10 @@ test('a key press pauses a foreground task until Continue, and nothing is typed 
   }));
 });
 
-async function ask({ bar, requests }, words) {
+async function ask({ bar, requests, cards }, words) {
   const n = requests.length + 1;
   await bar(submit(words));
-  await until(async () => (await bar(`document.getElementById('lines').textContent`)).includes('完成' + n) &&
+  await until(async () => (await cards()).includes('完成' + n) &&
     (await bar('document.getElementById("card").dataset.busy')) === 'false', '完成' + n);
   return told(requests[n - 1]);
 }
@@ -457,7 +461,7 @@ test('automatic window input and whole-desktop mode can be selected in settings'
     }
     await settings('window.close()').catch(() => {});
     await until(async () => ownWindow(env.pid)?.visible, 'the restored bar');
-    assert.equal(await bar("document.getElementById('new-chat').checkVisibility()"), true);
+    assert.equal(await bar("document.getElementById('capsule').checkVisibility()"), true);
     assert.equal(await bar("document.getElementById('input').value"), '未送出的草稿');
   });
 });
@@ -571,14 +575,14 @@ test('the desktop host learns a verified route and rebinds it to moved tabs on t
 
 test('a request typed in the bar learns a route, and the next one reuses it', options, async () => {
   let panel;
-  await withApp(res => stream(res, panel.events.includes('tab Overview') ? [{ done: '已在 Overview', proof: 'Selected' }] : [{ click: [196, 49] }]), async ({ env, requests, bar, evaluate, capture }) => {
+  await withApp(res => stream(res, panel.events.includes('tab Overview') ? [{ done: '已在 Overview', proof: 'Selected' }] : [{ click: [196, 49] }]), async ({ env, requests, bar, evaluate, capture, cards }) => {
     await invoke(['memory', 'on'], env);
     await invoke(['app'], env);
     for (const [layout, uses, sent] of [['normal', 0, 2], ['moved', 1, 3]]) await withPanel(async shown => {
       panel = shown;
       await bar(`document.getElementById('new-chat').click()`);
       await bar(submit('在 SkyPilotFixture 選取 Overview'));
-      await until(async () => (await bar("document.getElementById('lines').innerText")).includes('已在 Overview') &&
+      await until(async () => (await cards()).includes('已在 Overview') &&
         await bar('document.getElementById("card").dataset.busy') === 'false', 'the answer');
       assert.deepEqual(shown.events.filter(e => e !== 'activated').slice(1), ['tab Overview']);
       const { routes } = JSON.parse((await invoke(['memory', 'list'], env)).output);
@@ -596,7 +600,7 @@ test('a request typed in the bar learns a route, and the next one reuses it', op
 });
 
 test('context and cache choices are saved, apply to the next request, and single mode isolates each one', options, async () => {
-  await withApp((res, n) => stream(res, [{ done: '回答' + n, proof: 'seen' }]), async ({ env, dir, requests, bar, evaluate, capture }) => {
+  await withApp((res, n) => stream(res, [{ done: '回答' + n, proof: 'seen' }]), async ({ env, dir, requests, bar, evaluate, capture, cards }) => {
     const settings = async expression => (await evaluate('settings', expression))[0];
     const saved = (key, value) => until(async () => JSON.parse(await readFile(join(dir, 'settings.json'), 'utf8'))[key] === value, 'saved ' + key);
     const open = async () => {
@@ -608,7 +612,7 @@ test('context and cache choices are saved, apply to the next request, and single
     const type = async words => {
       const n = requests.length + 1;
       await bar(submit(words));
-      await until(async () => (await bar("document.getElementById('lines').textContent")).includes('回答' + n) &&
+      await until(async () => (await cards()).includes('回答' + n) &&
         await bar('document.getElementById("card").dataset.busy') === 'false', 'answer ' + n);
       return requests[n - 1];
     };
@@ -737,7 +741,7 @@ test('the native detail panel maps a pixel click back to the high-resolution bac
 });
 
 test('a pinned bar and an unsent draft survive idle time; foreground is a one-task choice', options, async () => {
-  await withApp((res, _n, data) => stream(res, [{ done: data.instructions.includes('You see a whole screen') ? '完成1' : '完成2' }]), async ({ env, dir, bar, requests }) => {
+  await withApp((res, _n, data) => stream(res, [{ done: data.instructions.includes('You see a whole screen') ? '完成1' : '完成2' }]), async ({ env, dir, bar, requests, answered }) => {
     await invoke(['app'], env);
     const click = id => bar('document.getElementById("' + id + '").click()');
     const visible = () => ownWindow(env.pid)?.visible;
@@ -752,11 +756,11 @@ test('a pinned bar and an unsent draft survive idle time; foreground is a one-ta
     await click('mode');
     assert.equal(await bar('document.getElementById("card").dataset.mode'), 'foreground');
     await click('go');
-    await until(async () => (await bar('document.getElementById("lines").innerText')).includes('完成1'), 'a foreground observation');
+    await answered('完成1');
     assert.match(requests[0].instructions, /You see a whole screen/);
     assert.equal(await bar('document.getElementById("card").dataset.mode'), 'background');
     await bar('document.getElementById("input").value = "再看一次";document.getElementById("form").requestSubmit()');
-    await until(async () => (await bar('document.getElementById("lines").innerText')).includes('完成2'), 'a background observation');
+    await answered('完成2');
     assert.doesNotMatch(requests.at(-1).instructions, /You see a whole screen/);
   });
 });
@@ -773,12 +777,12 @@ test('a screen overview identifies the original window so the agent can select i
         const button = /Button (\d+),(\d+) "MINT"/.exec(view);
         if (n === 2 && button && view.includes('View: skypilotfixture')) return stream(res,[{click:button.slice(1).map(Number)}]);
         return stream(res,[{done:'checked',proof:'Observed'}]);
-      }, async ({env,bar,requests}) => {
+      }, async ({env,bar,requests,answered}) => {
         raise(row.window_id);
         await until(async () => foreground() === row.window_id, 'foreground test panel');
         await invoke(['app'],env);
         await bar(submit('按一下目前視窗標示 MINT 的按鈕'));
-        await until(async () => bar('document.querySelector("#lines").textContent.includes("checked")'), 'the result');
+        await answered('checked');
         assert.match(told(requests[0]), /read-only screen overview/);
         assert.ok(told(requests[0]).includes(`"pid":${pid},"window_id":${row.window_id}`));
         assert.equal(requests.length,3);
@@ -793,49 +797,187 @@ test('an agent question is answered with marks at the right place on the visible
   await withApp((res, _n, data) => {
     const [, width, height] = /(\d+)×(\d+)/.exec(told(data)).map(Number);
     stream(res, [{ circle: [width / 2 - 50, height / 2 - 20, width / 2 + 50, height / 2 + 20], label: '在這裡' }, { note: '第二個標記', at: [width / 2 - 300, height / 2 + 200] }, { say: '按這個開關。' }, { done: '已標出位置。' }]);
-  }, async ({ env, requests, evaluate, bar }) => {
+  }, async ({ env, requests, evaluate, bar, cards }) => {
     await withMcp([], env, async (_client, call) => {
       const reply = await call('desktop_run', { goal: '深色模式在哪裡開？' });
       assert.equal(reply.structuredContent.kind, 'done', reply.content[0].text);
       assert.equal(reply.structuredContent.answer, '已標出位置。');
       assert.equal(reply.structuredContent.metrics.dispatched, 0);
       assert.match(requests[0].input.at(-1).content[1].image_url, /^data:image\/jpeg;base64,.{20000}/);
-      const labels = async () => (await evaluate('overlay', `[...document.querySelectorAll('.mark')].map(m => m.querySelector('.label')?.textContent ?? '')`)).flat();
-      await until(async () => (await labels()).length === 2, 'both marks');
+      await until(async () => (await cards()).length === 3, 'both marks and the reply');
       const marks = await until(async () => {
-        const found = (await evaluate('overlay', `(() => { const r = document.querySelector('.mark')?.getBoundingClientRect(); return r && { x: r.x + r.width / 2 - innerWidth / 2, y: r.y + r.height / 2 - innerHeight / 2, label: document.querySelector('.label').textContent }; })()`)).filter(Boolean);
+        const found = (await evaluate('overlay', `(() => { const r = document.querySelector('.mark')?.getBoundingClientRect(); return r && { x: r.x + r.width / 2 - innerWidth / 2, y: r.y + r.height / 2 - innerHeight / 2, label: document.querySelector('.card-body').textContent }; })()`)).filter(Boolean);
         return found.length && found;
       }, 'the mark');
       assert.equal(marks.length, 1);
       assert.equal(marks[0].label, '在這裡');
       assert.ok(Math.abs(marks[0].x) < 3 && Math.abs(marks[0].y) < 3, JSON.stringify(marks));
-      await bar(`document.getElementById('unfold').click()`);
-      const feed = await until(async () => { const all = await bar(`document.getElementById('lines').innerText`); return all.includes('深色模式') && all; }, 'the conversation');
-      assert.match(feed, /深色模式在哪裡開？[\s\S]*按這個開關。[\s\S]*已標出位置。/);
+      assert.deepEqual(await cards(), ['在這裡', '第二個標記', '按這個開關。'], 'The final answer must not repeat what is on the screen.');
       await evaluate('overlay', `document.querySelector('.mark .close')?.click()`);
-      await until(async () => (await labels()).join() === '第二個標記', 'only the first mark to go');
+      await until(async () => (await cards()).join() === '第二個標記,按這個開關。', 'only the first mark to go');
       await bar(`document.getElementById('clear').click()`);
       await until(async () => (await evaluate('overlay', `document.querySelectorAll('.mark').length`)).every(n => n === 0), 'cleared marks');
     });
   });
 });
 
-test('marks of an earlier request stay for a follow-up question and go once the next request does something', options, async () => {
-  const marks = [[{ box: [100, 100, 300, 200], label: '你的 IP' }, { say: '在這裡。' }, { done: '已標出。' }], [{ done: '那是內部位址。' }], [{ circle: [400, 300, 600, 400], label: '新的' }, { done: '好了。' }]];
-  await withApp((res, n) => stream(res, marks[n - 1]), async ({ env, bar, evaluate }) => {
-    const labels = async () => (await evaluate('overlay', `[...document.querySelectorAll('.mark')].map(m => m.querySelector('.label')?.textContent ?? '')`)).flat().join();
-    const ask = async (words, answer) => {
-      await bar(`(() => { const i = document.getElementById('input'); i.value = ${JSON.stringify(words)}; i.dispatchEvent(new Event('input')); document.getElementById('form').requestSubmit(); })()`);
-      await until(async () => (await bar(`document.getElementById('lines').textContent`)).includes(answer), answer);
-    };
+test('agent notes stay side by side after standby, copy, close one by one, and go with the next request', options, async t => {
+  const next = Promise.withResolvers();
+  await withApp(async (res, n, data) => {
+    if (n > 1) {
+      await next.promise;
+      return stream(res, [{ done: '第二個回答' }]);
+    }
+    const [, width, height] = /(\d+)×(\d+)/.exec(told(data)).map(Number);
+    await stream(res, [
+      { note: '左邊是目前的專案。\n先看這裡的檔案清單。', at: [Math.round(width * .08), Math.round(height * .4)] },
+      { note: '右邊是執行結果，錯誤會顯示在最上面。', at: [Math.round(width * .68), Math.round(height * .4)] },
+      { note: '同一個位置的第三點', at: [Math.round(width * .68), Math.round(height * .4)] },
+      { done: '已說明三個重點。' }]);
+  }, async ({ env, bar, evaluate, capture, cards }) => {
     await invoke(['app'], env);
-    await ask('我的 IP 在哪裡？', '已標出。');
-    await until(async () => await labels() === '你的 IP', 'the first mark');
-    await ask('那是什麼？', '那是內部位址。');
-    assert.equal(await labels(), '你的 IP');
-    await ask('圈出另一個', '好了。');
-    await until(async () => await labels() === '新的', 'only the new mark');
-  });
+    await bar(submit('介紹這個畫面'));
+    await until(async () => (await cards()).length === 3 && await bar('document.getElementById("card").dataset.busy') === 'false', 'three notes');
+    const boxes = (await evaluate('overlay', `(async () => {
+      await Promise.all(document.getAnimations().map(a => a.finished));
+      return [...document.querySelectorAll('.label')].map(e => { const r = e.getBoundingClientRect(); return { left: r.left / innerWidth, x: r.x, y: r.y, right: r.right, bottom: r.bottom }; });
+    })()`)).flat();
+    assert.ok(boxes[0].left < .3 && boxes[1].left > .5, JSON.stringify(boxes));
+    assert.ok(boxes[2].y >= boxes[1].bottom || boxes[2].bottom <= boxes[1].y, 'Notes at one place must not cover each other.');
+    assert.equal((await cards()).includes('已說明三個重點。'), false);
+    await until(async () => !ownWindow(env.pid)?.visible, 'idle standby', 15000);
+    assert.equal((await cards()).length, 3, 'Standby hides the bar, not the replies.');
+
+    // Whoever sits at this computer gets their clipboard back. Pictures and files cannot be restored from here.
+    const shell = script => execFileSync('powershell', ['-NoProfile', '-STA', '-Command', '[Console]::OutputEncoding=[Text.Encoding]::UTF8; Add-Type -AssemblyName System.Windows.Forms; ' + script], { encoding: 'utf8', windowsHide: true });
+    const kind = shell("try { $d=[Windows.Forms.Clipboard]::GetDataObject() } catch { 'locked'; exit } if (!$d -or !$d.GetFormats().Count) {'empty'} elseif ($d.GetDataPresent('UnicodeText')) {'text'} else {'other'}").trim();
+    if (kind === 'other' || kind === 'locked') t.diagnostic('Clipboard check skipped: ' + (kind === 'locked' ? 'Windows denies access, as it does on the lock screen.' : 'it holds something other than text.'));
+    else {
+      const encoded = shell("[Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes([Windows.Forms.Clipboard]::GetText()))").trim();
+      try {
+        await evaluate('overlay', "document.querySelector('.copy-btn')?.click()");
+        assert.ok((await evaluate('overlay', "document.querySelector('.copy-tip')?.textContent")).includes('已複製'));
+        await until(async () => shell('[Windows.Forms.Clipboard]::GetText()').replace(/\r\n/g, '\n').trim() === '左邊是目前的專案。\n先看這裡的檔案清單。', 'the exact text on the clipboard');
+      } finally {
+        shell(encoded ? `[Windows.Forms.Clipboard]::SetText([Text.Encoding]::Unicode.GetString([Convert]::FromBase64String('${encoded}')))` : '[Windows.Forms.Clipboard]::Clear()');
+      }
+    }
+    await evaluate('overlay', "document.querySelectorAll('.mark')[2]?.querySelector('.close').click()");
+    await until(async () => (await cards()).length === 2, 'one closed note');
+    await evaluate('overlay', "for (const mark of document.querySelectorAll('.mark')) mark.classList.add('near')");
+    await delay(250);
+    await capture('overlay', 'overlay-multi-notes.png');
+    await invoke(['app'], env);
+    await bar(submit('下一個問題'));
+    await until(async () => !(await cards()).length, 'the next request to clear the screen', 3000);
+    assert.equal(await bar('document.getElementById("card").dataset.busy'), 'true', 'Replies go before the model answers.');
+    next.resolve();
+    await until(async () => (await cards()).join() === '第二個回答', 'only the new answer');
+  }, { settings: { welcomed: true } });
+});
+
+for (const mode of ['', 'wide']) test(`marks and notes land on a background window${mode && ' shown to the model with an enlarged detail'}`, options, async () => {
+  const { captureRect } = await import('../dist/win32.js');
+  await withPanel(async ({ pid, events }) => {
+    let expected;
+    await withApp((res, _n, data) => {
+      const [, x, y] = /Button (\d+),(\d+) "MINT"/.exec(told(data)).map(Number);
+      // The overview may be a smaller panel of the attached image.
+      const [, width, height] = (/Left (\d+)×(\d+): overview/.exec(told(data)) ?? /(\d+)×(\d+)/.exec(told(data))).map(Number);
+      const area = captureRect(find(pid));
+      expected = [area.x + x * area.width / width, area.y + y * area.height / height];
+      return stream(res, [{ circle: [x - 10, y - 10, x + 10, y + 10], label: '這個按鈕' }, { note: '按它會改變顏色', at: [x, y] }, { done: '已標出按鈕。', proof: 'MINT' }]);
+    }, async ({ env, evaluate, cards }) => {
+      const result = JSON.parse((await invoke(['run', '--app', 'SkyPilotFixture', 'Point at MINT'], env)).output);
+      assert.equal(result.kind, 'done', JSON.stringify(result));
+      assert.equal(result.answer, '已標出按鈕。');
+      await until(async () => (await cards()).length === 2, 'the mark and the note');
+      const [found] = (await evaluate('overlay', `(() => { const r = document.querySelector('.mark')?.getBoundingClientRect(); return r && [(screenX + r.x + r.width / 2) * devicePixelRatio, (screenY + r.y + r.height / 2) * devicePixelRatio]; })()`)).filter(Boolean);
+      assert.ok(Math.abs(found[0] - expected[0]) < 5 && Math.abs(found[1] - expected[1]) < 5, JSON.stringify({ found, expected }));
+      await delay(300);
+      assert.deepEqual(await cards(), ['這個按鈕', '按它會改變顏色'], 'The final answer must not repeat the note.');
+      assert.ok(!events.includes('activated'));
+    });
+  }, mode);
+});
+
+test('the capsule never changes size, and takes corrections while it works', options, async () => {
+  const first = Promise.withResolvers();
+  await withApp(async (res, n) => {
+    if (n === 1) await first.promise;
+    if (!res.destroyed) await stream(res, [n === 1 ? { review: '送出訊息' } : { done: '好了' }]);
+  }, async ({ env, bar, capture, requests }) => {
+    const same = async state => assert.equal(await bar(capsuleSize), '368×44', state);
+    await invoke(['app'], env);
+    await until(() => bar("!document.getAnimations().length"), 'the bar to settle');
+    await same('focused');
+    await bar("document.getElementById('input').blur()");
+    await same('idle');
+    await capture('bar', 'capsule-idle.png');
+    await bar("(() => { const i = document.getElementById('input'); i.focus(); i.value = '很長的要求'.repeat(60); i.dispatchEvent(new Event('input')); })()");
+    await same('long text');
+    assert.equal(await bar("document.getElementById('input').scrollWidth > document.getElementById('input').clientWidth"), true);
+    for (const mode of ['foreground', 'background']) {
+      await bar("document.getElementById('mode').click()");
+      assert.equal(await bar("document.getElementById('card').dataset.mode"), mode);
+      await same(mode);
+    }
+    await bar(submit('檢查訊息'));
+    await until(async () => requests.length === 1, 'the request');
+    await same('busy');
+    assert.equal(await bar("(() => { const i = document.getElementById('input'); return i.checkVisibility() && !i.disabled && !i.readOnly && document.querySelector('#go .halt').checkVisibility(); })()"), true);
+    await until(() => bar("!document.getElementById('model-elapsed').hidden"), 'the wait clock');
+    await same('waiting for the model');
+    // The real hold needs an unlocked desktop. The foreground tests cover it, this one checks the layout.
+    await bar("(() => { const hold = document.getElementById('hold'); hold.dataset.hold = 'taken'; document.getElementById('hold-text').textContent = '你正在使用電腦，SkyPilot 已暫停'; const go = document.getElementById('hold-go'); go.textContent = '繼續'; go.hidden = false; hold.classList.add('open'); })()");
+    await same('hold');
+    assert.equal(await bar("document.getElementById('hold').getBoundingClientRect().top >= document.getElementById('capsule').getBoundingClientRect().bottom"), true);
+    await until(() => bar("!document.getElementById('hold').getAnimations().length"), 'the strip');
+    await capture('bar', 'capsule-busy-hold.png');
+    await bar("document.getElementById('hold').classList.remove('open')");
+    await bar(submit('改成只看不送'));
+    first.resolve();
+    await until(async () => requests.some(r => JSON.stringify(r.input).includes('改成只看不送')), 'the live correction');
+    await until(async () => await bar("!!document.querySelector('#review.open')") || await bar("document.getElementById('card').dataset.busy") === 'false', 'the review or the end');
+    await same('review');
+  }, { settings: { welcomed: true } });
+});
+
+test('the logo opens a keyboard menu on click, and moves the bar instead when dragged', options, async () => {
+  await withApp(() => assert.fail('No model call expected.'), async ({ env, bar, mouse, capture }) => {
+    const open = () => bar("document.getElementById('orb-menu').matches(':popover-open')");
+    // A hidden window may never draw the frame a screenshot waits for.
+    await bar("document.getElementById('orb').click()");
+    await delay(300);
+    await capture('bar', 'capsule-menu.png');
+    await bar("document.getElementById('orb').click()");
+    await until(async () => !(await open()), 'the closed menu');
+    hideBar(env.pid);
+    const [x, y] = await bar("(() => { const r = document.getElementById('orb').getBoundingClientRect(); return [Math.round(r.x + r.width / 2), Math.round(r.y + r.height / 2)]; })()");
+    const click = async () => { await mouse('mousePressed', x, y); await mouse('mouseReleased', x, y); };
+    await click();
+    await until(open, 'the menu');
+    await until(async () => await bar("document.getElementById('orb').getAttribute('aria-expanded')") === 'true', 'the expanded state');
+    assert.equal(await bar("(() => { const menu = document.getElementById('orb-menu').getBoundingClientRect(), capsule = document.getElementById('capsule').getBoundingClientRect(); return menu.top >= capsule.bottom - 8 && menu.bottom <= innerHeight && menu.left >= 0 && menu.right <= innerWidth; })()"), true);
+    assert.equal(await bar("document.getElementById('clear').checkVisibility()"), false, 'Nothing to clear yet.');
+    await click();
+    await until(async () => !(await open()), 'a second click to close it');
+    const press = key => bar(`document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: '${key}', bubbles: true, cancelable: true }))`);
+    await bar("document.getElementById('orb').focus()");
+    await press('ArrowDown');
+    assert.equal(await bar('document.activeElement.id'), 'new-chat');
+    await bar("document.getElementById('activity-toggle').click()");
+    assert.equal(await open(), false);
+    assert.equal(await bar("document.getElementById('activity-panel').checkVisibility()"), true);
+    assert.equal(await bar(capsuleSize), '368×44');
+    await bar("document.getElementById('activity-close').click()");
+    const distance = await bar('Math.round(screen.availWidth * 0.4)');
+    await mouse('mousePressed', x, y);
+    await mouse('mouseMoved', x + distance, y + 20);
+    await mouse('mouseReleased', x, y);
+    await until(async () => await bar('document.getElementById("card").dataset.corner') === 'right', 'the drag to dock right', 2500);
+    assert.equal(await open(), false, 'A drag is not a click.');
+  }, { settings: { welcomed: true, autoHide: false } });
 });
 
 test('desktop delegations run past 120 turns, isolate history and honor opt-in CLI limits', options, async () => {
@@ -979,7 +1121,7 @@ test('background work on a named app runs inside the app, and others wait their 
         assert.equal((await pending).structuredContent.kind, 'done');
         assert.equal(events.filter(e => e.startsWith('click MINT')).length, 1);
         await until(async () => await bar(`document.querySelector('#steps [data-state=returned] code')?.textContent === 'click'`), 'visual action receipt');
-        assert.equal(await bar('document.getElementById("activity").open'), false);
+        assert.equal(await bar('document.getElementById("activity-panel").checkVisibility()'), false);
         assert.match(await bar('document.getElementById("steps").textContent'), /^click已回傳[\d.]+ (ms|s)$/);
         assert.ok(!events.includes('activated'));
       });
@@ -990,13 +1132,13 @@ test('background work on a named app runs inside the app, and others wait their 
 if (process.env.SKYPILOT_TEST_EGO_SPACE) test('the desktop bar and a delegated task read only the specified ego-lite lab tab', options, async () => {
   const space=process.env.SKYPILOT_TEST_EGO_SPACE;
   const goal='「顯示預覽」是否已勾選？';
-  await withApp(res=>stream(res,[{ask:'Unexpected model request'}]),async ({env,requests,bar,capture})=>{
+  await withApp(res=>stream(res,[{ask:'Unexpected model request'}]),async ({env,requests,bar,capture,answered})=>{
     await invoke(['app'],env);
     const words='在 ego-lite 工作區「'+space+'」的 p1，'+goal;
     await bar(`(() => { const i=document.getElementById('input'); i.value=${JSON.stringify(words)};
       i.dispatchEvent(new Event('input')); document.getElementById('form').requestSubmit(); })()`);
-    await until(async () => (await bar("document.getElementById('lines').innerText")).includes('未勾選'), 'verified page state');
-    await capture('bar','ego-page.png');
+    await answered('未勾選');
+    await capture('overlay','ego-page.png');
     await withMcp([],env,async (_client,call)=>{
       const result=(await call('desktop_run',{goal,apps:[{app:'ego-lite',title:'space:'+space+'/p1'}]})).structuredContent;
       assert.equal(result.kind,'done',JSON.stringify(result));
@@ -1007,51 +1149,45 @@ if (process.env.SKYPILOT_TEST_EGO_SPACE) test('the desktop bar and a delegated t
   });
 });
 
-test('typed requests, stop, and a missing model all answer in the bar', options, async () => {
+test('typed requests, stop, and a missing model all answer on the screen', options, async () => {
   const type = words => `(() => { const i = document.getElementById('input'); i.value = ${JSON.stringify(words)}; i.dispatchEvent(new Event('input')); document.getElementById('form').requestSubmit(); })()`;
-  const feed = `document.getElementById('lines').innerText`;
   let hold = true;
-  await withApp((res, _n, data) => hold ? undefined : stream(res, [{ done: `記得：${JSON.stringify(data.input).includes('第一個問題')}` }]), async ({ env, requests, bar }) => {
+  await withApp((res, _n, data) => hold ? undefined : stream(res, [{ done: `記得：${JSON.stringify(data.input).includes('第一個問題')}` }]), async ({ env, requests, bar, answered }) => {
     await invoke(['app'], env);
+    await answered('我看得到螢幕');
     await bar(type('第一個問題'));
     await until(async () => requests.length === 1, 'the request');
     await bar(`document.getElementById('go').click()`);
-    await until(async () => (await bar(feed)).includes('已停止'), 'the stop notice');
+    await answered('已停止');
     hold = false;
     await bar(type('第二個問題'));
-    await until(async () => (await bar(feed)).includes('記得：true'), 'an answer that knows the earlier question');
+    await answered('記得：true');
   });
-  await withApp(() => assert.fail('No model may be called.'), async ({ bar }) => {
+  await withApp(() => assert.fail('No model may be called.'), async ({ bar, answered }) => {
     await bar(type('你好'));
-    await until(async () => (await bar(feed)).includes('還沒有設定模型'), 'the setup hint');
+    await answered('還沒有設定模型');
   }, { model: false });
 });
 
 test('drag the empty row or its padding, but still click to type and drag to select text', options, async () => {
   await withApp(() => assert.fail('Dragging should not submit a request.'), async ({ env, bar, mouse, dir }) => {
     hideBar(env.pid);
-    const row = () => bar('document.getElementById("card").getBoundingClientRect().toJSON()');
+    const row = () => bar('document.getElementById("capsule").getBoundingClientRect().toJSON()');
     const corner = () => bar('document.getElementById("card").dataset.corner');
-    const start = await until(async () => {
-      const rect = await row();
-      return rect.width === 352 && rect;
-    }, 'compact row to finish shrinking');
+    const start = await row();
     const x = Math.round(start.x + 100), y = Math.round(start.y + start.height / 2);
     const distance = await bar('Math.round(screen.availWidth * 0.4)');
     await mouse('mousePressed', x, y);
     await mouse('mouseMoved', x - distance, y + 30);
     await mouse('mouseReleased', x, y);
-    await until(async () => await corner() === 'left', 'the empty middle of the compact row to drag the bar left', 2500);
-    assert.equal((await row()).width, start.width, 'dragging must not expand the input');
-    await bar('document.getElementById("unfold").click()');
-    await until(async () => (await row()).width === 440, 'expanded bar');
-    hideBar(env.pid);
-    const wide = await row();
-    const edge = Math.round(wide.x + 150), top = Math.round(wide.y + 3);
+    await until(async () => await corner() === 'left', 'the empty field to drag the bar left', 2500);
+    assert.equal((await row()).width, start.width, 'dragging must not change the capsule');
+    const docked = await row();
+    const edge = Math.round(docked.x + 150), top = Math.round(docked.y + 2);
     await mouse('mousePressed', edge, top);
     await mouse('mouseMoved', edge + 2 * distance, top);
     await mouse('mouseReleased', edge, top);
-    await until(async () => await corner() === 'right', 'the top edge to drag the expanded bar right', 2500);
+    await until(async () => await corner() === 'right', 'the padding to drag the bar right', 2500);
     assert.equal(JSON.parse(await readFile(join(dir, 'settings.json'), 'utf8')).corner, 'right');
     await bar('document.activeElement.blur()');
     const field = await bar('document.getElementById("input").getBoundingClientRect().toJSON()');
@@ -1070,27 +1206,18 @@ test('drag the empty row or its padding, but still click to type and drag to sel
   }, { settings: { welcomed: true, autoHide: false } });
 });
 
-test('collapsed, the bar stays above everything and still takes requests; a named app is used without the mouse', options, async () => {
+test('a pinned bar stays above everything and still takes requests; a named app is used without the mouse', options, async () => {
   await withPanel(async ({ pid, mint, events }) => {
-    await withApp(res => stream(res, [nextStep({ mint, events }, { done: '按好了。', proof: 'Verified' })]), async ({ env, bar }) => {
-      const feed = `getComputedStyle(document.getElementById('feed')).visibility`;
-      const compact = `document.getElementById('card').classList.contains('compact')`;
+    await withApp(res => stream(res, [nextStep({ mint, events }, { done: '按好了。', proof: 'Verified' })]), async ({ env, bar, cards, answered }) => {
       const onScreen = async () => ownWindow(env.pid);
-      assert.equal(await bar(compact), true, 'A pinned bar starts in compact mode.');
-      assert.deepEqual(await onScreen(), { visible: true, topmost: true });
-      await bar(`document.getElementById('unfold').click()`);
-      await until(async () => !(await bar(compact)), 'the conversation');
-      await bar(`document.getElementById('hide').click()`);
-      await until(async () => await bar(compact), 'the small row');
       assert.deepEqual(await onScreen(), { visible: true, topmost: true });
       await bar(`(() => { const i = document.getElementById('input'); i.value = '在 SkyPilotFixture 按 MINT'; i.dispatchEvent(new Event('input')); document.getElementById('form').requestSubmit(); })()`);
-      await until(async () => (await bar(`document.getElementById('lines').innerText`)).includes('按好了。'), 'the answer');
-      assert.equal(await bar(feed), 'visible', 'The answer shows below the row.');
+      await answered('按好了。');
       assert.equal(events.filter(e => e.startsWith('click MINT')).length, 1);
       assert.ok(!events.includes('activated'), 'The app stays in the background.');
       assert.equal(pointerOn(pid, { x: mint, y: 150, width: 260, height: 145 }), false, 'The mouse stays with the user.');
-      // While the real mouse rests on the bar, the answer stays readable on purpose.
-      await until(async () => await bar(feed) === 'hidden' || await bar(`document.getElementById('card').matches(':hover')`), 'the answer to fade', 12000);
+      await delay(8000);
+      assert.deepEqual(await cards(), ['按好了。'], 'The answer stays until someone closes it.');
       assert.deepEqual(await onScreen(), { visible: true, topmost: true });
     }, { settings: { autoHide: false } });
   });
@@ -1098,13 +1225,13 @@ test('collapsed, the bar stays above everything and still takes requests; a name
 
 test('a minimized app is brought back and used without taking the mouse or the keyboard', options, async () => {
   await withPanel(async ({ pid, mint, events }) => {
-    await withApp(res => stream(res, [nextStep({ mint, events }, { done: '按好了。', proof: 'Verified' })]), async ({ env, bar }) => {
+    await withApp(res => stream(res, [nextStep({ mint, events }, { done: '按好了。', proof: 'Verified' })]), async ({ env, bar, answered }) => {
       await invoke(['app'], env);
       const minimized = minimize(pid);
       assert.equal(minimized(), true);
       events.length = 0;
       await bar(`(() => { const i = document.getElementById('input'); i.value = '在 SkyPilotFixture 按 MINT'; i.dispatchEvent(new Event('input')); document.getElementById('form').requestSubmit(); })()`);
-      await until(async () => (await bar(`document.getElementById('lines').textContent`)).includes('按好了。'), 'the answer');
+      await answered('按好了。');
       assert.equal(minimized(), false);
       assert.equal(events.filter(e => e.startsWith('click MINT')).length, 1);
       assert.ok(!events.includes('activated'));
@@ -1175,7 +1302,7 @@ test('Fastest adds priority independently of the selected reasoning effort', opt
 });
 
 test('a first-time user sets up the model in the settings and the next request uses everything chosen there', options, async () => {
-  await withApp((res, _n) => stream(res, [{ done: '收到。' }]), async ({ env, requests, dir, bar, evaluate }) => {
+  await withApp((res, _n) => stream(res, [{ done: '收到。' }]), async ({ env, requests, dir, bar, evaluate, answered }) => {
     const settings = async expression => (await evaluate('settings', expression))[0];
     await invoke(['app'], env);
     await bar(`document.getElementById('settings').click()`);
@@ -1210,13 +1337,13 @@ test('a first-time user sets up the model in the settings and the next request u
     const saved = await until(async () => { const raw = await readFile(join(dir, 'settings.json'), 'utf8'); return raw.includes('Outlook') && raw.includes('"fast"') && raw; }, 'the saved preferences');
     assert.ok(!saved.includes('fixture-only'), 'The key must not be readable in the file.');
     await bar(`(() => { const i = document.getElementById('input'); i.value = '你好'; i.dispatchEvent(new Event('input')); document.getElementById('form').requestSubmit(); })()`);
-    await until(async () => (await bar(`document.getElementById('lines').innerText`)).includes('收到。'), 'an answer');
+    await answered('收到。');
     assert.equal(requests[0].model, 'chosen-model');
     assert.match(JSON.stringify(requests[0]), /寄信一律用 Outlook/);
   }, { model: false });
 });
 
-test('a custom Chat Completions URL loads models, tests an image and streams the answer into the bar', options, async () => {
+test('a custom Chat Completions URL loads models, tests an image and streams the answer onto the screen', options, async () => {
   await withApp((res, n, request, path) => {
     if (path !== '/v1/chat/completions' || !request.stream) return res.writeHead(400).end();
     if (n === 1) return res.end(JSON.stringify({ choices: [{ message: { content: '{"done":"ok"}' } }] }));
@@ -1225,7 +1352,7 @@ test('a custom Chat Completions URL loads models, tests an image and streams the
       res.write('data: ' + JSON.stringify({ choices: [{ index:0, delta }] }) + '\n\n');
     }
     res.end('data: [DONE]\n\n');
-  }, async ({ env, bar, evaluate, capture, requests }) => {
+  }, async ({ env, bar, evaluate, capture, requests, answered }) => {
     const settings = async expression => (await evaluate('settings', expression))[0];
     await invoke(['app'], env);
     await bar("document.getElementById('settings').click()");
@@ -1254,7 +1381,7 @@ test('a custom Chat Completions URL loads models, tests an image and streams the
     await until(() => settings("!document.getAnimations().length && !document.querySelector('#toast.on')"), 'saved settings');
     await capture('settings','chat-model.png');
     await bar(`(() => { const i = document.getElementById('input'); i.value = '你好'; i.dispatchEvent(new Event('input')); document.getElementById('form').requestSubmit(); })()`);
-    await until(async () => (await bar("document.getElementById('lines').innerText")).includes('串流完成'), 'streamed answer');
+    await answered('串流完成');
     assert.equal(requests.length,2);
     assert.equal(requests[1].model,'vision-b');
     assert.equal(requests[1].reasoning_effort,'low');
@@ -1311,7 +1438,7 @@ test('a reused microphone keeps each press and tail free of the previous speech 
 
 const speech = process.env.SKYPILOT_TEST_SPEECH ?? join(homedir(), '.skypilot', 'speech', 'paraformer-zh-en');
 const wav = resolve(process.env.SKYPILOT_TEST_WAV ?? '.audit/say0.wav');
-test('PTT leaves Settings in front and restores the expanded bar only after Settings closes',
+test('PTT leaves Settings in front and restores the bar only after Settings closes',
   { ...options, skip: options.skip || (!existsSync(speech) && 'Needs the speech model.') }, async () => {
     const { device } = await import('../dist/win32.js');
     await withApp(() => assert.fail('No speech was provided.'), async ({ env, dir, bar, evaluate, capture }) => {
@@ -1331,32 +1458,32 @@ test('PTT leaves Settings in front and restores the expanded bar only after Sett
       assert.equal(ownWindow(env.pid)?.visible, false);
       await evaluate('settings', 'window.close()').catch(() => {});
       await until(async () => ownWindow(env.pid)?.visible, 'the restored bar');
-      assert.equal(await bar("document.querySelector('#new-chat').checkVisibility()"), true);
+      assert.equal(await bar("document.querySelector('#capsule').checkVisibility()"), true);
     }, { settings: { pushToTalk: 'F24' }, switches: ['--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream'] });
   });
 
 test('global PTT wakes without focus and sends one request only after release', { ...options, skip: options.skip || (!(existsSync(speech) && existsSync(wav)) && 'Needs the speech model and a recording.') }, async () => {
   const { device } = await import('../dist/win32.js');
-  await withApp(res => stream(res, [{ done: '聽到了。', proof: '已收到語音指令' }]), async ({ env, requests, dir, bar, capture }) => {
+  await withApp(res => stream(res, [{ done: '聽到了。', proof: '已收到語音指令' }]), async ({ env, requests, dir, bar, capture, answered }) => {
     await mkdir(join(dir, 'speech'));
     await symlink(speech, join(dir, 'speech', 'paraformer-zh-en'), 'junction');
     assert.equal(ownWindow(env.pid)?.visible, false);
     device.key('f24', true);
     try {
-      await until(async () => await bar("document.querySelector('.live')?.textContent.includes('打開小畫家畫一隻貓')"), 'live PTT transcript');
+      await until(async () => await bar("document.querySelector('#speech.open')?.textContent.includes('打開小畫家畫一隻貓')"), 'live PTT transcript');
       await delay(1100);
       assert.equal(ownWindow(env.pid)?.visible, true);
       assert.equal(await bar('document.hasFocus()'), false);
       assert.equal(await bar("document.querySelector('#card').dataset.mic"), 'ptt');
-      assert.equal(await bar("document.querySelector('.live').checkVisibility()"), true);
+      assert.equal(await bar("document.querySelector('#speech.open').checkVisibility()"), true);
       assert.equal(requests.length, 0);
       await capture('bar', 'ptt-live.png');
     } finally { device.key('f24', false); }
-    await until(async () => await bar("document.querySelector('#card').dataset.mic === 'off' && document.querySelector('#lines').innerText.includes('聽到了。')"), 'the answer and a closed mic');
+    await answered('聽到了。');
+    await until(() => bar("document.querySelector('#card').dataset.mic === 'off'"), 'a closed mic');
     // A completion check may require another model turn, but only one carries speech.
     assert.equal(requests.filter(r => told(r).includes('打開小畫家畫一隻貓')).length, 1);
-    assert.equal(await bar("document.querySelectorAll('#lines .you').length"), 1);
-    assert.equal(await bar("document.querySelectorAll('.live').length"), 0);
+    assert.equal(await bar("!!document.querySelector('#speech.open')"), false);
   }, { settings: { pushToTalk: 'F24' }, switches: ['--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream', `--use-file-for-fake-audio-capture=${wav}`] });
 });
 
@@ -1368,7 +1495,7 @@ test('muting drops a partial sentence both before and after speculative work sta
     const idle = async () => (await invoke(['status'], env)).output.includes('idle');
 
     await toggle();
-    await until(async () => await bar("document.querySelector('.live')?.textContent.length >= 4"), 'the first partial sentence');
+    await until(async () => await bar("document.querySelector('#speech.open')?.textContent.trim().length >= 4"), 'the first partial sentence');
     await toggle();
     await delay(700);
     assert.ok(await idle());
@@ -1379,7 +1506,7 @@ test('muting drops a partial sentence both before and after speculative work sta
     await toggle();
     await until(idle, 'the unfinished request to stop', 5000);
     assert.ok(requests.every(r => told(r).includes('still speaking')));
-    assert.equal(await bar("document.querySelectorAll('.live').length"), 0);
+    assert.equal(await bar("!!document.querySelector('#speech.open')"), false);
   }, { settings: { hidden: true }, switches: ['--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream', `--use-file-for-fake-audio-capture=${wav}`] });
 });
 
@@ -1395,7 +1522,6 @@ test('speech becomes a request while the user is still talking', { ...options, s
     const texts = requests.map(told);
     assert.match(texts[0], /still speaking/, 'Work must start before the sentence ends.');
     assert.ok(texts.some(t => /complete request:\]\n打開小畫家畫一隻貓/.test(t)), texts.join('\n---\n'));
-    assert.match(await bar(`document.getElementById('lines').innerText`), /打開小畫家畫一隻貓/);
     assert.equal(await bar(`document.getElementById('mic').getAttribute('aria-pressed')`), 'false');
   }, { switches: ['--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream', `--use-file-for-fake-audio-capture=${wav}`] });
 });

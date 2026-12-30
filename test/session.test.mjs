@@ -1427,6 +1427,18 @@ test('questions are answered on the screen without input', async () => {
   assert.deepEqual(sent(world), []);
 });
 
+test('notes and marks work on a visible window, but one browser page has no place for marks', async () => {
+  for (const pageOnly of [false, true]) {
+    const world = new Fake('window'), shown = [];
+    world.pageOnly = pageOnly;
+    const { result, requests } = await play([[{ note: 'left', at: [5, 5] }], [{ circle: [10, 10, 60, 40], label: 'here' }], [{ done: 'Shown.' }]], world,
+      { stage: { phase() {}, show: step => shown.push(step.kind), async review() {} } });
+    assert.equal(result.kind, 'done');
+    assert.deepEqual(shown, pageOnly ? ['note'] : ['note', 'circle']);
+    assert.equal(requests.some(r => /no screen coordinates/.test(JSON.stringify(r.input))), pageOnly);
+  }
+});
+
 test('a review pause comes before the step it announces, and stopping there prevents it', async () => {
   const world = new Fake();
   const { result } = await play([[{ review: 'Sending to Amy' }, { click: [5, 5] }]], world,

@@ -4,52 +4,54 @@
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' file:; style-src 'self' file:; img-src 'self' file: data:; connect-src 'self' file:">
 <title>SkyPilot</title>
 <link rel="stylesheet" href="bar.css">
-<main id="card" data-mood="idle" class="compact">
-  <header id="tools">
-    <button type="button" id="orb" aria-keyshortcuts="ArrowLeft ArrowRight"><svg class="wing" viewBox="0 0 36 36" fill="none" aria-hidden="true"><defs><linearGradient id="crest" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#fff"/><stop offset=".55" stop-color="#b0f4ff"/><stop offset="1" stop-color="#58a3ff"/></linearGradient><linearGradient id="wake" x1="1" y1="0" x2="0" y2="1"><stop stop-color="#4ce9fc"/><stop offset=".5" stop-color="#699eff"/><stop offset="1" stop-color="#9f8bff"/></linearGradient></defs><path fill="url(#wake)" d="M3.2 22.3C7 21.4 11 18 15 15l17-9.8-9.1 21.4c-1.1 2.4-3.7 4-6.6 4.2l-6.3.3 9.8-12C15.3 22.5 8 25 3.2 22.3Z"/><path fill="url(#crest)" d="M2.8 18.9C13.4 16.1 15.4 4.5 32.5 4.7L18 16.3c-4.7 3.8-10 5-15.2 2.6Z"/><path fill="#e7faff" d="m3.2 26.2 9.9-1.7-4.8 5.6z"/></svg></button>
-    <strong>SkyPilot</strong>
-    <span id="pill-label" role="status"></span>
-    <span class="model-elapsed" aria-hidden="true" hidden></span>
-    <span id="target" hidden></span>
-    <button type="button" id="mode" aria-pressed="false">
-      <svg class="layers" viewBox="0 0 24 24" aria-hidden="true"><path d="m3 8 9-5 9 5-9 5zM3 12l9 5 9-5M3 16l9 5 9-5"/></svg>
-      <svg class="pointer" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 3l16 8-7 2-3 8z"/></svg>
-      <span id="mode-name"></span>
-    </button>
-    <button type="button" id="pin" class="icon" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9.5 14.5-6 6m8-17 9 9-4.2.6-3.9 5.1-6.6-6.6 5.1-3.9z"/></svg></button>
-    <button type="button" id="new-chat" class="icon" aria-keyshortcuts="Control+N Meta+N"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M13 4H6a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-7M18 3a2.1 2.1 0 0 1 3 3l-9 9-4 1 1-4z"/></svg></button>
-    <button type="button" id="settings" class="icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9.7 3 .6-1h3.4l1 2.4 1.9.8 2.5-1 2.4 3-1.4 2 .4 2 2 1.5-1 3.5-2.5.3-1.3 1.6.2 2.6-3.2 1.5-1.8-1.8h-2L9 22.2l-3.2-1.6.3-2.5-1.3-1.6-2.6-.4-.8-3.4 2.1-1.5.4-2-1.4-2 2.4-3 2.5 1 1.9-.8z"/><circle cx="12" cy="12" r="3.6"/></svg><span class="hidden" id="settings-label"></span></button>
-    <button type="button" id="hide" class="icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 15 6-6 6 6"/></svg></button>
-  </header>
-  <div id="status" class="fold"><div>
-    <p><i aria-hidden="true"><b></b><b></b><b></b><b></b></i><span id="mood" role="status"></span><span class="model-elapsed" aria-hidden="true" hidden></span><span id="hint"></span></p>
-  </div></div>
-  <details id="activity" hidden>
-    <summary><span id="activity-label"></span><span id="latest"></span></summary>
-    <div id="steps" role="list" tabindex="0" aria-labelledby="activity-label"></div>
-  </details>
-  <section id="feed" class="fold" aria-live="polite"><div><ol id="lines"></ol></div></section>
-  <section id="hold" class="fold"><div>
-    <p><span id="hold-text" role="status"></span><button type="button" id="hold-go" hidden></button></p>
-  </div></section>
-  <section id="review" class="fold" aria-live="assertive"><div>
+<main id="card" data-mood="idle" data-mode="background" data-busy="false" data-corner="center">
+  <form id="form">
+    <div id="capsule">
+      <button type="button" id="orb" aria-haspopup="menu" aria-expanded="false" aria-keyshortcuts="ArrowLeft ArrowRight ArrowDown"><svg class="wing" viewBox="0 0 36 36" fill="none" aria-hidden="true"><defs><linearGradient id="crest" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#fff"/><stop offset=".55" stop-color="#b0f4ff"/><stop offset="1" stop-color="#58a3ff"/></linearGradient><linearGradient id="wake" x1="1" y1="0" x2="0" y2="1"><stop stop-color="#4ce9fc"/><stop offset=".5" stop-color="#699eff"/><stop offset="1" stop-color="#9f8bff"/></linearGradient></defs><path fill="url(#wake)" d="M3.2 22.3C7 21.4 11 18 15 15l17-9.8-9.1 21.4c-1.1 2.4-3.7 4-6.6 4.2l-6.3.3 9.8-12C15.3 22.5 8 25 3.2 22.3Z"/><path fill="url(#crest)" d="M2.8 18.9C13.4 16.1 15.4 4.5 32.5 4.7L18 16.3c-4.7 3.8-10 5-15.2 2.6Z"/><path fill="#e7faff" d="m3.2 26.2 9.9-1.7-4.8 5.6z"/></svg></button>
+      <div id="field">
+        <label for="input" class="hidden" id="input-label"></label>
+        <input id="input" type="text" autocomplete="off" spellcheck="false" placeholder=" ">
+        <span id="model-elapsed" class="model-elapsed" aria-hidden="true" hidden></span>
+        <span id="mood" role="status" class="hidden"></span>
+        <span id="target" class="hidden"></span>
+      </div>
+      <button type="button" id="mode" class="icon" aria-pressed="false">
+        <svg class="layers" viewBox="0 0 24 24" aria-hidden="true"><path d="m3 8 9-5 9 5-9 5zM3 12l9 5 9-5M3 16l9 5 9-5"/></svg>
+        <svg class="pointer" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 3l16 8-7 2-3 8z"/></svg>
+        <span id="mode-name" class="hidden"></span>
+      </button>
+      <button type="button" id="mic" class="icon" aria-pressed="false">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v3"/><path class="slash" d="M4 4l16 16"/></svg>
+      </button>
+      <button type="submit" id="go" class="icon" disabled>
+        <svg class="send" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5M5.5 11.5 12 5l6.5 6.5"/></svg>
+        <svg class="halt" viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="3"/></svg>
+      </button>
+    </div>
+  </form>
+  <div id="orb-menu" popover="auto">
+    <div focusgroup="menu nomemory" aria-labelledby="orb">
+      <button type="button" id="new-chat" aria-keyshortcuts="Control+N Meta+N"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M13 4H6a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-7M18 3a2.1 2.1 0 0 1 3 3l-9 9-4 1 1-4z"/></svg><span id="new-chat-label"></span><span class="hint" aria-hidden="true">Ctrl+N</span></button>
+      <button type="button" id="pin" role="menuitemcheckbox" aria-checked="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9.5 14.5-6 6m8-17 9 9-4.2.6-3.9 5.1-6.6-6.6 5.1-3.9z"/></svg><span id="pin-label"></span></button>
+      <button type="button" id="activity-toggle"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6h11M9 12h11M9 18h11M4.5 6h.01M4.5 12h.01M4.5 18h.01"/></svg><span id="activity-toggle-label"></span></button>
+      <button type="button" id="clear" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m8 20-4.5-4.5a2 2 0 0 1 0-2.8L12.7 3.5a2 2 0 0 1 2.8 0l5 5a2 2 0 0 1 0 2.8L12 20zM12 20h9M8 8.2l8 8"/></svg><span id="clear-label"></span></button>
+      <hr aria-hidden="true">
+      <button type="button" id="settings"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9.7 3 .6-1h3.4l1 2.4 1.9.8 2.5-1 2.4 3-1.4 2 .4 2 2 1.5-1 3.5-2.5.3-1.3 1.6.2 2.6-3.2 1.5-1.8-1.8h-2L9 22.2l-3.2-1.6.3-2.5-1.3-1.6-2.6-.4-.8-3.4 2.1-1.5.4-2-1.4-2 2.4-3 2.5 1 1.9-.8z"/><circle cx="12" cy="12" r="3.6"/></svg><span id="settings-label"></span></button>
+    </div>
+  </div>
+  <section id="speech" class="float-strip" aria-hidden="true"><p id="speech-text"></p></section>
+  <section id="hold" class="float-strip">
+    <span id="hold-text" role="status"></span><button type="button" id="hold-go" hidden></button>
+  </section>
+  <section id="review" class="float-strip" aria-live="assertive">
     <p><strong id="review-title"></strong><span id="review-text"></span></p>
     <div class="meter"><i id="review-meter"></i></div>
     <div class="row"><button type="button" id="review-cancel"></button><button type="button" id="review-go"></button></div>
-  </div></section>
-  <form id="form">
-    <label for="input" class="hidden" id="input-label"></label>
-    <textarea id="input" rows="1" spellcheck="false" autocomplete="off"></textarea>
-    <button type="button" id="mic" class="icon" aria-pressed="false">
-      <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v3"/><path class="slash" d="M4 4l16 16"/></svg>
-    </button>
-    <button type="button" id="unfold" class="icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></button>
-    <button type="submit" id="go" class="icon">
-      <svg class="send" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5M5.5 11.5 12 5l6.5 6.5"/></svg>
-      <svg class="halt" viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="3"/></svg>
-    </button>
-  </form>
-  <button type="button" id="clear" hidden></button>
+  </section>
+  <section id="activity-panel" class="float-strip" aria-labelledby="activity-label">
+    <header><strong id="activity-label"></strong><span id="activity-task"></span><button type="button" id="activity-close" class="icon">×</button></header>
+    <div id="steps" role="list" tabindex="0" aria-labelledby="activity-label"></div>
+  </section>
 </main>
 <script type="module" src="../dist/app/bar.js"></script>
 </html>

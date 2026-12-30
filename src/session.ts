@@ -1100,7 +1100,7 @@ export class Session {
           written.push(brief(condition ?? (lens ? action : raw)));
           turn.throwIfAborted();
           if (isGuidance(step)) {
-            if (world.kind === 'window' && !seen.screen && !['say', 'style', 'clear'].includes(step.kind)) throw new StepError('This window has no screen coordinates. Describe the location in words instead.');
+            if (world.pageOnly && !['say', 'note', 'style', 'clear'].includes(step.kind)) throw new StepError('This page has no screen coordinates. Describe the location in words instead.');
             guided = true;
             if (step.kind === 'say') {
               said.push(step.text);
