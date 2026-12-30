@@ -13,7 +13,7 @@ export type Frame = Observation & { data: string; mimeType: string; grid: Grid }
 export const cell = 8;
 const visible = 9;
 
-export function changedCells(a: Grid, b: Grid, around?: { at: Point; reach: number }, least = visible) {
+export function changedCells(a: Grid, b: Grid, around?: { at: Point; reach: number }, least = visible, ignore?: ReadonlySet<number>) {
   if (a.columns !== b.columns || a.rows !== b.rows) return a.columns * a.rows;
   const column = around ? Math.floor(around.at[0] / cell) : 0;
   const row = around ? Math.floor(around.at[1] / cell) : 0;
@@ -24,15 +24,37 @@ export function changedCells(a: Grid, b: Grid, around?: { at: Point; reach: numb
   let changed = 0;
   for (let y = top; y <= bottom; y++) {
     for (let i = y * a.columns + left, end = y * a.columns + right; i <= end; i++) {
-      if (Math.abs((a.light[i] ?? 0) - (b.light[i] ?? 0)) > least) changed++;
+      if (!ignore?.has(i) && Math.abs((a.light[i] ?? 0) - (b.light[i] ?? 0)) > least) changed++;
     }
   }
   return changed;
 }
 
+export function pathCells(grid: Grid, path: Point[], pad = 0, cells = new Set<number>()) {
+  if (!grid.columns || !grid.rows) return cells;
+  for (let i = 1; i < path.length; i++) {
+    const [x, y] = path[i - 1]!, [u, v] = path[i]!;
+    const n = Math.max(1, Math.ceil(Math.hypot(u - x, v - y) * 2 / cell));
+    for (let k = 0; k <= n; k++) {
+      const col = Math.min(grid.columns - 1, Math.max(0, Math.floor((x + (u - x) * k / n) / cell)));
+      const row = Math.min(grid.rows - 1, Math.max(0, Math.floor((y + (v - y) * k / n) / cell)));
+      for (let r = Math.max(0, row - pad); r <= Math.min(grid.rows - 1, row + pad); r++) {
+        for (let c = Math.max(0, col - pad); c <= Math.min(grid.columns - 1, col + pad); c++) {
+          cells.add(r * grid.columns + c);
+        }
+      }
+    }
+  }
+  return cells;
+}
+
 /** A blinking caret or a spinner next to the target does not invalidate a plan. A moved control does. */
-export function targetMoved(seen: Grid, now: Grid, at: Point, step?: Input) {
+export function targetMoved(seen: Grid, now: Grid, at: Point, step?: Input, ink?: ReadonlySet<number>) {
   if (changedCells(seen, now, { at, reach: 3 }) <= 9) return false;
+  // Ignore only cells along earlier strokes in this turn while checking the rest of the view.
+  if (step?.kind === 'drag' && step.stroke && ink?.size &&
+      changedCells(seen, now, { at, reach: 3 }, visible, ink) <= 9 &&
+      changedCells(seen, now, undefined, visible, ink) <= seen.columns * seen.rows * 0.02) return false;
   // An earlier click can repaint the neighbourhood of the next one. Keep
   // comparing the target itself and the layout to the agent's original view.
   if (step?.kind === 'click' && step.followsPixelClick &&
@@ -74,16 +96,7 @@ export function dragEffect(before: Frame, after: Frame, path: Point[]) {
   if (!sameView(before, after)) return 'different view';
   const a = before.grid, b = after.grid;
   if (!a.columns || a.columns !== b.columns || a.rows !== b.rows) return 'unavailable';
-  const track = new Set<number>();
-  for (let i = 1; i < path.length; i++) {
-    const [x, y] = path[i - 1]!, [u, v] = path[i]!;
-    const n = Math.max(1, Math.ceil(Math.hypot(u - x, v - y) * 2 / cell));
-    for (let k = 0; k <= n; k++) {
-      const col = Math.floor((x + (u - x) * k / n) / cell);
-      const row = Math.floor((y + (v - y) * k / n) / cell);
-      track.add(row * a.columns + col);
-    }
-  }
+  const track = pathCells(a, path);
   let changed = 0;
   for (const i of track) if (Math.abs(a.light[i]! - b.light[i]!) > 3) changed++;
   if (changed >= Math.max(1, Math.ceil(track.size / 8))) return 'path';

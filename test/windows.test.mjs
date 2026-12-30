@@ -271,3 +271,24 @@ test('a window that changed while the model was thinking gets neither a stale cl
     });
   }
 });
+
+test('overlapping strokes survive own ink while ordinary drags still check for target changes', windows, async () => {
+  const scribble = [[110,160],[160,160],[110,172],[160,172],[110,184],[160,184],[110,196],[160,196]];
+  const overlap = [[135,178],[260,178]];
+  for (const [batch, sent, interrupted] of [
+    [[{ stroke: scribble }, { click: [280, 220] }, { stroke: overlap }], 3, 0],
+    [[{ drag: scribble }, { drag: overlap }], 1, 1],
+  ]) {
+    await withPanel(async ({ pid, events }) => {
+      await withRouter((res, n) => json(res, n === 1 ? batch : [{ done: 'drawn', proof: 'Ink visible' }]), async (env, requests) => {
+        const proc = await invoke(['run', '--app', 'SkyPilotFixture', '--title', 'Disposable pad ' + pid, 'draw on the pad'], env);
+        const result = JSON.parse(proc.output);
+        assert.equal(result.kind, 'done', proc.output);
+        assert.equal(requests.length, 2);
+        assert.equal(result.metrics.dispatched, sent);
+        assert.equal(result.metrics.interruptedInputs, interrupted);
+        assert.equal(events.filter(e => e === 'down').length, sent);
+      });
+    }, 'stroke');
+  }
+});
