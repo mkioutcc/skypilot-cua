@@ -1,5 +1,6 @@
 import type { Point } from '../contract.js';
 import { find } from './bridge.js';
+import { renderMarkdown } from './markdown.js';
 import type { Drawn, ToOverlay } from './messages.js';
 import { texts } from './text.js';
 
@@ -160,7 +161,7 @@ function card(id: number, mark: Drawn) {
   }
   const body = document.createElement('div');
   body.className = 'card-body';
-  body.textContent = mark.label;
+  body.append(renderMarkdown(mark.label));
   const actions = document.createElement('div');
   actions.className = 'card-actions';
   actions.append(...copier(mark.label), closer(id));

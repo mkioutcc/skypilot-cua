@@ -938,6 +938,46 @@ test('say is silent by default, opt-in with show:true, notes close cleanly, and 
   }, { settings: { welcomed: true } });
 });
 
+test('screen reply cards render structured markdown without HTML injection', options, async () => {
+  const answer = [
+    '### 檢查完成',
+    '',
+    '已確認兩個項目，設定在 `settings.json`：',
+    '- **模型連線**：回應正常（200 OK）',
+    '- **檔案狀態**：保留 `<script>safe</script>` 原文不執行',
+    '',
+    '```',
+    'skypilot status',
+    '```',
+  ].join('\n');
+  await withApp(res => stream(res, [{ done: answer }]), async ({ env, bar, evaluate, capture, answered }) => {
+    await invoke(['app'], env);
+    await bar(submit('整理檢查結果'));
+    await answered('檢查完成');
+    const summary = (await evaluate('overlay', `(() => {
+      const body = document.querySelector('.mark:not(.gone) .card-body');
+      if (!body) return null;
+      return {
+        heading: body.querySelector('.md-h')?.textContent,
+        strongs: [...body.querySelectorAll('strong')].map(e => e.textContent),
+        items: body.querySelectorAll('ul li').length,
+        codes: [...body.querySelectorAll('code')].map(e => e.textContent),
+        scripts: body.querySelectorAll('script').length,
+      };
+    })()`)).find(Boolean);
+    assert.deepEqual(summary, {
+      heading: '檢查完成',
+      strongs: ['模型連線', '檔案狀態'],
+      items: 2,
+      codes: ['settings.json', '<script>safe</script>', 'skypilot status'],
+      scripts: 0,
+    });
+    await evaluate('overlay', "document.querySelector('.mark')?.classList.add('near')");
+    await delay(250);
+    await capture('overlay', 'overlay-markdown.png');
+  }, { settings: { welcomed: true } });
+});
+
 test('a mark card over a target does not block foreground clicks', options, async () => {
   await keepingFocus(async () => withPanel(async ({ events, mint }) => {
     const marked = Promise.withResolvers();
