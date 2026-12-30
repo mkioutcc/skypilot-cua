@@ -86,6 +86,9 @@ export function joinSpeech(left: string, right: string): string {
 
 type Words = (text: string, final: boolean, mode: VoiceMode, id: number) => void;
 
+// SenseVoice re-decodes the entire utterance. Limit previews, not the final recording.
+const maxPreviewSamples = 160000;
+
 export class Listener {
   private mode: VoiceMode = 'open';
   private activeId = 0;
@@ -95,6 +98,8 @@ export class Listener {
   private position = 0;
   private leadEnd = 0;
   private previewAt = 0;
+  private lastPreviewMs = 0;
+  private previewPending = false;
   private last = '';
   private convert = (text: string) => text;
 
@@ -104,6 +109,7 @@ export class Listener {
     private readonly vad: SpeechVad,
     private readonly words: Words,
     private readonly flushed: (id: number) => void,
+    private readonly now = () => performance.now(),
   ) {}
 
   async useTraditional() {
@@ -123,6 +129,8 @@ export class Listener {
     this.live = new Utterance();
     this.preRoll = [];
     this.previewAt = 0;
+    this.lastPreviewMs = 0;
+    this.previewPending = false;
     this.last = '';
   }
 
@@ -149,11 +157,11 @@ export class Listener {
     this.last = text;
   }
 
-  hear(samples: Float32Array, id: number) {
+  hear(samples: Float32Array, id: number, deferPreview = false) {
     if (!id || id !== this.activeId) return;
     if (this.mode === 'ptt') {
       this.live.append(samples);
-      if (this.engine === 'accurate' || this.live.length - this.previewAt < 14400 || rms(samples) < 0.004) return;
+      if (this.engine === 'accurate') return;
     } else {
       this.position += samples.length;
       this.vad.acceptWaveform(samples);
@@ -161,6 +169,7 @@ export class Listener {
         // Electron's V8 sandbox cannot wrap a native external ArrayBuffer.
         const segment = this.vad.front(false);
         this.vad.pop();
+        this.previewPending = false;
         this.decode(this.withLead(segment), true);
         this.reset();
       }
@@ -173,14 +182,31 @@ export class Listener {
       if (this.engine === 'accurate') return;
       if (!this.live.length) for (const chunk of this.preRoll.slice(-4)) this.live.append(chunk);
       this.live.append(samples);
-      if (this.live.length < 16000 || this.live.length - this.previewAt < 12800) return;
+      if (this.live.length < 16000) return;
     }
+    if (this.live.length > maxPreviewSamples) return;
+    // At 16 samples/ms, wait for at least four times the last decode's duration in audio.
+    const baseStep = this.mode === 'ptt' ? 14400 : 12800;
+    const step = Math.max(baseStep, Math.ceil(this.lastPreviewMs * 4 * 16));
+    if (this.live.length - this.previewAt < step || (this.mode === 'ptt' && rms(samples) < 0.004)) return;
+    this.previewPending = true;
+    if (deferPreview) return true;
+    this.runPreview();
+  }
+
+  runPreview() {
+    if (!this.previewPending || !this.activeId) return;
+    this.previewPending = false;
+    if (this.live.length > maxPreviewSamples) return;
     this.previewAt = this.live.length;
+    const start = this.now();
     this.decode(this.live.audio(), false);
+    this.lastPreviewMs = this.now() - start;
   }
 
   flush(id: number) {
     if (!id || id !== this.activeId || this.mode !== 'ptt') return this.flushed(id);
+    this.previewPending = false;
     if (this.live.length >= 1600) {
       const samples = this.live.audio();
       // SenseVoice can hallucinate a filler word on digital silence.
@@ -195,17 +221,28 @@ export class Listener {
 const port = process.parentPort;
 if (port) {
   let listener: Listener | undefined;
+  let previewTimer: NodeJS.Immediate | undefined;
   const send = (message: FromListener) => port.postMessage(message);
   port.on('message', ({ data }: { data: ToListener }) => {
     void (async () => {
       try {
+        if (data.type !== 'audio' && previewTimer) {
+          clearImmediate(previewTimer);
+          previewTimer = undefined;
+        }
         if (data.type === 'load') {
           listener = loadListener(data.engine, data.folder, data.vadPath, (text, final, mode, id) => send({ type: 'words', text, final, mode, id }),
             id => send({ type: 'flushed', id }));
           if (data.traditional) await listener.useTraditional();
           send({ type: 'ready' });
-        } else if (data.type === 'audio') listener?.hear(data.samples, data.id);
-        else if (data.type === 'mode') listener?.setMode(data.mode, data.id, data.hotwords);
+        } else if (data.type === 'audio') {
+          if (listener?.hear(data.samples, data.id, true) && !previewTimer) {
+            previewTimer = setImmediate(() => {
+              previewTimer = undefined;
+              try { listener?.runPreview(); } catch { send({ type: 'failed' }); }
+            });
+          }
+        } else if (data.type === 'mode') listener?.setMode(data.mode, data.id, data.hotwords);
         else if (data.type === 'flush') listener?.flush(data.id);
       } catch {
         send({ type: 'failed' });

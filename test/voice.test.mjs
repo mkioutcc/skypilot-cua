@@ -50,7 +50,7 @@ test('speech keeps English casing, drops control tags and closes Chinese gaps', 
   assert.equal(normalizeSpeech('<|zh|><|NEUTRAL|><|Speech|>打 開   Chrome <|en|>GitHub PR VS Code  CSV '), '打開 Chrome GitHub PR VS Code CSV');
 });
 
-function recording(engine = 'light') {
+function recording(engine = 'light', now) {
   const events = [], chunks = [], options = [], segments = [];
   let text;
   const recognizer = {
@@ -61,8 +61,11 @@ function recording(engine = 'light') {
     reset() {}, acceptWaveform() {}, isDetected: () => true, isEmpty: () => !segments.length,
     front: () => segments[0], pop: () => segments.shift(),
   };
-  const listener = new Listener(engine, recognizer, vad, (...words) => events.push(words), id => events.push(['flushed', id]));
-  const say = (result, id = 1, length = 14400) => { text = result; listener.hear(new Float32Array(length).fill(.1), id); };
+  const listener = new Listener(engine, recognizer, vad, (...words) => events.push(words), id => events.push(['flushed', id]), now);
+  const say = (result, id = 1, length = 14400, deferPreview = false) => {
+    text = result;
+    listener.hear(new Float32Array(length).fill(.1), id, deferPreview);
+  };
   const release = (result, id = 1) => { text = result; listener.flush(id); };
   return { listener, events, chunks, options, segments, say, release };
 }
@@ -92,6 +95,71 @@ test('open mic previews light speech but only submits complete VAD segments', ()
   say('Chrome', 2, 1600);
   assert.deepEqual(chunks.map(c => c.samples.length), [16000, 12345, 5678]);
   assert.deepEqual(events.slice(1), [['Chrome', true, 'open', 2], ['Chrome', true, 'open', 2]]);
+});
+
+for (const mode of ['ptt', 'open']) {
+  test(`light ${mode} stops previews after 10 seconds but submits the whole utterance`, () => {
+    const { listener, events, chunks, segments, say, release } = recording();
+    listener.setMode(mode, 1);
+    say('ten seconds', 1, 160000);
+    say('eleven seconds', 1, 16000);
+    say('twelve seconds', 1, 16000);
+    if (mode === 'ptt') release('complete');
+    else {
+      segments.push({ samples: new Float32Array(192000).fill(.1) });
+      say('complete', 1, 1600);
+    }
+    assert.deepEqual(chunks.map(c => c.samples.length), [160000, 192000]);
+    assert.deepEqual(events.slice(0, 2), [['ten seconds', false, mode, 1], ['complete', true, mode, 1]]);
+  });
+
+  test(`light ${mode} waits for 1.6 seconds of audio after a 400 ms preview`, () => {
+    let clock = 0;
+    const { listener, chunks, say } = recording('light', () => clock += 400);
+    listener.setMode(mode, 1);
+    say('first', 1, 16000);
+    say('too soon');
+    say('still early', 1, 11199);
+    assert.equal(chunks.length, 1);
+    say('second', 1, 1);
+    assert.deepEqual(chunks.map(c => c.samples.length), [16000, 41600]);
+    listener.setMode(mode, 2);
+    say('new utterance', 2, 16000);
+    assert.equal(chunks.length, 3);
+  });
+}
+
+test('deferred frames share one preview of the latest audio, and release cancels the next preview', () => {
+  const { listener, events, chunks, say, release } = recording();
+  listener.setMode('ptt', 1);
+  say('first', 1, 14400, true);
+  say('latest', 1, 14400, true);
+  assert.equal(chunks.length, 0);
+  listener.runPreview();
+  listener.runPreview();
+  assert.deepEqual(chunks.map(c => c.samples.length), [28800]);
+  say('pending', 1, 14400, true);
+  release('complete');
+  listener.runPreview();
+  assert.deepEqual(chunks.map(c => c.samples.length), [28800, 43200]);
+  assert.deepEqual(events, [['latest', false, 'ptt', 1], ['complete', true, 'ptt', 1], ['flushed', 1]]);
+});
+
+test('queued previews expire at the window limit, mode switch and VAD boundary', () => {
+  const { listener, chunks, segments, say } = recording();
+  listener.setMode('ptt', 1);
+  say('pending', 1, 160000, true);
+  say('over limit', 1, 1, true);
+  listener.runPreview();
+  listener.setMode('ptt', 2);
+  say('old press', 2, 14400, true);
+  listener.setMode('open', 3);
+  listener.runPreview();
+  say('pending segment', 3, 16000, true);
+  segments.push({ samples: new Float32Array(17000) });
+  say('complete', 3, 1600, true);
+  listener.runPreview();
+  assert.deepEqual(chunks.map(c => c.samples.length), [17000]);
 });
 
 // Reuse the optional "打開小畫家畫一隻貓" WAV from the desktop speech test.
