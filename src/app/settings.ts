@@ -14,7 +14,7 @@ const zh = {
   transport: '傳輸方式', auto: '自動偵測 WebSocket', http: '僅 HTTP', websocket: '優先 WebSocket',
   apiHint: '預設使用 Responses。若使用 Chat Completions，網址請以 /chat/completions 結尾。',
   chatHint: '這個網址使用 Chat Completions，透過 HTTP 串流回覆。',
-  modelSpeed: '模型速度', default: '預設', fastest: '最快', fastestNote: '固定送出 reasoning.effort = "low"（減少思考）\n以及 service_tier = "priority"（優先處理，費用可能較高）。',
+  modelSpeed: '模型速度', default: '預設', fastest: '最快', fastestNote: '送出 service_tier = "priority"（優先處理，費用可能較高）。',
   effort: '思考層級', automatic: '自動', automaticNote: '不送出 reasoning.effort，由模型服務決定思考層級。',
   inheritedEffort: '沿用環境變數，送出 reasoning.effort = "{value}"。', effortNote: '送出 reasoning.effort = "{value}"。支援的層級依模型而異。',
   reload: '重新載入', loading: '正在讀取模型清單…', manual: '手動輸入…', customModel: '自訂模型 ID', useDefault: '沿用環境變數 · {name}',
@@ -44,7 +44,7 @@ const en: typeof zh = {
   transport: 'Transport', auto: 'Detect WebSocket', http: 'HTTP only', websocket: 'Prefer WebSocket',
   apiHint: 'Defaults to Responses. For Chat Completions, enter the full address ending in /chat/completions.',
   chatHint: 'This address uses Chat Completions with HTTP streaming.',
-  modelSpeed: 'Model speed', default: 'Default', fastest: 'Fastest', fastestNote: 'Sends reasoning.effort = "low" for less reasoning and\nservice_tier = "priority" for priority processing. This may cost more.',
+  modelSpeed: 'Model speed', default: 'Default', fastest: 'Fastest', fastestNote: 'Sends service_tier = "priority" for priority processing. This may cost more.',
   effort: 'Reasoning effort', automatic: 'Automatic', automaticNote: 'Omits reasoning.effort so the service decides how much to reason.',
   inheritedEffort: 'Sends reasoning.effort = "{value}" from the environment.', effortNote: 'Sends reasoning.effort = "{value}". Supported levels vary by model.',
   reload: 'Reload', loading: 'Loading models…', manual: 'Enter manually…', customModel: 'Custom model ID', useDefault: 'Environment · {name}',
@@ -132,15 +132,13 @@ function speedSettings(isChat: () => boolean) {
   const select = el('select', { id: 'effort', name: 'effort', 'aria-describedby': 'effort-note' },
     ...efforts.map(value => el('option', { value }, value || t.automatic)));
   const note = el('small', { id: 'effort-note', role: 'status' });
-  let selected = state.effort;
+  select.value = state.effort;
   let speed = state.speed;
   const update = () => {
-    const fastest = speed === 'fastest';
     const inherited = !state.model.hasKey && state.model.inherited?.effort;
-    select.disabled = fastest;
-    select.value = fastest ? 'low' : selected;
-    const detail = fastest ? t.fastestNote : selected ? fill(t.effortNote, { value: selected }) :
+    const effort = select.value ? fill(t.effortNote, { value: select.value }) :
       inherited ? fill(t.inheritedEffort, { value: inherited }) : t.automaticNote;
+    const detail = speed === 'fastest' ? effort + '\n' + t.fastestNote : effort;
     note.textContent = isChat() ? detail.replace('reasoning.effort', 'reasoning_effort') : detail;
   };
   const mode = choices(t.modelSpeed, 'speed', [['default', t.default], ['fastest', t.fastest]], speed, value => {
@@ -149,9 +147,8 @@ function speedSettings(isChat: () => boolean) {
     void save({ speed });
   });
   select.addEventListener('change', () => {
-    selected = efforts[select.selectedIndex]!;
     update();
-    void save({ effort: selected });
+    void save({ effort: efforts[select.selectedIndex]! });
   });
   update();
   return { element: group(el('div', { class: 'model-speed' }, mode, field(t.effort, select)), note), update };

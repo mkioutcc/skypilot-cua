@@ -149,8 +149,9 @@ flowchart LR
 <summary>模型速度參數與操作 log 說明</summary>
 
 - **模型連線。** CLI 和 MCP 的 `SKYPILOT_BASE_URL` 也可填完整的 `/chat/completions` 網址。這個協定使用 HTTP 串流。Responses 在支援 WebSocket 時，同一段桌面對話可保留已完成回覆的連線 60 秒。新對話、停止或更換連線設定會清除閒置連線。更換網址時須重新提供金鑰。
-- **模型速度。** **預設** 可選擇思考層級。選擇 **自動** 時，透過環境變數設定的服務可沿用 `SKYPILOT_EFFORT`，其餘交給模型服務決定。**最快** 固定要求 `low` 與 `service_tier = "priority"`，費用可能較高。Responses 傳送 `reasoning.effort`，Chat Completions 傳送 `reasoning_effort`。服務不支援這些參數時，請選 **預設** 和 **自動**，並清除繼承的層級。
+- **模型速度。** 模型速度與思考層級可獨立調整。**最快** 只會額外送出 `service_tier = "priority"`，費用可能較高。選擇 **自動** 時，透過環境變數設定的服務可沿用 `SKYPILOT_EFFORT`，其餘交給模型服務決定。Responses 傳送 `reasoning.effort`，Chat Completions 傳送 `reasoning_effort`。服務不支援這些參數時，請選 **預設** 和 **自動**，並清除繼承的層級。
 - **操作 log。** 操作不順時，可在 **設定 → 一般 → 診斷** 開啟 **記錄操作 log**。檔案存在 `%USERPROFILE%\.skypilot\logs`，記錄程式名稱、起始視窗選擇原因、動作與輸入方式、終端讀回狀態、耗時和重問原因，不含輸入文字、視窗標題、網址與截圖。手動任務可查看 `context` 的 `reason` 和 `overview`，確認是否因需要螢幕座標、找不到原視窗或連線失敗而使用總覽。`elapsedMs` 是從任務開始算起的時間，`step`、`look`、`terminal` 和 `turn` 的 `ms` 是該事件的耗時，不能重複加總。
+- **排查中斷。** 按 `task` 和 `turn` 對照事件。`look first` 表示需要重新觀察。WebSocket 的 `draining` → `drained` 表示舊回覆已在背景收完，剩餘動作不會執行，但服務仍可能計費。每個連線管理器最多保留兩筆收尾中的回覆，連續 10 秒沒有資料即中止，原請求時限仍有效。`peer closed` 表示連線在回覆完成前斷開。`invalid` 記錄步驟錯誤類別與可辨識的動作名稱，`stop` 記錄桌面停止來源。
 
 </details>
 

@@ -15,9 +15,8 @@ export async function desktopModel(preferences: Preferences, missing: string): P
   if (!own.model) throw new AgentError(missing);
   const { speed, transport, effort } = preferences;
   const fast = preferences.fastModel.trim();
-  const relay = { ...own, transport, fastModel: fast && fast !== own.model ? fast : undefined };
-  if (speed === 'fastest') return { ...relay, priority: true, effort: 'low' };
-  return { ...relay, effort: effort || own.effort };
+  return { ...own, transport, fastModel: fast && fast !== own.model ? fast : undefined,
+    priority: speed === 'fastest', effort: effort || own.effort };
 }
 
 /** Never reuse a stored or inherited key at an edited address. */

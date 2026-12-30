@@ -1069,7 +1069,7 @@ test('fast verification model saves the provider choice and checks the settled w
   });
 });
 
-test('model and effort menus control the actual request, and Fastest preserves the default effort', options, async () => {
+test('Fastest adds priority independently of the selected reasoning effort', options, async () => {
   await withApp(res => stream(res, [{ done: 'ok' }]), async ({ env, requests, bar, evaluate, capture, escapePicker }) => {
     const settings = async expression => (await evaluate('settings', expression))[0];
     const open = async () => {
@@ -1115,16 +1115,18 @@ test('model and effort menus control the actual request, and Fastest preserves t
     await capture('settings', 'effort-list.png');
     await escapePicker();
     await settings(`document.querySelector('input[value=fastest]').click()`);
-    assert.equal(await settings("document.querySelector('#effort:disabled').value"), 'low');
+    assert.equal(await settings("document.querySelector('#effort:enabled').value"), 'high');
     const help = await settings("document.getElementById('effort-note').innerText");
-    assert.match(help, /reasoning.effort = "low"/);
+    assert.match(help, /reasoning.effort = "high"/);
     assert.match(help, /service_tier = "priority"/);
     await until(async () => await settings("!document.getAnimations().length && !document.querySelector('#toast.on')"), 'speed transition');
     await capture('settings', 'model-fastest.png');
-    await check('low', 'priority');
+    await check('high', 'priority');
+    await choose('effort', 'medium');
+    await check('medium', 'priority');
     await settings("document.querySelector('input[value=default]').click()");
-    assert.equal(await settings("document.querySelector('#effort:enabled').value"), 'high');
-    await check('high');
+    assert.equal(await settings("document.querySelector('#effort:enabled').value"), 'medium');
+    await check('medium');
   }, { settings: { model: { name: 'unlisted-vision' } } });
 });
 
