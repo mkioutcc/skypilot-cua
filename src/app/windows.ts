@@ -21,7 +21,7 @@ function private_(window: BrowserWindow) {
 export class Bar {
   readonly window: BrowserWindow;
   static readonly size = { width: 420, height: 340 };
-  static readonly clearance = 68;
+  static readonly avoidHeight = 140;
   private shielded = 0;
   private through = true;
   generation = 0;
@@ -114,6 +114,11 @@ export class Bar {
     return this.visible ? screen.getDisplayMatching(this.window.getBounds()) : undefined;
   }
 
+  avoidArea(display: Display): Rect {
+    const { x, y } = this.home(this.corner, display);
+    return { x: x - display.bounds.x, y: y - display.bounds.y, width: Bar.size.width, height: Bar.avoidHeight };
+  }
+
   raiseAboveReplies() {
     if (this.visible) this.window.moveTop();
   }
@@ -157,7 +162,7 @@ export class Bar {
 
 type Sheet = { window: BrowserWindow; ready: Promise<void>; display: Display; watched: boolean };
 type MarkRecord = { displayId: number; isNote: boolean; standalone?: { text: string; tone: ReplyTone } };
-type OverlayHome = () => { display: Display; corner: Preferences['corner'] };
+type OverlayHome = () => { display: Display; avoid: (display: Display) => Rect | undefined };
 
 export class Overlay {
   private readonly sheets = new Map<number, Sheet>();
@@ -212,20 +217,19 @@ export class Overlay {
       : mark.kind === 'note' ? { ...mark, at: mark.at && place(mark.at), tone: 'note' }
       : { ...mark, from: place(mark.from), to: place(mark.to) };
     const standalone = mark.kind === 'note' ? { text: mark.label, tone: 'note' as const } : undefined;
-    this.put(display, drawn, this.home().corner, mark.kind === 'note', standalone);
+    this.put(display, drawn, mark.kind === 'note', standalone);
   }
 
   reply(text: string, tone: ReplyTone, area?: Rect, isNote = false) {
-    const { display: fallback, corner } = this.home();
-    const display = area ? displayOf(area) : fallback;
-    this.put(display, { kind: 'note', label: text, tone }, corner, isNote, { text, tone });
+    const display = area ? displayOf(area) : this.home().display;
+    this.put(display, { kind: 'note', label: text, tone }, isNote, { text, tone });
   }
 
-  private put(display: Display, mark: Drawn, corner: Preferences['corner'], isNote: boolean, standalone?: { text: string; tone: ReplyTone }) {
+  private put(display: Display, mark: Drawn, isNote: boolean, standalone?: { text: string; tone: ReplyTone }) {
     const id = this.next++;
     this.marks.set(id, { displayId: display.id, isNote, standalone });
-    const top = display.workArea.y - display.bounds.y + Bar.clearance;
-    this.send(this.sheet(display), { type: 'draw', id, mark, anchor: { corner, top } });
+    const top = display.workArea.y - display.bounds.y + 20;
+    this.send(this.sheet(display), { type: 'draw', id, mark, anchor: { top, avoid: this.home().avoid(display) } });
     this.watch();
   }
 

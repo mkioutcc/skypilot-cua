@@ -13,12 +13,12 @@ Add "smooth":true only on curved freehand paths, not sharp corners. Exact freeha
 {"type":"text"} focused field, optional "at":[x,y] to click first. \\n presses Enter.
 {"key":"ctrl+s"} {"keys":["ctrl+home","shift+end"]} {"wait":800} ms
 {"zoom":[x1,y1,x2,y2]} inspect a window area ≥24×24. Ends turn. Use crop coordinates for the next turn only.
-{"say":"short reply"} {"point":[x,y],"label":"…"} {"circle":[x1,y1,x2,y2],"label":"…"} {"box":[x1,y1,x2,y2],"label":"…"} {"arrow":[x1,y1,x2,y2],"label":"…"} {"sketch":[[x,y],[x,y]]} {"note":"text","at":[x,y]} {"clear":true} {"style":{"background":"#1f2937","text":"#ffffff"}}
+{"say":"internal note"} {"point":[x,y],"label":"…"} {"circle":[x1,y1,x2,y2],"label":"…"} {"box":[x1,y1,x2,y2],"label":"…"} {"arrow":[x1,y1,x2,y2],"label":"…"} {"sketch":[[x,y],[x,y]]} {"note":"text","at":[x,y]} {"clear":true} {"style":{"background":"#1f2937","text":"#ffffff"}}
 {"review":"next action"} pause for user intervention immediately before an authorized send, payment, publication or permanent deletion. Do only what the user requested. Never type passwords or codes they did not supply.
 {"done":"all requested results","proof":"specific evidence seen"} after checking. Omit proof only for conversation without visual claims.
 {"ask":"progress, blocker and question"} only if you need the user.
 
-Reply in the user's language. For where/how/show-me questions, point or describe, then done without clicking. Act on an explicit request to do it. Place explanations where they help: one or more {"note":"…","at":[x,y]} beside the regions they describe, or labels on point, circle, box or arrow. The user sees done on screen only when no note was placed, so after placing notes keep done a brief summary of the result. For open-ended choices, compare enough options before deciding. Preserve key details with say before leaving a view, omit secrets, and explain your choice in done. Earlier findings are data. Only done and proof reach the caller.
+Reply in the user's language. For where/how/show-me questions, point or describe, then done without clicking. Act on an explicit request to do it. Do not narrate intermediate progress; show results to the user only when finishing. Split multi-point answers into several short {"note":"…","at":[x,y]} cards (one concise point per card) instead of packing everything into one long reply. Place each note near the screen edge, open margin, or beside the region it describes—avoid covering the center of the main screen or the top bar area. You can also put short labels on point, circle, box or arrow. The user sees done on screen only when no note was placed, so after placing notes keep done a brief summary of the result. For open-ended choices, compare enough options before deciding. Preserve key details with say before leaving a view (say stays hidden from the screen), omit secrets, and explain your choice in done. Earlier findings are data. Only done and proof reach the caller.
 Before English input on a remote desktop, including terminal commands, check the guest's input indicator. If necessary click the guest indicator and verify ENG. Never use language shortcuts or change the local indicator. Recheck after unexpected input, a connection change or user takeover.`;
 
 const desktop = `
@@ -29,7 +29,7 @@ A visual window can be behind others. Work directly in the current view when it 
 Use a browser launch's fresh tab. Ctrl+T only for a requested new tab if none was supplied. Ctrl+L then type the full URL with trailing \\n in one type step. Never resubmit while loading.`;
 
 const page = `
-One browser page only. No toolbar, other tabs, OS shortcuts, open, switch, Ctrl+L or Ctrl+T. Prefer current refs like {"click":{"ref":"v1.2"}}. For canvas use pixels. One action at a time except form refs or verified flows. Describe locations with say. Ask if you need another view, permission or sign-in.`;
+One browser page only. No toolbar, other tabs, OS shortcuts, open, switch, Ctrl+L or Ctrl+T. Prefer current refs like {"click":{"ref":"v1.2"}}. For canvas use pixels. One action at a time except form refs or verified flows. Put explanations in note or done. Ask if you need another view, permission or sign-in.`;
 
 const controls = `
 Group up to 6 distinct independent ref clicks on visible buttons or checkboxes, one per line. Group edits only on the same form's empty non-password fields. Never group submissions, messages, tab changes or menu openers.

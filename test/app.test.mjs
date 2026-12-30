@@ -804,7 +804,7 @@ test('an agent question is answered with marks at the right place on the visible
       assert.equal(reply.structuredContent.answer, '已標出位置。');
       assert.equal(reply.structuredContent.metrics.dispatched, 0);
       assert.match(requests[0].input.at(-1).content[1].image_url, /^data:image\/jpeg;base64,.{20000}/);
-      await until(async () => (await cards()).length === 3, 'both marks and the reply');
+      await until(async () => (await cards()).length === 2, 'both marks');
       const marks = await until(async () => {
         const found = (await evaluate('overlay', `(() => { const r = document.querySelector('.mark')?.getBoundingClientRect(); return r && { x: r.x + r.width / 2 - innerWidth / 2, y: r.y + r.height / 2 - innerHeight / 2, label: document.querySelector('.card-body').textContent }; })()`)).filter(Boolean);
         return found.length && found;
@@ -812,9 +812,9 @@ test('an agent question is answered with marks at the right place on the visible
       assert.equal(marks.length, 1);
       assert.equal(marks[0].label, '在這裡');
       assert.ok(Math.abs(marks[0].x) < 3 && Math.abs(marks[0].y) < 3, JSON.stringify(marks));
-      assert.deepEqual(await cards(), ['在這裡', '第二個標記', '按這個開關。'], 'The final answer must not repeat what is on the screen.');
+      assert.deepEqual(await cards(), ['在這裡', '第二個標記'], 'Silent say and redundant done must not clutter the screen.');
       await evaluate('overlay', `document.querySelector('.mark .close')?.click()`);
-      await until(async () => (await cards()).join() === '第二個標記,按這個開關。', 'only the first mark to go');
+      await until(async () => (await cards()).join() === '第二個標記', 'only the first mark to go');
       await bar(`document.getElementById('clear').click()`);
       await until(async () => (await evaluate('overlay', `document.querySelectorAll('.mark').length`)).every(n => n === 0), 'cleared marks');
     });
@@ -871,7 +871,12 @@ test('agent notes stay side by side after standby, copy, close one by one, and g
     await until(async () => !(await cards()).length, 'the next request to clear the screen', 3000);
     assert.equal(await bar('document.getElementById("card").dataset.busy'), 'true', 'Replies go before the model answers.');
     next.resolve();
-    await until(async () => (await cards()).join() === '先記下重點。,第二個回答', 'both say and the final answer');
+    await until(async () => (await cards()).join() === '第二個回答', 'the final answer without silent say');
+    const [replyBox] = (await evaluate('overlay', `(() => {
+      const r = document.querySelector('.mark:not(.gone) .label')?.getBoundingClientRect();
+      return r && { left: r.left / innerWidth, right: r.right / innerWidth };
+    })()`)).filter(Boolean);
+    assert.ok(replyBox.left > .55 && replyBox.right > .9, 'Default replies sit on the right edge, not the center: ' + JSON.stringify(replyBox));
   }, { settings: { welcomed: true } });
 });
 
@@ -899,48 +904,62 @@ for (const mode of ['', 'wide']) test(`marks and notes land on a background wind
   }, mode);
 });
 
-test('closing a mid-task note lets the final answer appear on the screen', options, async () => {
+test('mid-task say and notes wait until completion, and cards avoid the top bar and hold area', options, async () => {
   const finish = Promise.withResolvers();
   await withApp(async (res, n, data) => {
+    const [, width, height] = /(\d+)×(\d+)/.exec(told(data)).map(Number);
     if (n === 1) {
-      const [, width, height] = /(\d+)×(\d+)/.exec(told(data)).map(Number);
-      return stream(res, [{ note: '先看這張中途中斷的註記', at: [Math.round(width * .2), Math.round(height * .3)] }]);
+      return stream(res, [
+        { say: '中間思考紀錄不該出現在畫面上' },
+        { note: '這張刻意指定在頂部正中央的卡片，應避開膠囊與前景警告區。', at: [Math.round(width * .5) - 100, 40] },
+      ]);
     }
     await finish.promise;
-    return stream(res, [{ done: '這是最後的結論。' }]);
-  }, async ({ env, bar, evaluate, cards, answered }) => {
+    return stream(res, [
+      { note: '左側重點卡片', at: [Math.round(width * .08), Math.round(height * .4)] },
+      { done: '簡短總結' },
+    ]);
+  }, async ({ env, bar, evaluate, cards, requests }) => {
     await invoke(['app'], env);
-    await bar(submit('邊看邊記'));
-    await until(async () => (await cards()).includes('先看這張中途中斷的註記'), 'the mid-task note');
-    await evaluate('overlay', "document.querySelector('.mark .close')?.click()");
-    await until(async () => !(await cards()).length, 'the user to close the note');
+    await bar(submit('整理畫面重點'));
+    await until(async () => requests.length === 2, 'the second turn to start');
+    await delay(300);
+    assert.deepEqual(await cards(), [], 'No text card may appear while the task is still working.');
     finish.resolve();
-    await answered('這是最後的結論。');
-    assert.deepEqual(await cards(), ['這是最後的結論。']);
+    await until(async () => (await cards()).length === 2 && await bar('document.getElementById("card").dataset.busy') === 'false', 'the final cards');
+    assert.deepEqual(await cards(), [
+      '這張刻意指定在頂部正中央的卡片，應避開膠囊與前景警告區。',
+      '左側重點卡片',
+    ]);
+    const boxes = (await evaluate('overlay', `(async () => {
+      await Promise.all(document.getAnimations().map(a => a.finished));
+      return [...document.querySelectorAll('.mark:not(.gone) .label')].map(e => { const r = e.getBoundingClientRect(); return { y: r.y, bottom: r.bottom }; });
+    })()`)).flat();
+    assert.ok(boxes[0].y >= 140, 'Card overlapping the centered bar/hold zone must slide below it: ' + JSON.stringify(boxes));
   }, { settings: { welcomed: true } });
 });
 
-test('a reply card over a target does not block foreground clicks', options, async () => {
+test('a mark card over a target does not block foreground clicks', options, async () => {
   await keepingFocus(async () => withPanel(async ({ events, mint }) => {
-    const noted = Promise.withResolvers();
+    const marked = Promise.withResolvers();
     await withApp(async (res, n) => {
       if (n === 1) return stream(res, [{ key: 'ctrl+shift+f8' }]);
-      if (n === 2) return stream(res, [{ note: '這張卡片直接蓋在目標按鈕上方，不應該擋住前景點擊。', at: [Math.max(10, mint - 60), 130] }]);
+      if (n === 2) return stream(res, [{ box: [Math.max(10, mint - 60), 120, mint + 60, 175], label: '這張標記卡片直接蓋在目標按鈕上方，不應該擋住前景點擊。' }]);
       if (n === 3) {
-        await noted.promise;
+        await marked.promise;
         return stream(res, [nextStep({ mint, events }, { done: '已點擊 MINT', proof: 'MINT' })]);
       }
       return stream(res, [{ done: '已點擊 MINT', proof: 'MINT' }]);
     }, async ({ env, cards }) => {
       await withMcp([], env, async (_client, call) => {
-        const pending = call('desktop_run', { goal: 'Use the shortcut, leave a note over MINT, then click MINT', apps: [{ app: 'SkyPilotFixture' }] });
-        await until(async () => (await cards()).length === 1, 'the note over MINT');
+        const pending = call('desktop_run', { goal: 'Use the shortcut, mark over MINT, then click MINT', apps: [{ app: 'SkyPilotFixture' }] });
+        await until(async () => (await cards()).length === 1, 'the mark over MINT');
         await delay(300);
-        noted.resolve();
+        marked.resolve();
         const result = (await pending).structuredContent;
         assert.equal(result.kind, 'done', JSON.stringify(result));
         assert.equal(events.filter(e => e.startsWith('click MINT')).length, 1, JSON.stringify(events));
-        assert.equal((await cards()).length, 1, 'The reply card stays intact and is not clicked.');
+        assert.ok((await cards()).includes('這張標記卡片直接蓋在目標按鈕上方，不應該擋住前景點擊。'), 'The mark card stays intact and is not clicked.');
       });
     });
   }));

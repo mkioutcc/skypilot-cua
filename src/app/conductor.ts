@@ -68,6 +68,7 @@ export class Conductor {
   /** Where the user's last request worked, and the window they were in when it ended. */
   private last?: { target: WindowTarget; user: number };
   private location?: { screen: string; app?: string };
+  private pendingNotes: { mark: Extract<Mark, { kind: 'note' }>; frame: Frame; area?: Rect }[] = [];
   nextForeground?: boolean;
   private halo?: NodeJS.Timeout;
 
@@ -245,9 +246,12 @@ export class Conductor {
       },
       show: (step, frame) => {
         if (conversation !== this.conversation) return;
-        if (step.kind === 'say') overlay.reply(step.text, 'reply', this.areaOf(frame));
-        else if (step.kind === 'clear') overlay.erase();
-        else if (step.kind === 'style') this.setup.restyle(step);
+        if (step.kind === 'say') return;
+        if (step.kind === 'clear') {
+          this.pendingNotes = [];
+          overlay.erase();
+        } else if (step.kind === 'style') this.setup.restyle(step);
+        else if (step.kind === 'note') this.pendingNotes.push({ mark: step, frame, area: this.areaOf(frame) });
         else overlay.draw(step satisfies Mark, frame, this.areaOf(frame));
       },
       review: async (text, signal) => {
@@ -407,12 +411,16 @@ export class Conductor {
   }
 
   private report(result: Result) {
+    const notes = this.pendingNotes.splice(0);
     const supersededByNewRequest = Boolean(this.session);
     if (supersededByNewRequest) return;
     const { overlay, text } = this.setup;
+    if (result.kind === 'done' || result.kind === 'blocked' || result.kind === 'planned') {
+      for (const { mark, frame, area } of notes) overlay.draw(mark, frame, area);
+    }
     switch (result.kind) {
       case 'done': if (result.answer && !overlay.hasNotes) this.reply(result.answer, 'answer'); break;
-      case 'planned': this.reply(text.finished, 'answer'); break;
+      case 'planned': if (!overlay.hasNotes) this.reply(text.finished, 'answer'); break;
       case 'blocked': this.reply(explain(text, result.reason), 'question'); break;
       case 'stopped': this.reply(text.stopped, 'notice'); break;
       default: this.reply(explain(text, result.reason), 'problem');
@@ -437,6 +445,7 @@ export class Conductor {
       }
       return;
     }
+    this.pendingNotes = [];
     this.setup.overlay.erase();
     const foreground = this.nextForeground ?? !this.setup.preferences().background;
     this.nextForeground = undefined;
@@ -449,6 +458,7 @@ export class Conductor {
     if (this.session) return { kind: 'busy', reason: 'SkyPilot is working on another task. Try again when it has finished.' };
     const { bar } = this.setup;
     const conversation = this.conversation;
+    this.pendingNotes = [];
     this.setup.overlay.erase();
     if (!bar.visible) bar.show(false, true);
     const result = await this.run({ goal, apps, foreground: visible, backgroundOnly, plan, from, maxTurns, timeoutMs }, this.newLedger(), gone);
@@ -516,6 +526,7 @@ export class Conductor {
     this.ledger = this.newLedger();
     this.last = undefined;
     this.nextForeground = undefined;
+    this.pendingNotes = [];
     this.setup.overlay.erase();
     this.setup.bar.send({ type: 'reset' });
   }

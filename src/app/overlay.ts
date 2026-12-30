@@ -95,10 +95,12 @@ const spot = (label: HTMLElement): Box => {
 
 function placeNote(element: HTMLElement, label: HTMLElement, at: Point | undefined, anchor: Anchor) {
   const { offsetWidth: width, offsetHeight: height } = label;
-  const left = clamp(at ? at[0] : anchor.corner === 'left' ? 20 : anchor.corner === 'right' ? innerWidth - width - 20 : (innerWidth - width) / 2, innerWidth - width);
+  const left = clamp(at ? at[0] : innerWidth - width - 20, innerWidth - width);
   const start = clamp(at ? at[1] : anchor.top, innerHeight - height);
-  const others = [...layer.querySelectorAll<HTMLElement>('.mark:not(.gone) .label')].filter(other => other !== label).map(spot)
-    .filter(other => left < other.x + other.width && left + width > other.x);
+  const others = [
+    ...[...layer.querySelectorAll<HTMLElement>('.mark:not(.gone) .label')].filter(other => other !== label).map(spot),
+    ...(anchor.avoid ? [anchor.avoid] : []),
+  ].filter(other => left < other.x + other.width && left + width > other.x);
   const blocked = (top: number) => others.find(other => top < other.y + other.height && top + height > other.y);
   const slide = (next: (other: Box) => number) => {
     let top = start;

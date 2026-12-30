@@ -80,7 +80,10 @@ async function begin(background: boolean) {
   const bar = new Bar(preferences.corner, corner => update({ corner }));
   const overlay = new Overlay(
     preferences.note, locale,
-    () => ({ display: bar.display ?? screen.getDisplayNearestPoint(screen.getCursorScreenPoint()), corner: bar.corner }),
+    () => {
+      const display = bar.display ?? screen.getDisplayNearestPoint(screen.getCursorScreenPoint());
+      return { display, avoid: target => target.id === display.id ? bar.avoidArea(target) : undefined };
+    },
     count => bar.send({ type: 'marks', count }), () => bar.raiseAboveReplies(),
   );
   const conductor = new Conductor({

@@ -1,4 +1,4 @@
-import type { Point } from '../contract.js';
+import type { Point, Rect } from '../contract.js';
 import type { Hold } from '../lease.js';
 import type { Preferences } from '../preferences.js';
 import type { Phase } from '../world.js';
@@ -54,7 +54,7 @@ export type Drawn =
   | { kind: 'sketch'; path: Point[]; label: string }
   | { kind: 'note'; at?: Point; label: string; tone?: ReplyTone };
 export type ToOverlay =
-  | { type: 'draw'; id: number; mark: Drawn; anchor: { corner: Preferences['corner']; top: number } }
+  | { type: 'draw'; id: number; mark: Drawn; anchor: { top: number; avoid?: Rect } }
   | { type: 'erase'; id?: number }
   | { type: 'look'; look: Look; locale: string }
   | { type: 'agent'; at?: Point }

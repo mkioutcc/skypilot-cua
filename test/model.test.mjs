@@ -62,6 +62,9 @@ test('open-ended choices require comparing candidates, retaining details and exp
     assert.match(instructions, /open-ended.*compare.*before deciding/i);
     assert.match(instructions, /details.*say.*before leaving/i);
     assert.match(instructions, /explain.*choice.*done/i);
+    assert.match(instructions, /do not narrate intermediate progress/i);
+    assert.match(instructions, /split multi-point answers into several short/i);
+    assert.match(instructions, /avoid covering the center of the main screen/i);
   }
 });
 
