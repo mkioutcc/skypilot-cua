@@ -219,7 +219,7 @@ function task(cancelPtt) {
     hear: (words, final) => events.push(['hear', words, final]),
   };
   const bar = { send: message => events.push(message), window: { hookWindowMessage() {} } };
-  const conductor = new Conductor({ bar, cancelPtt });
+  const conductor = new Conductor({ bar, cancelPtt, preferences: () => ({ contextBudget: 'standard' }) });
   conductor.lease = { heard: () => events.push(['approved']), resume: () => events.push(['resume']) };
   conductor.request = (words, speaking = false) => {
     events.push(['request', words, speaking]);

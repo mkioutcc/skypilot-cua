@@ -38,7 +38,7 @@ class Fake {
   async close() { this.closed = true; }
 }
 
-async function play(replies, world, { goal = 'task', during, options = {}, stage, talk, ledger, speaking, fastModel } = {}) {
+async function play(replies, world, { goal = 'task', during, options = {}, stage, talk, ledger, speaking } = {}) {
   let session, result;
   const requests = [];
   await withRouter((res, n, data) => {
@@ -47,7 +47,7 @@ async function play(replies, world, { goal = 'task', during, options = {}, stage
     if (typeof reply === 'function') return reply(res, session);
     return stream(res, reply);
   }, async env => {
-    session = new Session({ model: async () => ({ url: env.SKYPILOT_BASE_URL + '/responses', model: 'fixture', apiKey: env.SKYPILOT_API_KEY, fastModel }),
+    session = new Session({ model: async () => ({ url: env.SKYPILOT_BASE_URL + '/responses', model: 'fixture', apiKey: env.SKYPILOT_API_KEY }),
       execute: true, instructions: '', maxTurns: 12, timeoutMs: 15000, ...options }, goal, { stage, talk, ledger, speaking });
     const pending = session.run(new AbortController().signal, async () => world);
     await during?.(session, requests);
@@ -166,37 +166,25 @@ test('submission, repeated refs and the seventh toggle wait for a new view; all 
   }
 });
 
-test('only the settled done recheck uses the fast model, with the same turn available for fallback',async () => {
-  const main = [{click:[20,30]},{done:'Provisional',proof:'Not yet settled'}];
-  const success = [verified];
-  for (const reply of [success,[{ask:'Not sure'}],[{click:[100,100]}],[verified,{key:'enter'}],
-    [{done:'Missing proof'}],[{done:42}],res=>res.writeHead(404).end(),res=>res.writeHead(503).end()]) {
-    const world = new Fake('window');
-    const {result,requests,session} = await play([main,reply,[verified]],world,{fastModel:'lite',options:{maxTurns:2}});
-    assert.equal(result.kind,'done',result.reason);
-    assert.equal(result.answer,'Complete');
-    assert.deepEqual(sent(world),['click']);
-    assert.equal(result.metrics.fastModelCalls,1);
-    assert.deepEqual(requests.map(r=>r.model),reply===success ? ['fixture','lite'] : ['fixture','lite','fixture']);
-    assert.match(told(requests[1]),/Check the new image/);
-    if (requests[2]) assert.deepEqual(requests[2].input,requests[1].input);
-    assert.doesNotMatch(JSON.stringify(session.talk),/Not sure|Missing proof/);
-  }
-});
+test('token counts add up over a task and appear per turn in the log', async () => {
+  const traced = [];
+  const used = (step, input_tokens, cached_tokens) => res => {
+    res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+    res.end('data: ' + JSON.stringify({ type: 'response.completed', response: { ...complete([step]),
+      usage: { input_tokens, input_tokens_details: { cached_tokens }, output_tokens: 10 } } }) + '\n\n');
+  };
+  const { result } = await play([used({ click: [5, 5] }, 1000, 0), used({ click: [9, 9] }, 1500, 1000), [verified]], new Fake(),
+    { options: { trace: (event, detail) => traced.push([event, detail]) } });
+  assert.equal(result.kind, 'done', result.reason);
+  const counts = ({ inputTokens, cachedTokens, outputTokens }) => [inputTokens, cachedTokens, outputTokens];
+  assert.deepEqual(counts(result.metrics), [2500, 1000, 20]);
+  assert.deepEqual(traced.filter(([event]) => event === 'turn').map(([, detail]) => counts(detail)),
+    [[1000, 0, 10], [1500, 1000, 10], [undefined, undefined, undefined]]);
+  assert.deepEqual(counts(traced.find(([event]) => event === 'end')[1]), [2500, 1000, 20]);
 
-test('unknown fast models stay disabled for later checks and never change the main configuration',async () => {
-  const action = [{click:[20,20]},verified];
-  for (const status of [400,404]) {
-    const {result,requests} = await play([action,res=>res.writeHead(status).end(),action,[verified]],new Fake('window'),{fastModel:'lite'});
-    assert.equal(result.kind,'done');
-    assert.deepEqual(requests.map(r=>r.model),['fixture','lite','fixture','fixture']);
-    assert.equal(result.metrics.fastModelCalls,1);
-  }
-  for (const fastModel of ['', ' fixture ']) {
-    const {result,requests} = await play([action,[verified]],new Fake('window'),{fastModel});
-    assert.deepEqual(requests.map(r=>r.model),['fixture','fixture']);
-    assert.equal(result.metrics.fastModelCalls,0);
-  }
+  const missed = [];
+  await play([used(verified, 800, 0)], new Fake(), { options: { trace: (event, detail) => missed.push([event, detail]) } });
+  assert.deepEqual(counts(missed.find(([event]) => event === 'end')[1]), [800, 0, 10]);
 });
 
 function visualWindow() {
@@ -1286,20 +1274,6 @@ test('pending and superseded corrections cannot supply the label for a click', a
   }
 });
 
-test('a correction during read-only verification goes to the main model instead of accepting the old verdict', async () => {
-  const { result, requests } = await play([
-    [{ click: [5, 5] }, verified],
-    (res, session) => {
-      session.steer('check the title too');
-      return stream(res, [verified]);
-    },
-    [{ done: 'Title checked', proof: 'visible title' }],
-  ], new Fake(), { fastModel: 'lite' });
-  assert.equal(result.answer, 'Title checked');
-  assert.deepEqual(requests.map(r => r.model), ['fixture', 'lite', 'fixture']);
-  assert.match(told(requests[2]), /check the title too/);
-});
-
 test('a correction after the click lets the batch finish before the model chooses its next action', async () => {
   const world = new Fake();
   const clicked = Promise.withResolvers();
@@ -1455,6 +1429,18 @@ test('questions are answered on the screen without input', async () => {
   assert.equal(result.kind, 'done');
   assert.deepEqual(shown, ['circle', 'say']);
   assert.deepEqual(sent(world), []);
+});
+
+test('notes and marks work on a visible window, but one browser page has no place for marks', async () => {
+  for (const pageOnly of [false, true]) {
+    const world = new Fake('window'), shown = [];
+    world.pageOnly = pageOnly;
+    const { result, requests } = await play([[{ note: 'left', at: [5, 5] }], [{ circle: [10, 10, 60, 40], label: 'here' }], [{ done: 'Shown.' }]], world,
+      { stage: { phase() {}, show: step => shown.push(step.kind), async review() {} } });
+    assert.equal(result.kind, 'done');
+    assert.deepEqual(shown, pageOnly ? ['note'] : ['note', 'circle']);
+    assert.equal(requests.some(r => /no screen coordinates/.test(JSON.stringify(r.input))), pageOnly);
+  }
 });
 
 test('a review pause comes before the step it announces, and stopping there prevents it', async () => {

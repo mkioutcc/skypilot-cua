@@ -4,23 +4,20 @@ import { z } from 'zod';
 import type { ResponsesSocket, StreamEvent } from './socket.js';
 import type { RequestEvent } from './timing.js';
 import { chatEndpoint, type ModelConfig } from './config.js';
-import type { Preferences } from './preferences.js';
+import type { CacheRetention, Preferences } from './preferences.js';
 import { AgentError, groupKeys, StepError } from './contract.js';
 
 export type Message = { role: 'user' | 'assistant'; text: string };
 export type Request = { instructions: string; talk: Message[]; image?: { data: string; mimeType: string }; cacheKey?: string;
-  singleAttempt?: boolean; onStream?: (event: StreamEvent) => void };
-export type RelayConfig = ModelConfig & { transport?: Preferences['transport']; fastModel?: string };
+  onStream?: (event: StreamEvent) => void; onUsage?: (usage: TokenUsage) => void };
+export type TokenUsage = { inputTokens?: number; cachedTokens?: number; outputTokens?: number };
+export type RelayConfig = ModelConfig & { transport?: Preferences['transport']; cacheRetention?: CacheRetention };
 
 /** A retry needs a fresh ledger snapshot, not the request from before the correction. */
 export class SteeredInterruptedError extends Error {}
 
-export class RelayError extends AgentError {
-  constructor(readonly status: number, reason: string) { super(reason); }
-}
-
 type CapabilityState = 'unknown' | 'supported' | 'unsupported';
-type EndpointCapabilities = { promptCacheKey: CapabilityState; websocket: CapabilityState; steer: Map<string, CapabilityState> };
+type EndpointCapabilities = { promptCacheKey: CapabilityState; promptCacheRetention: Map<string, CapabilityState>; websocket: CapabilityState; steer: Map<string, CapabilityState> };
 const endpoints = new Map<string, EndpointCapabilities>();
 
 export function resetEndpointCapabilities() { endpoints.clear(); }
@@ -30,7 +27,7 @@ export function endpointCapabilities(url: string): EndpointCapabilities {
   const key = origin + pathname;
   let caps = endpoints.get(key);
   if (!caps) {
-    caps = { promptCacheKey: 'unknown', websocket: 'unknown', steer: new Map() };
+    caps = { promptCacheKey: 'unknown', promptCacheRetention: new Map(), websocket: 'unknown', steer: new Map() };
     endpoints.set(key, caps);
   }
   return caps;
@@ -199,7 +196,24 @@ function explain(body: string) {
   }
 }
 
-function payloadFor(config: ModelConfig, request: Request, cacheKey?: string) {
+const tokens = z.int().nonnegative().optional().catch(undefined);
+const cached = z.object({ cached_tokens: tokens }).optional().catch(undefined);
+const responseUsage = z.object({ usage: z.object({ input_tokens: tokens, input_tokens_details: cached, output_tokens: tokens }) });
+const chatUsage = z.object({ usage: z.object({ prompt_tokens: tokens, prompt_tokens_details: cached, completion_tokens: tokens }) });
+
+function reportUsage(value: unknown, chat: boolean, report: Request['onUsage']) {
+  let usage: TokenUsage | undefined;
+  if (chat) {
+    const counts = chatUsage.safeParse(value).data?.usage;
+    usage = counts && { inputTokens: counts.prompt_tokens, cachedTokens: counts.prompt_tokens_details?.cached_tokens, outputTokens: counts.completion_tokens };
+  } else {
+    const counts = responseUsage.safeParse(value).data?.usage;
+    usage = counts && { inputTokens: counts.input_tokens, cachedTokens: counts.input_tokens_details?.cached_tokens, outputTokens: counts.output_tokens };
+  }
+  if (usage && Object.values(usage).some(count => count !== undefined)) report?.(usage);
+}
+
+function payloadFor(config: ModelConfig, request: Request, cacheKey?: string, cacheRetention?: CacheRetention) {
   const { talk, image } = request;
   const common = { model:config.model, ...(config.priority ? { service_tier:'priority' } : {}) };
   if (chatEndpoint(config.url)) {
@@ -222,14 +236,16 @@ function payloadFor(config: ModelConfig, request: Request, cacheKey?: string) {
     ...common, store: false, instructions: request.instructions, max_output_tokens: 6000, input,
     ...(config.effort ? { reasoning: { effort: config.effort } } : {}),
     ...(cacheKey ? { prompt_cache_key: cacheKey } : {}),
+    ...(cacheRetention === '24h' ? { prompt_cache_retention: '24h' } : {}),
   };
 }
 
-async function open(config: ModelConfig, request: Request, signal: AbortSignal, socket?: ResponsesSocket,
+async function open(config: RelayConfig, request: Request, signal: AbortSignal, socket?: ResponsesSocket,
   onRequest?: () => void): Promise<Response> {
   const caps = endpointCapabilities(config.url);
   const cacheKey = chatEndpoint(config.url) || caps.promptCacheKey === 'unsupported' ? undefined : request.cacheKey;
-  const payload = payloadFor(config, request, cacheKey);
+  const retention = chatEndpoint(config.url) || caps.promptCacheRetention.get(config.model) === 'unsupported' || config.cacheRetention !== '24h' ? undefined : config.cacheRetention;
+  const payload = payloadFor(config, request, cacheKey, retention);
   let response: Response;
   try {
     const persistent = await socket?.request(payload, signal, request.onStream);
@@ -248,6 +264,7 @@ async function open(config: ModelConfig, request: Request, signal: AbortSignal, 
   }
   if (response.ok && response.body) {
     if (cacheKey) caps.promptCacheKey = 'supported';
+    if (retention) caps.promptCacheRetention.set(config.model, 'supported');
     return response;
   }
   if (response.status === 401 || response.status === 403) {
@@ -256,16 +273,22 @@ async function open(config: ModelConfig, request: Request, signal: AbortSignal, 
   }
   const body = await response.text().catch(() => '');
   // Only retry a rejected request, never a partially consumed stream.
-  if (cacheKey && (response.status === 400 || response.status === 422) &&
-      /prompt_cache_key|(?:unknown|unrecogni[sz]ed|extra|unsupported)[\s_-]+(?:request[\s_-]+)?(?:param(?:eter)?s?|fields?|inputs?|forbidden)\b/i.test(body)) {
-    caps.promptCacheKey = 'unsupported';
-    return open(config, { ...request, cacheKey: undefined }, signal, undefined, onRequest);
+  if (response.status === 400 || response.status === 422) {
+    const unknownParam = /(?:unknown|unrecogni[sz]ed|extra|unsupported)[\s_-]+(?:request[\s_-]+)?(?:param(?:eter)?s?|fields?|inputs?|forbidden)\b/i.test(body);
+    if (retention && (/prompt_cache_retention/i.test(body) || (unknownParam && !/prompt_cache_key/i.test(body)))) {
+      caps.promptCacheRetention.set(config.model, 'unsupported');
+      return open({ ...config, cacheRetention: undefined }, request, signal, undefined, onRequest);
+    }
+    if (cacheKey && (/prompt_cache_key/i.test(body) || unknownParam)) {
+      caps.promptCacheKey = 'unsupported';
+      return open(config, { ...request, cacheKey: undefined }, signal, undefined, onRequest);
+    }
   }
   const reason = `Model service returned HTTP ${response.status}.${explain(body)}`;
   if ([408, 409, 425, 429].includes(response.status) || response.status >= 500) {
     throw new Transient(reason, Math.min(15, Number(response.headers.get('retry-after')) || 0) * 1000);
   }
-  throw new RelayError(response.status, reason);
+  throw new AgentError(reason);
 }
 
 type TextEvent = { kind: 'delta'; text: string } | { kind: 'steered' };
@@ -284,10 +307,11 @@ function chatText(value: unknown, streamed: boolean) {
   return (streamed ? choice?.delta : choice?.message)?.content ?? '';
 }
 
-async function* texts(response: Response, chat: boolean, onStream: Request['onStream']): AsyncGenerator<TextEvent> {
+async function* texts(response: Response, chat: boolean, { onStream, onUsage }: Request): AsyncGenerator<TextEvent> {
   if (!response.body) return;
   if (!response.headers.get('content-type')?.includes('text/event-stream')) {
     const data: unknown = await response.json();
+    reportUsage(data, chat, onUsage);
     yield { kind: 'delta', text: chat ? chatText(data, false) : finalText(data) };
     return;
   }
@@ -297,6 +321,7 @@ async function* texts(response: Response, chat: boolean, onStream: Request['onSt
     if (data === '[DONE]') break;
     const value: unknown = JSON.parse(data);
     if (chat) {
+      reportUsage(value, true, onUsage);
       const text = chatText(value, true);
       if (text) {
         streamed = true;
@@ -309,6 +334,7 @@ async function* texts(response: Response, chat: boolean, onStream: Request['onSt
       streamed = true;
       yield { kind: 'delta', text: item.delta };
     } else if (item.type === 'response.completed') {
+      reportUsage(item.response, false, onUsage);
       if (!streamed) yield { kind: 'delta', text: finalText(item.response) };
       return;
     } else if (item.type === 'response.incomplete') {
@@ -357,7 +383,7 @@ async function* streamSteps(config: RelayConfig, request: Request, signal: Abort
       });
       report?.(socket?.owns(response) ? 'connected' : 'headers');
       let started = false;
-      for await (const part of texts(response, chatEndpoint(config.url), request.onStream)) {
+      for await (const part of texts(response, chatEndpoint(config.url), request)) {
         if (part.kind === 'steered') {
           steered = true;
           scanner = new ObjectScanner();
@@ -386,7 +412,7 @@ async function* streamSteps(config: RelayConfig, request: Request, signal: Abort
       // Acceptance can precede both the steered marker and a disconnect.
       if (steered || (response && socket?.wasSteered(response))) throw new SteeredInterruptedError(reason);
       if (error instanceof AgentError || error instanceof StepError) throw error;
-      if (request.singleAttempt || attempt === 3) throw new AgentError(reason);
+      if (attempt === 3) throw new AgentError(reason);
       await delay(Math.max(error instanceof Transient ? error.after : 0, 400 * 2 ** attempt), undefined, { signal });
     }
   }

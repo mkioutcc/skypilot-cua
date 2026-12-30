@@ -207,12 +207,15 @@ test('zoom crops the requested pixels and maps every point action back across na
       const u=left+(x+0.5)*(right-left)/lens.width, v=top+(y+0.5)*(bottom-top)/lens.height;
       const pixel = (img,x,y) => img.pixels.subarray((y*img.width+x)*img.channels,(y*img.width+x+1)*img.channels);
       assert.deepEqual(pixel(image,x,y),pixel(source,Math.floor(u*scale),Math.floor(v*scale)));
-      for(const verb of ['click','double_click','right_click','hover','scroll','at']) {
+      for(const verb of ['click','double_click','right_click','hover','scroll','point','at']) {
         const [a,b]=lens.restore({[verb]:[x,y],...(verb==='at'?{type:'text'}:{})})[verb];
         assert.ok(Math.abs(a-u)<=1 && Math.abs(b-v)<=1 && a<right && b<bottom);
         assert.deepEqual(lens.restore({click:lens.preview([a,b])}).click,[a,b]);
       }
     }
+    const from=[1,2], to=[lens.width-3,lens.height-4], place=point=>lens.restore({click:point}).click;
+    assert.deepEqual(lens.restore({circle:[...from,...to],label:'x'}),{circle:[...place(from),...place(to)],label:'x'});
+    assert.deepEqual(lens.restore({sketch:[from,to]}),{sketch:[place(from),place(to)]});
     assert.throws(()=>lens.restore({click:[lens.width,0]}),StepError);
     assert.deepEqual(lens.restore({click:{ref:'v1.4'}}),{click:{ref:'v1.4'}});
   }

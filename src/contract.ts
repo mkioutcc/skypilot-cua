@@ -43,7 +43,7 @@ export type Mark =
   | { kind: 'note'; at?: Point; label: string };
 
 export type Guidance = Mark
-  | { kind: 'say'; text: string }
+  | { kind: 'say'; text: string; show?: boolean }
   | { kind: 'clear' }
   | { kind: 'style'; background?: string; text?: string };
 
@@ -203,7 +203,8 @@ const verbs = {
   arrow: z.object({ arrow: area, label }).transform(v => ({ kind: 'arrow' as const, ...corners(v.arrow), label: v.label })),
   sketch: z.object({ sketch: path, label }).transform(v => ({ kind: 'sketch' as const, path: v.sketch, label: v.label })),
   note: z.object({ note: words, at: point.optional() }).transform(v => ({ kind: 'note' as const, label: v.note, at: v.at })),
-  say: z.object({ say: words }).transform(v => ({ kind: 'say' as const, text: v.say })),
+  say: z.object({ say: words, show: z.boolean().optional() })
+    .transform(v => ({ kind: 'say' as const, text: v.say, ...(v.show ? { show: true } : {}) })),
   clear: z.object({ clear: z.unknown() }).transform(() => ({ kind: 'clear' as const })),
   style: z.object({ style: z.object({ background: color.optional(), text: color.optional() }) }).transform(v => ({ kind: 'style' as const, ...v.style })),
   review: z.object({ review: words }).transform(v => ({ kind: 'review' as const, text: v.review })),

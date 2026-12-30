@@ -2,7 +2,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
 import { AgentError, brief, isGuidance, isInput, parseStep, StepError, type Input, type Point, type Step } from './contract.js';
 import { Computer, computerAction, type ComputerHints } from './computer.js';
-import { modelSocket, RelayError, steerCapability, SteeredInterruptedError, think, type ConversationConnection, type Message, type RelayConfig } from './model.js';
+import { modelSocket, steerCapability, SteeredInterruptedError, think, type ConversationConnection, type Message, type RelayConfig, type TokenUsage } from './model.js';
 import { matchingNumber, parseFlow, parseReadback, readNumber, resolveCondition, selected, type Condition, type Readback } from './flow.js';
 import { checkState, conditionCheck, waitForState, type ConditionCheck } from './condition.js';
 import { prepareReadback } from './ocr.js';
@@ -104,6 +104,8 @@ export class Session {
   private turns = 0;
   private dispatched = 0;
   private modelMs = 0;
+  private turnUsage: TokenUsage = {};
+  private readonly reportedUsage = new Set<keyof TokenUsage>();
   private navigation?: Navigation;
   private borrowing = false;
   /** Terminals whose text could not be read here. Trying again would only cost time. */
@@ -115,9 +117,10 @@ export class Session {
     directSteps: 0, flowSteps: 0, verifiedNumbers: 0, readbackMs: 0,
     terminalSubmissions: 0, terminalReady: 0, terminalWaitMs: 0, terminalReadback: '' as '' | 'uia' | 'ocr',
     localCompletions: 0, verifiedFields: 0, conditionWaits: 0, eventWakeups: 0, batchedKeys: 0,
-    verifiedActions: 0, batchedRefs: 0, fastModelCalls: 0, methodHits: 0, methods: {} as Record<string, number>,
+    verifiedActions: 0, batchedRefs: 0, methodHits: 0, methods: {} as Record<string, number>,
     learnedRoutes: 0, reusedSteps: 0, verifiedSelections: 0, unexpectedSelections: 0,
     dragsWithLocalChange: 0, unconfirmedDrags: 0, uncertainInputs: 0, interruptedInputs: 0, strategyChanges: 0,
+    inputTokens: 0, cachedTokens: 0, outputTokens: 0,
   };
 
   constructor(
@@ -206,6 +209,17 @@ export class Session {
     this.stage.phase(phase);
   }
 
+  /** Some relays repeat a running total in every chunk, so a later report replaces an earlier one. */
+  private countTokens(usage: TokenUsage) {
+    for (const key of ['inputTokens', 'cachedTokens', 'outputTokens'] as const) {
+      const count = usage[key];
+      if (count === undefined) continue;
+      this.reportedUsage.add(key);
+      this.stats[key] += count - (this.turnUsage[key] ?? 0);
+      this.turnUsage[key] = count;
+    }
+  }
+
   private tell(role: Message['role'], text: string) {
     this.ledger.recordTurn(role, text);
   }
@@ -270,7 +284,10 @@ export class Session {
       firstActionMs: this.stats.firstActionMs ?? undefined, terminalSubmissions: this.stats.terminalSubmissions,
       terminalWaitMs: this.stats.terminalWaitMs, uncertainInputs: this.stats.uncertainInputs, captures: this.stats.captures,
       dragsWithLocalChange: this.stats.dragsWithLocalChange, unconfirmedDrags: this.stats.unconfirmedDrags,
-      interruptedInputs: this.stats.interruptedInputs });
+      interruptedInputs: this.stats.interruptedInputs,
+      inputTokens: this.reportedUsage.has('inputTokens') ? this.stats.inputTokens : undefined,
+      cachedTokens: this.reportedUsage.has('cachedTokens') ? this.stats.cachedTokens : undefined,
+      outputTokens: this.reportedUsage.has('outputTokens') ? this.stats.outputTokens : undefined });
     if (outcome.kind === 'done') this.ledger.recordMilestone(brief({ done: outcome.answer, proof: outcome.evidence }));
     else this.tell('user', `[That task ended: ${outcome.kind === 'planned' ? 'plan only' : outcome.reason}]`);
     return { ...outcome, metrics: this.status() };
@@ -469,7 +486,7 @@ export class Session {
     }
   }
 
-  private async *reply(world: World, frame: Frame, signal: AbortSignal, lifetime: AbortSignal, uiDiff: string, verifyOnly: boolean, lens?: Lens) {
+  private async *reply(world: World, frame: Frame, signal: AbortSignal, lifetime: AbortSignal, uiDiff: string, lens?: Lens) {
     const others = Array.from(world.views.keys()).filter(name => name !== this.active);
     const size = lens ?? frame;
     const native = this.active === '@cua' && this.computer;
@@ -514,46 +531,13 @@ export class Session {
     const talk = this.ledger.buildMessages(this.words.final ? this.words.text : '', this.corrections, [], view);
     const turn = this.turns;
     const onStream = (reason: StreamEvent) => this.trace('stream', { turn, reason });
-    const request = { instructions: this.rules, cacheKey: this.ledger.id, talk, image: image.data ? image : undefined, onStream };
+    const request = { instructions: this.rules, cacheKey: this.ledger.id, talk, image: image.data ? image : undefined, onStream,
+      onUsage: (usage: TokenUsage) => this.countTokens(usage) };
     const record = this.timing.record(this.turns, Buffer.byteLength(image.data, 'base64'));
     const report = (event: RequestEvent) => {
       if (event === 'request' || event === 'connected' || event === 'headers') this.steerPhase = 'thinking';
       record(event);
     };
-    const fast = verifyOnly && !this.pendingSteers.length && this.model.fastModel?.trim();
-    if (fast && fast !== this.model.model) {
-      // Buffer the entire verdict. No fast-model action, even one following a
-      // seemingly valid done, may enter the executor or the conversation.
-      const beforeCheck = this.corrections.length;
-      const check = { ...request, singleAttempt: true, instructions: this.rules +
-        '\nRead-only completion check. Return only one done with visible proof, or ask if uncertain. Never act.' };
-      const deadline = AbortSignal.any([signal, AbortSignal.timeout(10000)]);
-      let verdict: unknown;
-      try {
-        for await (const raw of think({ ...this.model, model: fast }, check, deadline, event => {
-          if (event === 'request') this.stats.fastModelCalls++;
-          report(event);
-        }, this.socket)) {
-          if (verdict || !raw || typeof raw !== 'object' || !('done' in raw) ||
-              Object.keys(raw).some(key => !['done', 'proof', 'evidenceArea'].includes(key))) { verdict = undefined; break; }
-          const step = parseStep(raw, frame);
-          if (step.kind !== 'done' || !step.answer || !step.proof || missingView(step.answer)) break;
-          verdict = raw;
-        }
-      } catch (error) {
-        signal.throwIfAborted();
-        if (error instanceof SteeredInterruptedError) throw error;
-        verdict = undefined;
-        if (error instanceof RelayError && (error.status === 400 || error.status === 404)) {
-          this.model = { ...this.model, fastModel: undefined };
-        }
-      }
-      signal.throwIfAborted();
-      if (await this.hasPendingSteers()) return;
-      if (verdict) { yield verdict; return; }
-      // A steered verifier saw newer words than the original request. Rebuild it for the main model.
-      if (this.corrections.length !== beforeCheck) return;
-    }
     yield* think(this.model, request, signal, report, this.socket, this.options.execute && world.kind === 'window' && !frame.screen);
   }
 
@@ -734,13 +718,13 @@ export class Session {
     const plan: Input[] = [];
     const see = (settle = false) => this.look(world, signal, settle);
     let uiDiff = '';
-    let pendingVerify = false;
     const independent = world.kind === 'window' && this.options.execute && this.words.final && !this.corrections.length &&
       (!this.talk.length || isSelfContainedRequest(this.words.text));
     // A standing instruction can override an exact action. Learned routes are already keyed by instructions.
     const allowExact = independent && !this.options.instructions.trim();
-    const eligible = (goal: string) => world.views.size === 1 || (goal !== this.words.text &&
-      Array.from(world.views.values()).filter(v => v.primaryDisplay === undefined).length === 1);
+    const isWindowSurface = (surface: Surface) => surface.primaryDisplay === undefined;
+    const singleWindow = Array.from(world.views.values()).filter(isWindowSurface).length === 1;
+    const eligible = (goal: string) => world.views.size === 1 || (goal !== this.words.text && singleWindow);
     const focused = world.views.get(this.active);
     if (independent && focused?.promptVisible && focused.target?.app_name) {
       const name = windowRequest(this.words.text, focused.target.app_name, '');
@@ -779,10 +763,10 @@ export class Session {
     let frame = await this.look(world,signal,false,allowExact && toggleHint(this.words.text));
     // Never replay across windows, on a desktop overview, or after a correction during observation.
     const goal = frame.controls ? windowRequest(this.words.text, frame.controls.app, frame.controls.title) : this.words.text;
-    if (independent && eligible(goal) && !frame.screen && !this.corrections.length) {
+    if (independent && !frame.screen && !this.corrections.length) {
       const start = performance.now();
       const terminal = diagnostics(this.words.text, frame.controls?.app ?? this.active);
-      if (allowExact && !terminal) {
+      if (allowExact && !terminal && eligible(goal)) {
         const intent = localIntent(goal, frame);
         if (intent) {
           const result = await this.direct(world, intent, signal);
@@ -811,7 +795,7 @@ export class Session {
           }
         }
       }
-      if (!terminal && !this.corrections.length && world.views.size === 1) {
+      if (!terminal && !this.corrections.length && singleWindow) {
         this.navigation = await Navigation.start(this.surface(world), frame, this.words.text, this.options.instructions, signal,
           task?.fields?.map(f => f.field));
       }
@@ -838,7 +822,6 @@ export class Session {
       if (this.liveSteerReset || this.pendingSteers.length) resetCompletion(said.length);
       if (this.pendingSteers.length) {
         uiDiff = '';
-        pendingVerify = false;
         inspected.clear();
         recovered = false;
         this.navigation?.cancel(false);
@@ -892,6 +875,7 @@ export class Session {
       const preTurnSaid = said.length;
       const written: string[] = [];
       const steps: Step[] = [];
+      this.turnUsage = {};
       const continuation = remaining.shift();
       let reuse = !continuation && this.turns < maxTurns ? this.navigation?.next() : undefined;
       const local = !!(reuse || continuation);
@@ -962,8 +946,7 @@ export class Session {
         ? this.outdated(world, seen, AbortSignal.any([turn, begun.signal]), signal).then(late => { if (late) stale.abort(); })
         : undefined;
       try {
-        const source = reuse ? [reuse] : continuation ? [{}] : this.reply(world, seen, turn, signal, uiDiff, pendingVerify, lens);
-        pendingVerify = false;
+        const source = reuse ? [reuse] : continuation ? [{}] : this.reply(world, seen, turn, signal, uiDiff, lens);
         uiDiff = '';
         for await (let raw of source) {
           this.steerPhase = 'acting';
@@ -1120,7 +1103,7 @@ export class Session {
           written.push(brief(condition ?? (lens ? action : raw)));
           turn.throwIfAborted();
           if (isGuidance(step)) {
-            if (world.kind === 'window' && !seen.screen && !['say', 'style', 'clear'].includes(step.kind)) throw new StepError('This window has no screen coordinates. Describe the location in words instead.');
+            if (world.pageOnly && !['say', 'note', 'style', 'clear'].includes(step.kind)) throw new StepError('This page has no screen coordinates. Describe the location in words instead.');
             guided = true;
             if (step.kind === 'say') {
               said.push(step.text);
@@ -1296,7 +1279,8 @@ export class Session {
         if (this.liveSteerReset) resetCompletion(preTurnSaid);
         const timing = local ? undefined : this.timing.samples.at(-1);
         this.trace('turn', { turn: this.turns, view: initialView, local, steps: steps.length, inputs: acted, ended,
-          transport: timing?.transport, firstTextMs: timing?.firstTextMs, validStepMs: timing?.validStepMs, ms: Math.round(performance.now() - began) });
+          transport: timing?.transport, firstTextMs: timing?.firstTextMs, validStepMs: timing?.validStepMs, ms: Math.round(performance.now() - began),
+          ...this.turnUsage });
         if (written.length) this.tell('assistant', written.join('\n'));
       }
       if (stale.signal.aborted) {
@@ -1598,7 +1582,6 @@ export class Session {
           if (!this.dispatched && !area) return { kind: 'done', answer: finish.answer, evidence: finish.proof };
           return { kind: 'blocked', reason: 'The view kept changing. Check the result before continuing.' };
         }
-        pendingVerify = acted > 0;
         this.tell('user', '[Check the new image. If it shows the result, write done again with that proof.]');
         continue;
       }

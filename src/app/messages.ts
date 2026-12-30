@@ -1,10 +1,9 @@
-import type { Point } from '../contract.js';
+import type { Point, Rect } from '../contract.js';
 import type { Hold } from '../lease.js';
 import type { Preferences } from '../preferences.js';
 import type { Phase } from '../world.js';
 
 export type Look = { background: string; text: string };
-export type BarMode = 'expanded' | 'compact' | 'pill' | 'hidden';
 export type Mood = Exclude<Phase, 'starting' | 'closing'> | 'idle' | 'preparing' | 'typing' | 'pointing' | 'waiting' | 'taken';
 export type VoiceMode = 'open' | 'ptt';
 export type Microphone =
@@ -17,9 +16,8 @@ export type Microphone =
 
 export type ToBar =
   | { type: 'activity'; name: string; returned?: boolean; ms?: number }
-  | { type: 'hello'; locale: string; shortcut: string; pushToTalk: string; look: Look; microphone: string; welcome: boolean; autoHide: boolean; background: boolean }
+  | { type: 'hello'; locale: string; pushToTalk: string; microphone: string; autoHide: boolean; background: boolean }
   | { type: 'mood'; mood: Mood; busy: boolean; task?: string; from?: string; foreground?: boolean; location?: { screen: string; app?: string } }
-  | { type: 'say'; kind: 'reply' | 'answer' | 'question' | 'problem' | 'notice'; text: string }
   /** Who has the mouse and keyboard, while a task needs the real ones. */
   | { type: 'hold'; hold?: Hold }
   | { type: 'review'; text: string; ms: number }
@@ -27,8 +25,7 @@ export type ToBar =
   | { type: 'words'; text: string; final: boolean }
   | { type: 'mic'; mic: Microphone; open: boolean }
   | { type: 'marks'; count: number }
-  | { type: 'look'; look: Look }
-  | { type: 'shown'; focus: boolean; mode: BarMode; corner: Preferences['corner']; generation: number }
+  | { type: 'shown'; focus: boolean; corner: Preferences['corner']; generation: number }
   | { type: 'hidden'; suspended: boolean }
   | { type: 'reset' }
   | { type: 'toggle-mic' };
@@ -36,7 +33,7 @@ export type ToBar =
 export type FromBar =
   | { type: 'ready' }
   | { type: 'submit'; text: string }
-  | { type: 'stop' } | { type: 'fold' } | { type: 'unfold' } | { type: 'new-chat' } | { type: 'leave' } | { type: 'settings' } | { type: 'clear' }
+  | { type: 'stop' } | { type: 'new-chat' } | { type: 'leave' } | { type: 'settings' } | { type: 'clear' }
   | { type: 'proceed' }
   | { type: 'review'; go: boolean }
   | { type: 'mic'; on: boolean }
@@ -49,18 +46,21 @@ export type FromBar =
   | { type: 'drag'; x: number; y: number }
   | { type: 'dock'; corner?: Preferences['corner'] };
 
+export type ReplyTone = 'note' | 'reply' | 'answer' | 'question' | 'problem' | 'notice';
 /** Overlay geometry is in CSS pixels of the window that shows it. */
 export type Drawn =
   | { kind: 'point'; at: Point; label: string }
   | { kind: 'circle' | 'box' | 'arrow'; from: Point; to: Point; label: string }
   | { kind: 'sketch'; path: Point[]; label: string }
-  | { kind: 'note'; at?: Point; label: string };
+  | { kind: 'note'; at?: Point; label: string; tone?: ReplyTone };
 export type ToOverlay =
-  | { type: 'draw'; id: number; mark: Drawn }
+  | { type: 'draw'; id: number; mark: Drawn; anchor: { top: number; avoid?: Rect } }
   | { type: 'erase'; id?: number }
-  | { type: 'look'; look: Look }
-  | { type: 'agent'; at?: Point };
-export type FromOverlay = { type: 'ready' } | { type: 'erase'; id: number } | { type: 'touch'; on: boolean };
+  | { type: 'count'; count: number; bottom: number }
+  | { type: 'look'; look: Look; locale: string }
+  | { type: 'agent'; at?: Point }
+  | { type: 'release' };
+export type FromOverlay = { type: 'ready' } | { type: 'erase'; id?: number } | { type: 'touch'; on: boolean } | { type: 'copy'; text: string };
 
 export type SettingsState = Omit<Preferences, 'model' | 'welcomed' | 'hidden'> & {
   locale: string; version: string;

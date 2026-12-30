@@ -1,16 +1,19 @@
 import { efforts } from '../effort.js';
-import type { Preferences } from '../preferences.js';
+import { historyBudgetNames, historyBudgets } from '../history.js';
+import type { ContextBudget, Preferences } from '../preferences.js';
 import { find } from './bridge.js';
 import type { SettingsState, ToMain } from './messages.js';
 
 const zh = {
   settings: '設定', general: '一般', memory: '操作記憶', autoSave: '變更會自動儲存', connection: '模型連線',
   empty: '還沒有記住的路徑', emptyHint: '在同一個背景視窗切換分頁或選取樹狀項目，確認成功後才能記住。一般點擊、繪圖和終端指令不會記錄。',
-  offHint: '開啟後才會學習和重用路徑與操作方式。關閉後保留既有記錄。', uses: '路徑重用次數', paths: '已記住的路徑',
+  offHint: '開啟後才會學習和重用路徑與操作方式。關閉後保留既有記錄。', uses: '路徑重用次數', paths: '已記住的路徑', savedMethods: '已記住的操作方式',
   model: '模型', modelName: '模型名稱', baseUrl: 'API 網址', key: 'API 金鑰', keySaved: '已加密儲存。留空表示不變更。', keyInherit: '留空則使用 Windows 環境變數。金鑰只會加密存在這台電腦。',
   inherited: '環境變數提供的預設值：{name}（{host}）', none: '尚未設定模型。', save: '儲存', forget: '移除金鑰', test: '儲存並測試連線', testing: '測試中…', works: '連線正常，回應 {detail}',
-  fastModel: '快速驗證模型', sameModel: '沿用主模型', fastId: '快速驗證模型 ID',
-  fastHint: '可選填同一個 API 服務的輕量模型，用於動作後的完成複檢，降低等待時間與費用。留空則全程使用主模型。',
+  contextBudget: '上下文壓縮門檻', single: '單次獨立（每次不沿用舊對話）', compact: '精簡（{kb} KB / {messages} 則）', standard: '標準（{kb} KB / {messages} 則）', extended: '長記憶（{kb} KB / {messages} 則）',
+  contextNote: '對話超過門檻時，較早的內容會在這台電腦上整理成摘要。門檻越高，記得的細節越多，每次送出的內容也越多。',
+  cacheRetention: '快取保留', extended24h: '長效 24 小時',
+  cacheNote: '長效會送出 prompt_cache_retention = "24h"，讓服務保留重複內容較久。透過 HTTP 連線時，服務若拒絕會自動略過。',
   transport: '傳輸方式', auto: '自動偵測 WebSocket', http: '僅 HTTP', websocket: '優先 WebSocket',
   apiHint: '預設使用 Responses。若使用 Chat Completions，網址請以 /chat/completions 結尾。',
   chatHint: '這個網址使用 Chat Completions，透過 HTTP 串流回覆。',
@@ -36,11 +39,13 @@ const zh = {
 const en: typeof zh = {
   settings: 'Settings', general: 'General', memory: 'Memory', autoSave: 'Changes save automatically', connection: 'Model connection',
   empty: 'No saved routes yet', emptyHint: 'SkyPilot learns verified tab or tree selections in a single background window. It never records ordinary clicks, drawings or terminal commands.',
-  offHint: 'Turn this on to learn and reuse routes and methods. Turning it off keeps existing records.', uses: 'Route reuses', paths: 'Saved routes',
+  offHint: 'Turn this on to learn and reuse routes and methods. Turning it off keeps existing records.', uses: 'Route reuses', paths: 'Saved routes', savedMethods: 'Saved methods',
   model: 'Model', modelName: 'Model name', baseUrl: 'API address', key: 'API key', keySaved: 'Stored encrypted. Leave empty to keep it.', keyInherit: 'Leave empty to use the Windows environment variables. The key is only stored encrypted on this computer.',
   inherited: 'Environment defaults: {name} ({host})', none: 'No model is set up yet.', save: 'Save', forget: 'Remove key', test: 'Save and test', testing: 'Testing…', works: 'Connected in {detail}',
-  fastModel: 'Fast verification model', sameModel: 'Same as main model', fastId: 'Fast verification model ID',
-  fastHint: 'Optional lighter model from the same API service for post-action completion checks. Leave empty to use the main model for everything.',
+  contextBudget: 'Context compaction threshold', single: 'Single task (no cross-task memory)', compact: 'Compact ({kb} KB / {messages} messages)', standard: 'Standard ({kb} KB / {messages} messages)', extended: 'Extended ({kb} KB / {messages} messages)',
+  contextNote: 'Past this threshold, older turns are summarized on this computer. A higher threshold keeps more detail but sends more with each request.',
+  cacheRetention: 'Prompt cache retention', extended24h: 'Extended 24h',
+  cacheNote: 'Extended sends prompt_cache_retention = "24h" so the service keeps repeated content longer. Over HTTP it is dropped automatically if the service rejects it.',
   transport: 'Transport', auto: 'Detect WebSocket', http: 'HTTP only', websocket: 'Prefer WebSocket',
   apiHint: 'Defaults to Responses. For Chat Completions, enter the full address ending in /chat/completions.',
   chatHint: 'This address uses Chat Completions with HTTP streaming.',
@@ -164,8 +169,25 @@ function modelSection() {
   const speed = speedSettings(isChat);
   const transport = choices<Preferences['transport']>(t.transport, 'transport',
     [['auto', t.auto], ['http', t.http], ['websocket', t.websocket]], state.transport, value => void save({ transport: value }));
+  const budgets: [ContextBudget, string][] = [
+    ['single', t.single],
+    ...historyBudgetNames.map((name): [ContextBudget, string] => [name, fill(t[name], {
+      kb: String(historyBudgets[name].maxBytes / 1024),
+      messages: String(historyBudgets[name].maxMessages),
+    })]),
+  ];
+  const budget = el('select', { id: 'context-budget', name: 'contextBudget', 'aria-describedby': 'context-budget-note' },
+    ...budgets.map(([value, label]) => el('option', { value }, label)));
+  budget.value = state.contextBudget;
+  budget.addEventListener('change', () => void save({ contextBudget: budgets[budget.selectedIndex]![0] }));
+  const contextField = field(t.contextBudget, budget);
+  contextField.append(el('small', { id: 'context-budget-note' }, t.contextNote));
+  const retention = choices<Preferences['cacheRetention']>(t.cacheRetention, 'cacheRetention',
+    [['default', t.default], ['24h', t.extended24h]], state.cacheRetention, value => void save({ cacheRetention: value }));
+  retention.setAttribute('aria-describedby', 'cache-retention-note');
+  const cacheField = el('div', { class: 'field' }, retention, el('small', { id: 'cache-retention-note' }, t.cacheNote));
   const updateProtocol = () => {
-    transport.hidden = isChat();
+    transport.hidden = cacheField.hidden = isChat();
     address.querySelector('small')!.textContent = isChat() ? t.chatHint : t.apiHint;
     speed.update();
   };
@@ -192,45 +214,10 @@ function modelSection() {
   const status = el('small', { id: 'models-status', role: 'status' });
   const reload = el('button', { type: 'button', class: 'act', click: () => void load() }, t.reload);
   const modelName = () => customField.hidden ? picker.value : custom.value.trim();
-  const fast = el('select', { id: 'fast-model', name: 'fastModel' });
-  const fastManual = el('option', { value: '' }, t.manual);
-  const fastInput = el('input', { id: 'fast-model-id', name: 'fastModelId', maxlength: '180', spellcheck: 'false', autocomplete: 'off' });
-  const fastField = field(t.fastId, fastInput);
-  fastField.hidden = true;
-  let fastModel = state.fastModel.trim();
-  let available: string[] = [];
-  const populateFast = () => {
-    const ids = new Set(available);
-    if (fastModel) ids.add(fastModel);
-    fast.replaceChildren(el('option', { value: '' }, t.sameModel), ...Array.from(ids, value => el('option', { value }, value)), fastManual);
-    if (fastField.hidden) fast.value = fastModel;
-    else fastManual.selected = true;
-  };
-  fast.addEventListener('change', () => {
-    fastField.hidden = !fastManual.selected;
-    if (fastManual.selected) {
-      fastInput.value = fastModel;
-      fastInput.focus();
-      return;
-    }
-    fastModel = fast.value;
-    void save({ fastModel });
-  });
-  fastInput.addEventListener('keydown', event => {
-    if (event.key === 'Enter' && !event.isComposing) fastInput.blur();
-  });
-  fastInput.addEventListener('change', () => {
-    fastModel = fastInput.value.trim();
-    fastField.hidden = true;
-    populateFast();
-    void save({ fastModel });
-  });
   const populate = (ids: string[], name: string, editing: boolean) => {
     const inherited = !state.model.hasKey && !key.value && state.model.inherited?.name;
     picker.replaceChildren();
     if (inherited) picker.append(el('option', { value: '' }, fill(t.useDefault, { name: inherited })));
-    available = ids.slice();
-    populateFast();
     if (name && !ids.includes(name)) ids.unshift(name);
     for (const id of ids) picker.append(el('option', { value: id }, id));
     picker.append(manual);
@@ -302,7 +289,7 @@ function modelSection() {
   const connection = group(source, models, customField, address, credentials,
     el('div', { class: 'actions' }, el('button', { class: 'act main', type: 'button', click: () => void store() }, t.save), test, remove), result);
   connection.addEventListener('input', () => { result.textContent = ''; });
-  speed.element.append(transport, field(t.fastModel, fast, t.fastHint), fastField);
+  speed.element.append(transport, contextField, cacheField);
   return section('model', connection, speed.element);
 }
 
@@ -364,7 +351,8 @@ function memoryField() {
   const rows = el('div', { class: 'routes' });
   const count = el('strong', {}, '–');
   const uses = el('strong', {}, '–');
-  const stats = el('div', { class: 'stats' }, el('div', {}, count, t.paths), el('div', {}, uses, t.uses));
+  const saved = el('strong', {}, '–');
+  const stats = el('div', { class: 'stats' }, el('div', {}, count, t.paths), el('div', {}, uses, t.uses), el('div', {}, saved, t.savedMethods));
   const empty = el('div', { class: 'empty', hidden: true }, el('h2', {}, t.empty), el('small', {}, t.emptyHint));
   const note = el('small');
   const details = el('details', { hidden: true }, summary, rows);
@@ -386,7 +374,8 @@ function memoryField() {
     note.textContent = memory.enabled ? t.learnHint : t.offHint;
     count.textContent = String(memory.routes.length);
     uses.textContent = String(memory.routes.reduce((sum, route) => sum + route.uses, 0));
-    empty.hidden = memory.routes.length > 0;
+    saved.textContent = String(memory.methods.length);
+    empty.hidden = memory.routes.length > 0 || memory.methods.length > 0;
     details.hidden = !memory.routes.length;
     summary.textContent = fill(t.routes, { count: String(memory.routes.length) });
     rows.replaceChildren(...memory.routes.map(route => {
