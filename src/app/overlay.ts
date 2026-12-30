@@ -7,7 +7,7 @@ const layer = find('marks', HTMLElement);
 const agent = find('agent', HTMLElement);
 const svg = 'http://www.w3.org/2000/svg';
 let text = texts(navigator.language);
-type Corner = NonNullable<Extract<ToOverlay, { type: 'draw' }>['anchor']>['corner'];
+type Anchor = NonNullable<Extract<ToOverlay, { type: 'draw' }>['anchor']>;
 
 function node(name: string, attributes: Record<string, string | number>) {
   const element = document.createElementNS(svg, name);
@@ -97,10 +97,10 @@ const spot = (label: HTMLElement): Box => {
 };
 
 /** Notes must not cover each other: go below what is in the way, or above it near the bottom of the screen. */
-function placeNote(element: HTMLElement, label: HTMLElement, at: Point | undefined, corner: Corner) {
+function placeNote(element: HTMLElement, label: HTMLElement, at: Point | undefined, anchor: Anchor) {
   const { offsetWidth: width, offsetHeight: height } = label;
-  const left = clamp(at ? at[0] : corner === 'left' ? 20 : corner === 'right' ? innerWidth - width - 20 : (innerWidth - width) / 2, innerWidth - width);
-  const start = clamp(at ? at[1] : 70, innerHeight - height);
+  const left = clamp(at ? at[0] : anchor.corner === 'left' ? 20 : anchor.corner === 'right' ? innerWidth - width - 20 : (innerWidth - width) / 2, innerWidth - width);
+  const start = clamp(at ? at[1] : anchor.top, innerHeight - height);
   const others = [...layer.querySelectorAll<HTMLElement>('.mark:not(.gone) .label')].filter(other => other !== label).map(spot)
     .filter(other => left < other.x + other.width && left + width > other.x);
   const blocked = (top: number) => others.find(other => top < other.y + other.height && top + height > other.y);
@@ -170,7 +170,7 @@ function card(id: number, mark: Drawn) {
   return label;
 }
 
-function draw(id: number, mark: Drawn, corner: Corner) {
+function draw(id: number, mark: Drawn, anchor: Anchor) {
   const { box, path } = shape(mark);
   const element = document.createElement('div');
   element.className = 'mark';
@@ -193,7 +193,7 @@ function draw(id: number, mark: Drawn, corner: Corner) {
     element.append(label);
     const body = label.firstElementChild!;
     label.classList.toggle('scrolls', body.scrollHeight > body.clientHeight);
-    if (mark.kind === 'note') placeNote(element, label, mark.at, corner);
+    if (mark.kind === 'note') placeNote(element, label, mark.at, anchor);
     else placeLabel(label, box, mark.kind);
     find('announcer', HTMLElement).textContent = mark.label;
     return;
@@ -248,7 +248,7 @@ addEventListener('blur', () => { dragging = false; });
 let resting: ReturnType<typeof setTimeout> | undefined;
 sky.on((message: ToOverlay) => {
   switch (message.type) {
-    case 'draw': return draw(message.id, message.mark, message.anchor?.corner ?? 'center');
+    case 'draw': return draw(message.id, message.mark, message.anchor ?? { corner: 'center', top: 68 });
     case 'erase': return erase(message.id);
     case 'look':
       text = texts(message.locale);

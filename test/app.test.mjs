@@ -600,7 +600,7 @@ test('a request typed in the bar learns a route, and the next one reuses it', op
 });
 
 test('context and cache choices are saved, apply to the next request, and single mode isolates each one', options, async () => {
-  await withApp((res, n) => stream(res, [{ done: '回答' + n, proof: 'seen' }]), async ({ env, dir, requests, bar, evaluate, capture, cards }) => {
+  await withPanel(async () => withApp((res, n) => stream(res, [{ done: '回答' + n, proof: 'seen' }]), async ({ env, dir, requests, bar, evaluate, capture, cards }) => {
     const settings = async expression => (await evaluate('settings', expression))[0];
     const saved = (key, value) => until(async () => JSON.parse(await readFile(join(dir, 'settings.json'), 'utf8'))[key] === value, 'saved ' + key);
     const open = async () => {
@@ -620,20 +620,20 @@ test('context and cache choices are saved, apply to the next request, and single
     await open();
     assert.equal(await settings("document.querySelector('#context-budget').value"), 'standard');
     assert.equal(await settings("document.querySelector('[name=cacheRetention]:checked').value"), 'default');
-    const first = await type('第一個問題');
+    const first = await type('在 SkyPilotFixture 看第一個問題');
     assert.equal(first.prompt_cache_retention, undefined);
     await settings("document.querySelector('[name=cacheRetention][value=\"24h\"]').click()");
     await saved('cacheRetention', '24h');
     await choose('compact');
     await saved('contextBudget', 'compact');
-    const second = await type('第二個問題');
+    const second = await type('在 SkyPilotFixture 看第二個問題');
     assert.equal(second.prompt_cache_retention, '24h');
     assert.equal(second.prompt_cache_key, first.prompt_cache_key);
     assert.match(JSON.stringify(second.input), /第一個問題/);
     await choose('single');
     await saved('contextBudget', 'single');
-    const third = await type('第三個問題');
-    const fourth = await type('第四個問題');
+    const third = await type('在 SkyPilotFixture 看第三個問題');
+    const fourth = await type('在 SkyPilotFixture 看第四個問題');
     assert.doesNotMatch(JSON.stringify(third.input), /第一個問題|第二個問題|回答/);
     assert.doesNotMatch(JSON.stringify(fourth.input), /第三個問題|回答/);
     assert.equal(new Set([second, third, fourth].map(r => r.prompt_cache_key)).size, 3);
@@ -645,7 +645,7 @@ test('context and cache choices are saved, apply to the next request, and single
     await open();
     assert.equal(await settings("document.querySelector('#context-budget').value"), 'single');
     assert.equal(await settings("document.querySelector('[name=cacheRetention]:checked').value"), '24h');
-  });
+  }));
 });
 
 const modelPng = request => Buffer.from(request.input.at(-1).content[1].image_url.split(',')[1],'base64');
@@ -794,7 +794,8 @@ test('a screen overview identifies the original window so the agent can select i
 });
 
 test('an agent question is answered with marks at the right place on the visible screen', options, async () => {
-  await withApp((res, _n, data) => {
+  await withApp((res, n, data) => {
+    if (n > 1) return stream(res, [{ done: '已標出位置。' }]);
     const [, width, height] = /(\d+)×(\d+)/.exec(told(data)).map(Number);
     stream(res, [{ circle: [width / 2 - 50, height / 2 - 20, width / 2 + 50, height / 2 + 20], label: '在這裡' }, { note: '第二個標記', at: [width / 2 - 300, height / 2 + 200] }, { say: '按這個開關。' }, { done: '已標出位置。' }]);
   }, async ({ env, requests, evaluate, bar, cards }) => {
@@ -826,7 +827,7 @@ test('agent notes stay side by side after standby, copy, close one by one, and g
   await withApp(async (res, n, data) => {
     if (n > 1) {
       await next.promise;
-      return stream(res, [{ done: '第二個回答' }]);
+      return stream(res, [{ say: '先記下重點。' }, { done: '第二個回答' }]);
     }
     const [, width, height] = /(\d+)×(\d+)/.exec(told(data)).map(Number);
     await stream(res, [
@@ -872,7 +873,7 @@ test('agent notes stay side by side after standby, copy, close one by one, and g
     await until(async () => !(await cards()).length, 'the next request to clear the screen', 3000);
     assert.equal(await bar('document.getElementById("card").dataset.busy'), 'true', 'Replies go before the model answers.');
     next.resolve();
-    await until(async () => (await cards()).join() === '第二個回答', 'only the new answer');
+    await until(async () => (await cards()).join() === '先記下重點。,第二個回答', 'both say and the final answer');
   }, { settings: { welcomed: true } });
 });
 

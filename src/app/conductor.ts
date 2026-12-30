@@ -250,8 +250,7 @@ export class Conductor {
       show: (step, frame) => {
         if (conversation !== this.conversation) return;
         if (step.kind === 'say') {
-          this.reply(step.text, 'reply');
-          this.notedOnScreen = true;
+          overlay.reply(step.text, 'reply', frame.screen ?? this.windowArea(frame) ?? bar.display, bar.corner);
         } else if (step.kind === 'clear') {
           overlay.erase();
           this.notedOnScreen = false;

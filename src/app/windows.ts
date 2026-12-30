@@ -211,14 +211,17 @@ export class Overlay {
   }
 
   /** Words without a place of their own, below the bar on the screen the user looks at. */
-  reply(text: string, tone: ReplyTone = 'answer', display = screen.getDisplayNearestPoint(screen.getCursorScreenPoint()), corner: Preferences['corner'] = 'center') {
+  reply(text: string, tone: ReplyTone = 'answer', where?: Display | Rect, corner: Preferences['corner'] = 'center') {
+    const display = !where ? screen.getDisplayNearestPoint(screen.getCursorScreenPoint())
+      : 'bounds' in where ? where : displayOf(where);
     this.put(display, { kind: 'note', label: text, tone }, corner);
   }
 
   private put(display: Display, mark: Drawn, corner: Preferences['corner']) {
     const id = this.next++;
     this.marks.set(id, display.id);
-    this.send(this.sheet(display), { type: 'draw', id, mark, anchor: { corner } });
+    const top = display.workArea.y - display.bounds.y + 68;
+    this.send(this.sheet(display), { type: 'draw', id, mark, anchor: { corner, top } });
     this.watch();
   }
 

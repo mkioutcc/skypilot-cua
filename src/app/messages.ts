@@ -57,7 +57,7 @@ export type Drawn =
   | { kind: 'note'; at?: Point; label: string; tone?: ReplyTone };
 export type ToOverlay =
   /** A note without a place goes below the bar, on the side the bar is docked to. */
-  | { type: 'draw'; id: number; mark: Drawn; anchor?: { corner: Preferences['corner'] } }
+  | { type: 'draw'; id: number; mark: Drawn; anchor?: { corner: Preferences['corner']; top: number } }
   | { type: 'erase'; id?: number }
   | { type: 'look'; look: Look; locale: string }
   | { type: 'agent'; at?: Point };
