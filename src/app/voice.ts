@@ -5,7 +5,7 @@ import type { Microphone, VoiceMode } from './messages.js';
 import type { SpeechBackend, SpeechEvents } from './speech.js';
 
 export type SpeechConfig = { engine: LocalSpeechEngine } | { engine: 'cloud'; connect: () => Promise<CloudProvider> };
-const decodeMs = { light: 2500, accurate: 10000, cloud: 12000 };
+const decodeMs = { light: 5000, accurate: 25000, cloud: 15000 };
 
 type Events = { state: (mic: Microphone) => void; words: (text: string, final: boolean, mode: VoiceMode) => void };
 

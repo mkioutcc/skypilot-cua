@@ -202,7 +202,7 @@ test('a timed-out decode cannot submit words or close a later capture', async t 
   voice.endPtt();
   voice.flushedAudio(2);
   voice.startPtt();
-  t.mock.timers.tick(2501);
+  t.mock.timers.tick(5001);
   receive({ type: 'words', text: 'late open', final: true, mode: 'open', id: 1 });
   receive({ type: 'words', text: 'late PTT', final: true, mode: 'ptt', id: 2 });
   receive({ type: 'flushed', id: 2 });
@@ -426,7 +426,7 @@ test('switching engines retires the old capture and reports cloud failures witho
   t.mock.timers.enable({ apis: ['setTimeout'] });
   voice.endPtt();
   voice.flushedAudio(3);
-  t.mock.timers.tick(9999);
+  t.mock.timers.tick(24999);
   assert.equal(voice.listening, true);
   t.mock.timers.tick(1);
   assert.equal(voice.listening, false);
