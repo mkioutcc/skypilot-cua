@@ -110,7 +110,7 @@ export async function doctorModel(options: ModelOptions, desktop: boolean) {
 /** The full path is an explicit protocol choice. Never probe another destination with a saved key. */
 export const chatEndpoint = (url: string) => url.endsWith('/chat/completions');
 
-export function modelUrl(baseUrl: string) {
+export function apiEndpoint(baseUrl: string) {
   if (!URL.canParse(baseUrl)) throw new AgentError('Invalid baseUrl.');
   const endpoint = new URL(baseUrl);
   const local = ['127.0.0.1', '[::1]', 'localhost'].includes(endpoint.hostname);
@@ -119,6 +119,11 @@ export function modelUrl(baseUrl: string) {
     throw new AgentError('Use HTTPS or loopback HTTP without credentials, query or fragment.');
   }
   endpoint.pathname = endpoint.pathname.replace(/\/+$/, '');
+  return endpoint;
+}
+
+export function modelUrl(baseUrl: string) {
+  const endpoint = apiEndpoint(baseUrl);
   if (!chatEndpoint(endpoint.pathname) && !endpoint.pathname.endsWith('/responses')) {
     endpoint.pathname = endpoint.pathname.replace(/\/$/, '') + '/responses';
   }

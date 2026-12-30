@@ -1,15 +1,16 @@
-import { utilityProcess, type UtilityProcess } from 'electron';
-import { fileURLToPath } from 'node:url';
-import type { FromListener, ToListener } from './listen.js';
+import type { LocalSpeechEngine } from '../preferences.js';
+import { CloudSpeechBackend, type CloudProvider } from './cloud-speech.js';
+import { LocalSpeechBackend } from './local-speech.js';
 import type { Microphone, VoiceMode } from './messages.js';
-import { fetchSpeech, speechPaths, speechReady } from './speech-model.js';
+import type { SpeechBackend, SpeechEvents } from './speech.js';
+
+export type SpeechConfig = { engine: LocalSpeechEngine } | { engine: 'cloud'; connect: () => Promise<CloudProvider> };
+const decodeMs = { light: 2500, accurate: 10000, cloud: 12000 };
 
 type Events = { state: (mic: Microphone) => void; words: (text: string, final: boolean, mode: VoiceMode) => void };
 
-/** Turns microphone sound into words on this computer. */
 export class Voice {
-  private process?: UtilityProcess;
-  private loading?: AbortController;
+  private backend?: SpeechBackend;
   private ready = false;
   private rest?: NodeJS.Timeout;
   private mode: 'off' | VoiceMode = 'off';
@@ -22,7 +23,21 @@ export class Voice {
     audioTimer?: NodeJS.Timeout; decodeTimer?: NodeJS.Timeout; receivedFinal: boolean;
   }>();
 
-  constructor(private readonly traditional: boolean, private readonly events: Events) {}
+  constructor(
+    private readonly traditional: boolean,
+    private readonly events: Events,
+    private config: SpeechConfig = { engine: 'light' },
+    private readonly hotwords?: () => string[],
+  ) {}
+
+  configure(config: SpeechConfig) {
+    if (this.config.engine === config.engine && (config.engine !== 'cloud' ||
+        (this.config.engine === 'cloud' && this.config.connect === config.connect))) return;
+    const active = this.listening;
+    this.close();
+    this.config = config;
+    if (active) this.events.state({ state: 'off' });
+  }
 
   get listening() {
     return this.mode !== 'off';
@@ -32,14 +47,15 @@ export class Voice {
     return this.mode === 'open' || this.returnToOpen;
   }
 
-  private post(message: ToListener) {
-    this.process?.postMessage(message);
-  }
-
   cancelPtt() {
     if (this.mode !== 'ptt') return false;
     // A pending press may not have an id yet. Keep cancelling until a new press starts.
     this.cancelledThrough = Infinity;
+    if (this.activeId) this.backend?.discard?.(this.activeId);
+    for (const id of this.flushing.keys()) {
+      this.backend?.discard?.(id);
+      if (this.config.engine === 'cloud') queueMicrotask(() => this.finishFlush(id));
+    }
     return true;
   }
 
@@ -50,15 +66,17 @@ export class Voice {
 
   // An empty final cancels only an unfinished open-mic request, including its start timer.
   private interruptOpen() {
-    if (this.mode === 'open' && this.activeId) this.events.words('', true, 'open');
+    if (this.mode !== 'open' || !this.activeId) return;
+    this.backend?.discard?.(this.activeId);
+    this.events.words('', true, 'open');
   }
 
   stop() {
     this.returnToOpen = false;
+    if (this.cancelPtt()) return;
     if (this.mode !== 'open') return;
-    this.interruptOpen();
-    this.loading?.abort();
-    this.loading = undefined;
+    if (!this.ready) this.close();
+    else this.interruptOpen();
     this.idle();
   }
 
@@ -89,8 +107,13 @@ export class Voice {
     clearTimeout(entry.audioTimer);
     entry.audioTimer = undefined;
     if (this.audioTargetId === id) this.audioTargetId = 0;
-    this.post({ type: 'flush', id });
-    entry.decodeTimer = setTimeout(() => this.finishFlush(id), 1500);
+    entry.decodeTimer = setTimeout(() => {
+      if (this.config.engine === 'cloud' && id === this.nextId && id > this.cancelledThrough) return this.fail('cloud');
+      this.backend?.discard?.(id);
+      this.finishFlush(id);
+    }, decodeMs[this.config.engine]);
+    if (id <= this.cancelledThrough && this.config.engine === 'cloud') queueMicrotask(() => this.finishFlush(id));
+    else this.backend?.flush(id);
   }
 
   private finishFlush(id: number) {
@@ -117,67 +140,53 @@ export class Voice {
     if (this.ready) {
       const id = ++this.nextId;
       this.activeId = this.audioTargetId = id;
-      this.post({ type: 'mode', mode, id });
-      this.events.state({ state: 'on', mode, id });
+      this.backend?.setMode(mode, id, this.config.engine === 'light' ? undefined : this.hotwords?.());
+      if (this.activeId === id) this.events.state({ state: 'on', mode, id });
     } else {
       this.events.state({ state: 'starting', mode });
-      if (!this.loading && !this.process) void this.load();
+      if (!this.backend) this.load();
     }
   }
 
-  private async load() {
-    this.loading = new AbortController();
-    const { signal } = this.loading;
-    try {
-      if (!await speechReady('light') && !signal.aborted) {
-        let shown = -1;
-        await fetchSpeech('light', share => {
-          const percent = Math.floor(share * 100);
-          if (percent !== shown && !signal.aborted && this.mode !== 'off') {
-            this.events.state({ state: 'downloading', mode: this.mode, share: (shown = percent) / 100 });
-          }
-        }, signal);
-      }
-    } catch {
-      if (!signal.aborted) this.fail('download');
-      return;
-    }
-    if (signal.aborted) return;
-    this.loading = undefined;
-    let child: UtilityProcess;
-    try {
-      child = utilityProcess.fork(fileURLToPath(new URL('listen.js', import.meta.url)), [], { serviceName: 'SkyPilot speech' });
-    } catch {
-      return this.fail('engine');
-    }
-    this.process = child;
-    child.on('exit', () => {
-      if (this.process === child) this.fail('engine');
-    });
-    child.on('message', (message: FromListener) => {
-      if (this.process !== child) return;
-      if (message.type === 'failed') return this.fail('engine');
-      if (message.type === 'ready') {
+  private load() {
+    let shown = -1;
+    const events: SpeechEvents = {
+      progress: share => {
+        const percent = Math.floor(share * 100);
+        if (this.backend === backend && percent !== shown && this.mode !== 'off') {
+          shown = percent;
+          this.events.state({ state: 'downloading', mode: this.mode, share: percent / 100 });
+        }
+      },
+      ready: () => {
+        if (this.backend !== backend) return;
         this.ready = true;
         if (this.mode === 'off') this.idle();
         else this.activate(this.mode);
-      } else if (message.type === 'flushed') this.finishFlush(message.id);
-      else {
-        if (message.mode === 'ptt' && message.final) {
-          const entry = this.flushing.get(message.id);
-          if (!entry || entry.receivedFinal) return;
-          entry.receivedFinal = true;
-        } else if (message.id !== this.activeId) return;
-        if (message.mode === 'ptt' && message.id <= this.cancelledThrough) return;
-        this.events.words(message.text, message.final, message.mode);
-      }
-    });
-    const { folder, vadPath } = speechPaths('light');
-    this.post({ type: 'load', engine: 'light', folder, vadPath, traditional: this.traditional });
+      },
+      failed: reason => { if (this.backend === backend) this.fail(reason); },
+      flushed: id => { if (this.backend === backend) this.finishFlush(id); },
+      words: (text, final, mode, id) => {
+        if (this.backend !== backend) return;
+        if (mode === 'ptt') {
+          if (id <= this.cancelledThrough) return;
+          const entry = this.flushing.get(id);
+          if (final) {
+            if (!entry || entry.receivedFinal) return;
+            entry.receivedFinal = true;
+          } else if (id !== this.activeId && (!entry || id !== this.nextId)) return;
+        } else if (id !== this.activeId) return;
+        this.events.words(text, final, mode);
+      },
+    };
+    const backend = this.backend = this.config.engine === 'cloud'
+      ? new CloudSpeechBackend(this.config.connect, this.traditional, events)
+      : new LocalSpeechBackend(this.config.engine, this.traditional, events);
+    backend.start();
   }
 
   hear(samples: Float32Array, id: number) {
-    if (this.ready && id && id === this.audioTargetId) this.post({ type: 'audio', samples, id });
+    if (this.ready && id && id === this.audioTargetId) this.backend?.hear(samples, id);
   }
 
   fail(reason: Extract<Microphone, { state: 'failed' }>['reason']) {
@@ -192,13 +201,12 @@ export class Voice {
     this.events.state({ state: 'off' });
     clearTimeout(this.rest);
     // Keep the decoder warm for the next press, but never cancel a pending download.
-    if (this.process) this.rest = setTimeout(() => this.close(), 60000);
+    if (this.ready) this.rest = setTimeout(() => this.close(), 60000);
   }
 
   close() {
     this.interruptOpen();
-    this.loading?.abort();
-    this.loading = undefined;
+    if (this.mode === 'ptt' && this.nextId > this.cancelledThrough) this.events.words('', true, 'ptt');
     clearTimeout(this.rest);
     for (const entry of this.flushing.values()) {
       clearTimeout(entry.audioTimer);
@@ -208,8 +216,8 @@ export class Voice {
     this.activeId = this.audioTargetId = 0;
     this.mode = 'off';
     this.ready = this.returnToOpen = false;
-    const child = this.process;
-    this.process = undefined;
-    child?.kill();
+    const backend = this.backend;
+    this.backend = undefined;
+    backend?.close();
   }
 }
