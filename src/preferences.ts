@@ -14,6 +14,8 @@ export const contextBudgets = ['single', ...historyBudgetNames] as const;
 export type ContextBudget = (typeof contextBudgets)[number];
 export const cacheRetentions = ['default', '24h'] as const;
 export type CacheRetention = (typeof cacheRetentions)[number];
+export type LocalSpeechEngine = 'light' | 'accurate';
+export type SpeechEngine = LocalSpeechEngine | 'cloud';
 
 const color = z.string().regex(/^#[0-9a-f]{6}$/i);
 const schema = z.object({
@@ -28,6 +30,12 @@ const schema = z.object({
   pushToTalk: z.string().max(60).catch('F8'),
   corner: z.enum(['left', 'center', 'right']).catch('center'),
   note: z.object({ background: color, text: color }).catch({ background: '#17181c', text: '#ffffff' }),
+  speech: z.object({
+    engine: z.enum(['light', 'accurate', 'cloud']).catch('light'),
+    cloudModel: z.string().max(180).catch(''),
+    cloudBaseUrl: z.string().max(500).catch(''),
+    cloudKey: z.string().max(8000).catch(''),
+  }).catch({ engine: 'light', cloudModel: '', cloudBaseUrl: '', cloudKey: '' }),
   microphone: z.string().max(400).catch(''),
   startWithWindows: z.boolean().catch(false),
   welcomed: z.boolean().catch(false),

@@ -1,5 +1,6 @@
 import { app, BrowserWindow, clipboard, globalShortcut, ipcMain, Menu, nativeImage, powerMonitor, safeStorage, screen, session, shell, Tray } from 'electron';
 import { appendFileSync, mkdirSync } from 'node:fs';
+import { totalmem } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
@@ -16,6 +17,7 @@ import { Conductor } from './conductor.js';
 import { page } from './eye.js';
 import type { FromBar, FromOverlay, Reply, ReplyTone, SettingsState, ToMain } from './messages.js';
 import { parseAccelerator, type KeySpec } from './shortcut.js';
+import { speechReady } from './speech-model.js';
 import { fill, texts } from './text.js';
 import { Voice } from './voice.js';
 import { Bar, Overlay } from './windows.js';
@@ -188,10 +190,13 @@ async function begin(background: boolean) {
   };
 
   const state = async (): Promise<SettingsState> => {
-    const { model: own, welcomed: _welcomed, hidden: _hidden, ...rest } = preferences;
+    const { model: own, speech: { cloudKey, ...speech }, welcomed: _welcomed, hidden: _hidden, ...rest } = preferences;
     const inherited = await loadProvider({}).then(m => ({ name: m.model ?? '', host: new URL(m.url).host,
       effort: m.effort, chat:chatEndpoint(m.url) }), () => undefined);
-    return { ...rest, locale, version, model: { name: own.name, baseUrl: own.baseUrl, hasKey: Boolean(own.key), inherited } };
+    const [light, accurate] = await Promise.all([speechReady('light'), speechReady('accurate')]);
+    return { ...rest, locale, version, totalMemoryGb: Math.round(totalmem() / 1073741824),
+      speech: { ...speech, hasCloudKey: Boolean(cloudKey), downloaded: { light, accurate } },
+      model: { name: own.name, baseUrl: own.baseUrl, hasKey: Boolean(own.key), inherited } };
   };
 
   const answer = async (message: ToMain): Promise<Reply> => {
@@ -203,6 +208,9 @@ async function begin(background: boolean) {
       }
       case 'load': return { ok: true, state: await state() };
       case 'save': {
+        if ('model' in message.values || 'speech' in message.values || 'hidden' in message.values || 'welcomed' in message.values) {
+          return { ok: false, detail: 'Not allowed.' };
+        }
         const before = preferences;
         const next = { ...before, ...message.values };
         if (next.shortcut !== before.shortcut || next.pushToTalk !== before.pushToTalk) {

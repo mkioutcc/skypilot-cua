@@ -1553,14 +1553,18 @@ test('a reused microphone keeps each press and tail free of the previous speech 
   }, { settings: { hidden: true } });
 });
 
-const speech = process.env.SKYPILOT_TEST_SPEECH ?? join(homedir(), '.skypilot', 'speech', 'paraformer-zh-en');
+const speech = process.env.SKYPILOT_TEST_SPEECH ?? join(homedir(), '.skypilot', 'speech', 'sense-voice-zh-en');
+async function linkSpeech(dir) {
+  await mkdir(join(dir, 'speech'));
+  await symlink(speech, join(dir, 'speech', 'sense-voice-zh-en'), 'junction');
+  await symlink(join(speech, '..', 'vad'), join(dir, 'speech', 'vad'), 'junction');
+}
 const wav = resolve(process.env.SKYPILOT_TEST_WAV ?? '.audit/say0.wav');
 test('PTT leaves Settings in front and restores the bar only after Settings closes',
   { ...options, skip: options.skip || (!existsSync(speech) && 'Needs the speech model.') }, async () => {
     const { device } = await import('../dist/win32.js');
     await withApp(() => assert.fail('No speech was provided.'), async ({ env, dir, bar, evaluate, capture }) => {
-      await mkdir(join(dir, 'speech'));
-      await symlink(speech, join(dir, 'speech', 'paraformer-zh-en'), 'junction');
+      await linkSpeech(dir);
       await invoke(['app'], env);
       await bar("document.querySelector('#settings').click()");
       await until(async () => (await evaluate('settings', 'document.hasFocus()'))[0], 'Settings focus');
@@ -1582,8 +1586,7 @@ test('PTT leaves Settings in front and restores the bar only after Settings clos
 test('global PTT wakes without focus and sends one request only after release', { ...options, skip: options.skip || (!(existsSync(speech) && existsSync(wav)) && 'Needs the speech model and a recording.') }, async () => {
   const { device } = await import('../dist/win32.js');
   await withApp(res => stream(res, [{ done: '聽到了。', proof: '已收到語音指令' }]), async ({ env, requests, dir, bar, capture, answered }) => {
-    await mkdir(join(dir, 'speech'));
-    await symlink(speech, join(dir, 'speech', 'paraformer-zh-en'), 'junction');
+    await linkSpeech(dir);
     assert.equal(ownWindow(env.pid)?.visible, false);
     device.key('f24', true);
     try {
@@ -1606,8 +1609,7 @@ test('global PTT wakes without focus and sends one request only after release', 
 
 test('muting drops a partial sentence both before and after speculative work starts', { ...options, skip: options.skip || (!(existsSync(speech) && existsSync(wav)) && 'Needs the speech model and a recording.') }, async () => {
   await withApp(res => stream(res, [{ wait: 0 }]), async ({ env, requests, dir, bar }) => {
-    await mkdir(join(dir, 'speech'));
-    await symlink(speech, join(dir, 'speech', 'paraformer-zh-en'), 'junction');
+    await linkSpeech(dir);
     const toggle = () => bar("document.getElementById('mic').click()");
     const idle = async () => (await invoke(['status'], env)).output.includes('idle');
 
@@ -1629,8 +1631,7 @@ test('muting drops a partial sentence both before and after speculative work sta
 
 test('speech becomes a request while the user is still talking', { ...options, skip: options.skip || (!(existsSync(speech) && existsSync(wav)) && 'Needs the speech model and a recording.') }, async () => {
   await withApp((res, _n, data) => stream(res, told(data).includes('still speaking') ? [{ wait: 0 }] : [{ done: '聽到了。' }]), async ({ env, requests, dir, bar }) => {
-    await mkdir(join(dir, 'speech'));
-    await symlink(speech, join(dir, 'speech', 'paraformer-zh-en'), 'junction');
+    await linkSpeech(dir);
     await invoke(['app'], env);
     await bar(`document.getElementById('mic').click()`);
     await until(async () => requests.some(r => told(r).includes('complete request')), 'the spoken request', 40000);

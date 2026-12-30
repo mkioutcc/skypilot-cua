@@ -2,7 +2,7 @@ import { utilityProcess, type UtilityProcess } from 'electron';
 import { fileURLToPath } from 'node:url';
 import type { FromListener, ToListener } from './listen.js';
 import type { Microphone, VoiceMode } from './messages.js';
-import { fetchSpeech, speechFolder, speechReady } from './speech-model.js';
+import { fetchSpeech, speechPaths, speechReady } from './speech-model.js';
 
 type Events = { state: (mic: Microphone) => void; words: (text: string, final: boolean, mode: VoiceMode) => void };
 
@@ -129,9 +129,9 @@ export class Voice {
     this.loading = new AbortController();
     const { signal } = this.loading;
     try {
-      if (!await speechReady() && !signal.aborted) {
+      if (!await speechReady('light') && !signal.aborted) {
         let shown = -1;
-        await fetchSpeech(share => {
+        await fetchSpeech('light', share => {
           const percent = Math.floor(share * 100);
           if (percent !== shown && !signal.aborted && this.mode !== 'off') {
             this.events.state({ state: 'downloading', mode: this.mode, share: (shown = percent) / 100 });
@@ -172,7 +172,8 @@ export class Voice {
         this.events.words(message.text, message.final, message.mode);
       }
     });
-    this.post({ type: 'load', folder: speechFolder, traditional: this.traditional });
+    const { folder, vadPath } = speechPaths('light');
+    this.post({ type: 'load', engine: 'light', folder, vadPath, traditional: this.traditional });
   }
 
   hear(samples: Float32Array, id: number) {

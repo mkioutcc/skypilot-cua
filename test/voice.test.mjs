@@ -7,14 +7,14 @@ import { join, resolve } from 'node:path';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { ConversationLedger } from '../dist/ledger.js';
-import { Listener, joinSpeech } from '../dist/app/listen.js';
+import { Listener, joinSpeech, loadListener, normalizeSpeech } from '../dist/app/listen.js';
 import { parseAccelerator } from '../dist/app/shortcut.js';
 
 // The voice path doesn't touch the desktop. Keep native bindings out of Node on all hosts.
 const hooks = registerHooks({
   resolve(name, context, next) {
     const stub = name === 'electron' ? 'export let shell, BrowserWindow, desktopCapturer, screen; export const utilityProcess = {};' :
-      name.endsWith('/speech-model.js') ? 'export const speechReady = async () => true; export let fetchSpeech, speechFolder;' :
+      name.endsWith('/speech-model.js') ? 'export const speechReady = async () => true; export let fetchSpeech; export const speechPaths = () => ({});' :
       name.endsWith('/win32.js') ? 'export const watchForeground = () => ({enabled:0,close(){}}); export let belongsTo, captureRect, desktopReachable, device, foreground, identify, nonActivating, ownedBy, raise, refusesInput, standaloneWindow, toolWindow, windowAt, windowRect, windowVisible, wake;' : undefined;
     return stub ? { url: `data:text/javascript,${encodeURIComponent(stub)}`, shortCircuit: true } : next(name, context);
   },
@@ -43,45 +43,61 @@ test('speech joins CJK characters without gaps and separates English words', () 
   assert.equal(joinSpeech('hello', ''), 'hello');
 });
 
-function recording() {
-  const events = [], chunks = [];
-  let result;
+test('speech keeps English casing, drops control tags and closes Chinese gaps', () => {
+  assert.equal(normalizeSpeech('<|zh|><|NEUTRAL|><|Speech|>打 開   Chrome <|en|>GitHub PR VS Code  CSV '), '打開 Chrome GitHub PR VS Code CSV');
+});
+
+function recording(engine = 'light') {
+  const events = [], chunks = [], options = [], segments = [];
+  let text;
   const recognizer = {
-    createStream: () => ({ acceptWaveform: input => chunks.push(input), setOption() {} }),
-    isReady: () => false, getResult: () => result, isEndpoint: () => result.ended,
-    reset: () => { result = { text: '' }; },
+    createStream: () => ({ acceptWaveform: input => chunks.push(input), setOption: (...args) => options.push(args) }),
+    decode() {}, getResult: () => ({ text }),
   };
-  const listener = new Listener('', (...words) => events.push(words), recognizer, id => events.push(['flushed', id]));
-  const say = (text, ended = false, id = 1) => { result = { text, ended }; listener.hear(new Float32Array(1600), id); };
-  const release = (text, id = 1) => { result = { text }; listener.flush(id); };
-  return { listener, events, chunks, say, release };
+  const vad = {
+    reset() {}, acceptWaveform() {}, isDetected: () => true, isEmpty: () => !segments.length,
+    front: () => segments[0], pop: () => segments.shift(),
+  };
+  const listener = new Listener(engine, recognizer, vad, (...words) => events.push(words), id => events.push(['flushed', id]));
+  const say = (result, id = 1, length = 14400) => { text = result; listener.hear(new Float32Array(length).fill(.1), id); };
+  const release = (result, id = 1) => { text = result; listener.flush(id); };
+  return { listener, events, chunks, options, segments, say, release };
 }
 
-test('PTT accumulates across endpoints and sends one complete sentence including the last syllable on release', () => {
+test('PTT previews changed phrases and submits the whole recording once, including the last syllable', () => {
   const { listener, events, chunks, say, release } = recording();
   listener.setMode('ptt', 1);
   say('打 開');
-  say('打 開', true);
-  say('', true);
-  say('畫家', true);
-  say('畫一隻');
+  say('打 開');
+  say('打開畫家');
+  say('打開畫家畫一隻');
+  say('', 1, 380);
   assert.deepEqual(events, [['打開', false, 'ptt', 1], ['打開畫家', false, 'ptt', 1], ['打開畫家畫一隻', false, 'ptt', 1]]);
-  release('畫一隻貓');
-  assert.deepEqual(chunks.at(-1), { sampleRate: 16000, samples: new Float32Array(6400) });
+  release('打開畫家畫一隻貓');
+  assert.deepEqual(chunks.at(-1), { sampleRate: 16000, samples: new Float32Array(14400 * 4 + 380).fill(.1) });
   assert.deepEqual(events.slice(3), [['打開畫家畫一隻貓', true, 'ptt', 1], ['flushed', 1]]);
   release('');
   assert.deepEqual(events.slice(5), [['flushed', 1]]);
+});
+
+test('open mic previews light speech but only submits complete VAD segments', () => {
+  const { listener, events, chunks, segments, say } = recording();
   listener.setMode('open', 2);
-  say('HELLO', true, 2);
-  assert.deepEqual(events.at(-1), ['hello', true, 'open', 2]);
+  say('HELLO', 2, 16000);
+  assert.deepEqual(events, [['HELLO', false, 'open', 2]]);
+  segments.push({ samples: new Float32Array(12345) }, { samples: new Float32Array(5678) });
+  say('Chrome', 2, 1600);
+  assert.deepEqual(chunks.map(c => c.samples.length), [16000, 12345, 5678]);
+  assert.deepEqual(events.slice(1), [['Chrome', true, 'open', 2], ['Chrome', true, 'open', 2]]);
 });
 
 // Reuse the optional "打開小畫家畫一隻貓" WAV from the desktop speech test.
 // Release on the last syllable instead of waiting for the live transcript.
 if (process.env.SKYPILOT_TEST_WAV) test('releasing PTT immediately after the last syllable still submits it once', async t => {
   const wav = resolve(process.env.SKYPILOT_TEST_WAV);
-  const folder = process.env.SKYPILOT_TEST_SPEECH ?? join(homedir(), '.skypilot', 'speech', 'paraformer-zh-en');
-  if (!existsSync(wav) || !['encoder.int8.onnx', 'decoder.int8.onnx', 'tokens.txt'].every(file => existsSync(join(folder, file))))
+  const folder = process.env.SKYPILOT_TEST_SPEECH ?? join(homedir(), '.skypilot', 'speech', 'sense-voice-zh-en');
+  const vadPath = join(folder, '..', 'vad', 'silero_vad.onnx');
+  if (!existsSync(wav) || !existsSync(vadPath) || !['model.int8.onnx', 'tokens.txt'].every(file => existsSync(join(folder, file))))
     return t.skip('Needs the speech model and a recording.');
   const { readWave } = (await import('sherpa-onnx-node')).default;
   const { sampleRate, samples } = readWave(wav);
@@ -89,29 +105,29 @@ if (process.env.SKYPILOT_TEST_WAV) test('releasing PTT immediately after the las
   const end = samples.findLastIndex(value => Math.abs(value) > .004) + 1;
   assert.ok(end > 0);
   const finals = [];
-  const listener = new Listener(folder, (text, final) => { if (final) finals.push(text); });
+  const listener = loadListener('light', folder, vadPath, (text, final) => { if (final) finals.push(text); }, () => {});
   await listener.useTraditional();
   listener.setMode('ptt', 1);
   for (let i = 0; i < end; i += 1600) listener.hear(samples.subarray(i, Math.min(i + 1600, end)), 1);
   assert.equal(finals.length, 0);
   listener.flush(1);
-  assert.deepEqual(finals, ['打開小畫家畫一隻貓']);
+  assert.deepEqual(finals.map(t => t.replace(/\p{P}/gu, '')), ['打開小畫家畫一隻貓']);
 });
 
 test('stale audio and flushes cannot change the next PTT utterance', () => {
   const { listener, events, chunks, say, release } = recording();
   listener.setMode('ptt', 1);
-  say('first', true);
+  say('first');
   release('one');
   listener.setMode('ptt', 2);
-  say('second', true, 2);
-  say('stale', true, 1);
+  say('second', 2);
+  say('stale', 1);
   release('late', 1);
   release('two', 2);
   assert.equal(chunks.length, 4);
   assert.deepEqual(events, [
-    ['first', false, 'ptt', 1], ['first one', true, 'ptt', 1], ['flushed', 1],
-    ['second', false, 'ptt', 2], ['flushed', 1], ['second two', true, 'ptt', 2], ['flushed', 2],
+    ['first', false, 'ptt', 1], ['one', true, 'ptt', 1], ['flushed', 1],
+    ['second', false, 'ptt', 2], ['flushed', 1], ['two', true, 'ptt', 2], ['flushed', 2],
   ]);
 });
 
@@ -132,18 +148,21 @@ async function microphone(t) {
 }
 
 test('Traditional Chinese PTT uses context across pauses, never across presses', async () => {
-  const { listener, events, say, release } = recording();
+  const { listener, events, chunks, options, say, release } = recording('accurate');
   await listener.useTraditional();
-  listener.setMode('ptt', 1);
-  say('看看头', true);
+  listener.setMode('ptt', 1, ['GitHub', 'VS Code']);
+  say('看看头');
   say('发');
-  release('发的颜色');
-  listener.setMode('ptt', 2);
-  say('开', true, 2);
-  release('发工具', 2);
+  assert.equal(chunks.length, 0);
+  release('看看头 发的颜色');
+  listener.setMode('ptt', 2, ['Chrome']);
+  say('开', 2);
+  say('stale', 1);
+  release('开发工具', 2);
+  assert.deepEqual(chunks.map(c => c.samples.length), [28800, 14400]);
+  assert.deepEqual(options, [['hotwords', 'GitHub,VS Code'], ['hotwords', 'Chrome']]);
   assert.deepEqual(events, [
-    ['看看頭', false, 'ptt', 1], ['看看頭髮', false, 'ptt', 1], ['看看頭髮的顏色', true, 'ptt', 1], ['flushed', 1],
-    ['開', false, 'ptt', 2], ['開發工具', true, 'ptt', 2], ['flushed', 2],
+    ['看看頭髮的顏色', true, 'ptt', 1], ['flushed', 1], ['開發工具', true, 'ptt', 2], ['flushed', 2],
   ]);
 });
 
