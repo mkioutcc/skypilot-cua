@@ -168,6 +168,8 @@ npm run build
 npm test
 ```
 
+`npm test` 不會開啟視窗。操作桌面的測試會移動滑鼠並按鍵，由 GitHub Actions 在每個 PR 上執行。若要在備用的 Windows 電腦上執行，先設定 `SKYPILOT_TEST_DESKTOP=1`。
+
 </details>
 
 ---

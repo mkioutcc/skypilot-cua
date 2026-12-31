@@ -3,13 +3,13 @@ import assert from 'node:assert/strict';
 import { mkdtemp, rm, readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { withPanel } from './fixture.mjs';
+import { skipDesktop, withPanel } from './fixture.mjs';
 import { once } from 'node:events';
 import { WebSocketServer } from 'ws';
 import { invoke, withMcp } from './client.mjs';
 import { complete, stream, told, withRouter } from './router.mjs';
 
-const windows = { skip: process.platform !== 'win32', timeout: 60000 };
+const windows = { skip: skipDesktop, timeout: 60000 };
 const done = { done: 'checked', proof: 'visible result' };
 const ref = (req, name) => {
   const line = told(req).split('\n').find(line => line.includes('"' + name + '"') && line.startsWith('v'));

@@ -9,13 +9,13 @@ import { homedir, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { installedApp } from '../dist/host.js';
-import { nextStep, withPanel } from './fixture.mjs';
+import { desktop, nextStep, skipDesktop, withPanel } from './fixture.mjs';
 import { invoke, withMcp } from './client.mjs';
 import { stream, told, withRouter } from './router.mjs';
 
-const electron = process.platform === 'win32' ? installedApp() : undefined;
+const electron = desktop ? installedApp() : undefined;
 const { above, find, hideBar, minimize, ownWindow, pointerOn, sink } = electron ? await import('./screen.mjs') : {};
-const options = { skip: !electron && 'Needs Windows and the downloaded app runtime.', timeout: 120000 };
+const options = { skip: skipDesktop || (!electron && 'Needs the downloaded app runtime.'), timeout: 120000 };
 
 async function until(check, what, ms = 20000) {
   const end = Date.now() + ms;

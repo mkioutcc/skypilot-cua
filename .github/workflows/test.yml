@@ -1,0 +1,123 @@
+name: Test
+
+# Desktop tests open windows, move the pointer and press keys. They run here, not on a developer's computer.
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: test-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  core:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+      - run: npm ci
+      - run: npm test
+
+  windows:
+    name: windows (${{ matrix.part }})
+    runs-on: windows-2025
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [app, desktop]
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      CUA_DRIVER_VERSION: 0.90.0
+      CUA_DRIVER_SHA256: b0b3d74f2e2f9fb78c66342394f84eff0ae35dd95bf5ac2df2e4574db2e13088
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+
+      - name: Use a common desktop size
+        run: Set-DisplayResolution -Width 1920 -Height 1080 -Force
+
+      - name: Install Cua Driver
+        run: |
+          $zip = "$env:RUNNER_TEMP\cua-driver.zip"
+          $source = "https://github.com/trycua/cua/releases/download/cua-driver-rs-v$env:CUA_DRIVER_VERSION/cua-driver-rs-$env:CUA_DRIVER_VERSION-windows-x86_64.zip"
+          Invoke-WebRequest $source -OutFile $zip
+          if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne $env:CUA_DRIVER_SHA256) { throw 'Cua Driver checksum mismatch' }
+          Expand-Archive $zip "$env:RUNNER_TEMP\cua-driver"
+          # MCP clients do not pass SKYPILOT_DRIVER on, so use the standard install folder.
+          $bin = New-Item -ItemType Directory -Force "$env:LOCALAPPDATA\Programs\Cua\cua-driver\bin"
+          $found = Get-ChildItem "$env:RUNNER_TEMP\cua-driver" -Recurse -Filter cua-driver.exe | Select-Object -First 1
+          Copy-Item "$($found.DirectoryName)\*" $bin -Recurse
+          & "$bin\cua-driver.exe" --version
+
+      - run: npm ci
+      - run: npm run build
+
+      - name: Download the Electron runtime
+        if: matrix.part == 'app'
+        run: node -e "import('electron').then(() => console.log('ready'))"
+
+      - name: Restore the test recording
+        if: matrix.part == 'app'
+        id: recording
+        uses: actions/cache@v4
+        with:
+          path: .audit/say0.wav
+          key: recording-${{ hashFiles('test/speak.ps1') }}
+
+      - name: Record the test sentence
+        if: matrix.part == 'app' && steps.recording.outputs.cache-hit != 'true'
+        run: |
+          # Installing the voice takes about ten minutes, hence the cache.
+          Add-WindowsCapability -Online -Name 'Language.TextToSpeech~~~zh-TW~0.0.1.0'
+          powershell -NoProfile -File test/speak.ps1 -Text '打開小畫家,畫一隻貓' -Path .audit/say0.wav
+
+      - name: Restore the speech model
+        if: matrix.part == 'app'
+        uses: actions/cache@v4
+        with:
+          path: ~/.skypilot/speech
+          key: speech-${{ hashFiles('src/app/speech-model.ts') }}
+
+      - name: Download the speech model
+        if: matrix.part == 'app'
+        run: node -e "import('./dist/app/speech-model.js').then(m => m.fetchSpeech('light', () => {}, AbortSignal.timeout(600000)))"
+
+      - name: Warm up window access
+        # The first accessibility read after boot can take a second, longer than the app waits for it.
+        run: node --test --test-name-pattern='two WinForms fields' test/adaptive.test.mjs; exit 0
+
+      - name: Test the app
+        if: matrix.part == 'app'
+        run: node --test --test-concurrency=1 test/app.test.mjs
+
+      - name: Test everything else
+        if: matrix.part == 'desktop'
+        # The latency limit in som.test.mjs needs steady hardware. The core job enforces it.
+        run: node --test --test-concurrency=1 (Get-ChildItem test/*.test.mjs | Where-Object Name -notin 'app.test.mjs', 'som.test.mjs').FullName
+
+      - name: Keep screenshots of a failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: screenshots-${{ matrix.part }}
+          path: e2e-report
+          if-no-files-found: ignore
+          retention-days: 7
