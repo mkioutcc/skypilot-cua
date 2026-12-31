@@ -797,7 +797,12 @@ export class LiveWindow implements Surface {
     await this.admit(window, signal);
     const fresh = this.previewOnly ? await this.snapshot(signal) : undefined;
     if (this.previewOnly && !fresh) throw new Changed('The field preview is no longer available. No text was sent.');
-    const [frame, tree] = fresh ? [fresh.frame, undefined] : await Promise.all([this.capture({}, signal), this.tree(signal, seen.view === undefined)]);
+    let [frame, tree] = fresh ? [fresh.frame, undefined] : await Promise.all([this.capture({}, signal), this.tree(signal, seen.view === undefined)]);
+    if (!fresh && interruptedWalk(tree)) {
+      // A stalled read says nothing about the field. Nothing has been written, so read once more.
+      await this.admit(window, signal);
+      [frame, tree] = await Promise.all([this.capture({}, signal), this.tree(signal, seen.view === undefined, recoveryWalk)]);
+    }
     const map = fresh ? frame.controls : this.project(frame, tree);
     const current = unique(map, target.label, 'Edit');
     const edit = editOf(current);
