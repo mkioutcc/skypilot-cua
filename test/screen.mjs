@@ -10,6 +10,16 @@ const IsWindowVisible = user.func('bool IsWindowVisible(intptr_t)');
 const ShowWindow = user.func('bool ShowWindow(intptr_t, int)');
 const GetWindowRect = user.func('bool GetWindowRect(intptr_t, _Out_ int32_t *)');
 const IsIconic = user.func('bool IsIconic(intptr_t)');
+const GetWindow = user.func('intptr_t GetWindow(intptr_t, uint32_t)');
+const SetWindowPos = user.func('bool SetWindowPos(intptr_t, intptr_t, int, int, int, int, uint32_t)');
+
+/** Puts a window right behind another one, without moving or activating either. */
+export const sink = (window, behind) => SetWindowPos(window, behind, 0, 0, 0, 0, 0x13);
+/** Whether Windows draws the first window over the second. */
+export function above(window, other) {
+  while ((window = GetWindow(window, 2))) if (window === other) return true;
+  return false;
+}
 
 export function find(pid, title = null) {
   for (let window = 0; (window = FindWindowExW(0, window, null, title));) {

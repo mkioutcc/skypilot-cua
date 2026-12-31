@@ -350,6 +350,7 @@ form.addEventListener('submit', event => {
   }
   input.value = '';
   arm();
+  input.focus();
   sky.send({ type: 'submit', text: words });
 });
 input.addEventListener('input', arm);
@@ -358,7 +359,8 @@ input.addEventListener('keydown', event => {
   if (event.isComposing || event.keyCode === 229) return;
   if (event.key === 'Enter') {
     event.preventDefault();
-    form.requestSubmit();
+    // The keyboard stays here during a task, so a stray Enter must not stop it.
+    if (input.value.trim()) form.requestSubmit();
   } else if (event.key === 'Escape') {
     if (menuOpen()) orbMenu.togglePopover(false);
     else if (panel.classList.contains('open')) showActivity(false);

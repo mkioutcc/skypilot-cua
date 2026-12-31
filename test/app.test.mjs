@@ -14,7 +14,7 @@ import { invoke, withMcp } from './client.mjs';
 import { stream, told, withRouter } from './router.mjs';
 
 const electron = process.platform === 'win32' ? installedApp() : undefined;
-const { find, hideBar, minimize, ownWindow, pointerOn } = electron ? await import('./screen.mjs') : {};
+const { above, find, hideBar, minimize, ownWindow, pointerOn, sink } = electron ? await import('./screen.mjs') : {};
 const options = { skip: !electron && 'Needs Windows and the downloaded app runtime.', timeout: 120000 };
 
 async function until(check, what, ms = 20000) {
@@ -164,7 +164,57 @@ const submit = words => `(() => {
   document.getElementById('form').requestSubmit();
 })()`;
 
-test('submission gives focus back and keeps the capsule; real bar clicks do not interrupt a foreground hold', options, async () => {
+test('the bar keeps the keyboard for the next sentence, a stray Enter does not stop the task, and hiding gives it back', options, async t => {
+  await keepingFocus(async ({ foreground, raise }) => withPanel(async ({ pid }) => {
+    const first = Promise.withResolvers();
+    await withApp(async (res, n) => {
+      if (n === 1) await first.promise;
+      await stream(res, [{ done: '看到了', proof: 'seen' }]);
+    }, async ({ env, bar, requests, answered }) => {
+      const panel = find(pid);
+      assert.ok(raise(panel));
+      await invoke(['app'], env);
+      const capsule = find(env.pid, 'SkyPilot');
+      raise(capsule);
+      // Only in the page: real keys could reach a window someone is using.
+      const enter = words => bar(`(() => {
+        const i = document.activeElement;
+        if (i.id !== 'input') return i.id;
+        i.value = ${JSON.stringify(words)};
+        i.dispatchEvent(new Event('input'));
+        i.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+        return i.id;
+      })()`);
+      const kept = when => {
+        const now = foreground();
+        assert.notEqual(now, panel, 'The bar must keep the keyboard ' + when);
+        if (now !== capsule) t.diagnostic('Focus check skipped ' + when + ': someone switched windows.');
+      };
+      const busy = () => bar(`document.getElementById('card').dataset.busy`);
+      assert.equal(await enter('看目前的視窗'), 'input');
+      await until(async () => requests.length === 1, 'the first request');
+      kept('during the task');
+      assert.equal(await enter(''), 'input');
+      await delay(400);
+      assert.equal(await busy(), 'true', 'Enter in an empty bar must not stop the task.');
+      first.resolve();
+      await answered('看到了');
+      await until(async () => await busy() === 'false', 'the end of the first task');
+      kept('after the task');
+      const before = requests.length;
+      assert.equal(await enter('再看一次'), 'input');
+      await until(async () => requests.length > before && await busy() === 'false', 'the second task');
+      assert.match(told(requests.at(-1)), /再看一次/);
+      kept('after the second task');
+      const typing = foreground() === capsule;
+      const next = await until(async () => { const now = foreground(); return (now !== capsule || !typing) && now; }, 'idle standby', 15000);
+      if (!typing || ownWindow(env.pid)?.visible) t.diagnostic('Standby focus check skipped: someone switched windows.');
+      else assert.equal(next, panel, 'Hiding gives the keyboard back to the window the user came from.');
+    });
+  }));
+});
+
+test('the bar has the keyboard before and after a foreground hold and keeps the capsule; real bar clicks do not interrupt it', options, async () => {
   const { device, windowAt, windowRect, belongsTo } = await import('../dist/win32.js');
   const { default: koffi } = await import('koffi');
   const find = koffi.load('user32.dll').func('intptr_t FindWindowExW(intptr_t, intptr_t, str16, str16)');
@@ -186,7 +236,7 @@ test('submission gives focus back and keeps the capsule; real bar clicks do not 
       await bar(watchBar);
       await bar(submit('在 SkyPilotFixture 使用快捷鍵'));
       await until(async () => requests.length && await bar(`document.querySelector('#card').dataset.busy === 'true'`), 'the working capsule');
-      assert.equal(foreground(), before);
+      assert.equal(foreground(), hwnd);
       assert.equal(await bar(capsuleSize), '368×44');
       assert.equal(await bar(`['orb','input','mode','mic','go'].every(id => document.getElementById(id).checkVisibility()) && document.querySelector('#go .halt').checkVisibility()`), true);
       assert.equal(await bar(`document.querySelector('#input').placeholder`), '等待模型回覆');
@@ -226,6 +276,7 @@ test('submission gives focus back and keeps the capsule; real bar clicks do not 
         await answered('操作完成', 4000);
         assert.equal(await bar(`window.holds.includes('taken')`), false);
         assert.equal(events.filter(e => e === 'shortcut').length, 1);
+        await until(async () => foreground() === hwnd, 'the keyboard back in the bar', 2000);
       } finally { device.move(cursor); }
     });
   }));
@@ -1051,6 +1102,43 @@ test('screen reply cards render structured markdown without HTML injection', opt
     await delay(250);
     await capture('overlay', 'overlay-markdown.png');
   }, { settings: { welcomed: true } });
+});
+
+test('marks and replies come back in front after ordinary windows covered them, without taking focus', options, async () => {
+  await keepingFocus(async ({ foreground, raise }) => withPanel(async ({ pid }) => {
+    const marks = [{ circle: [60, 60, 160, 120], label: '圈在這裡' }, { note: '標註說明', at: [200, 200] }];
+    let steps = [{ done: '第一個回答', proof: 'MINT' }];
+    await withApp(res => stream(res, steps), async ({ env, bar, cards, answered }) => {
+      await invoke(['app'], env);
+      await bar(submit('在 SkyPilotFixture 看第一個問題'));
+      await answered('第一個回答');
+      const cover = find(pid), overlay = find(env.pid, 'SkyPilot marks'), capsule = find(env.pid, 'SkyPilot');
+      const covered = () => {
+        assert.ok(raise(cover) && sink(overlay, cover));
+        assert.ok(above(cover, overlay), 'The test must start with the replies covered.');
+      };
+      const inFront = async what => {
+        await until(async () => above(overlay, cover), what + ' in front of the window', 3000);
+        assert.ok(above(capsule, overlay), 'The bar stays above ' + what);
+        assert.ok(![capsule, overlay].includes(foreground()), 'Showing ' + what + ' must not take the focus.');
+        raise(cover);
+        assert.ok(above(overlay, cover), what + ' must stay in front when the window is activated.');
+      };
+      const idle = () => until(async () => await bar('document.getElementById("card").dataset.busy') === 'false', 'the end of the task');
+      await idle();
+      covered();
+      steps = [...marks, { done: '已標出位置。', proof: 'MINT' }];
+      await bar(submit('在 SkyPilotFixture 圈出按鈕'));
+      await until(async () => (await cards()).slice(0, 2).join() === '圈在這裡,標註說明', 'the marks');
+      await idle();
+      await inFront('the marks');
+      covered();
+      steps = [{ done: '最後的回答', proof: 'MINT' }];
+      await bar(submit('在 SkyPilotFixture 看第三個問題'));
+      await answered('最後的回答');
+      await inFront('the reply');
+    }, { settings: { autoHide: false, welcomed: true } });
+  }));
 });
 
 test('a mark card over a target does not block foreground clicks', options, async () => {

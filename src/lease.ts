@@ -22,6 +22,8 @@ type Host = {
   own?: (window: number) => boolean;
   /** The app the user came from before the bar took the keyboard. */
   user?: () => number;
+  /** The user's last words were typed in the bar, so the next ones may be too. */
+  writing?: () => boolean;
   /** Someone can press Continue. Without a bar, quiet hands have to do. */
   attended?: boolean;
 };
@@ -31,7 +33,7 @@ const restAfter = 3000;
 /** The foreground of one task. It changes hands once, when background input is not enough,
  * and goes back to the user's window when the task ends. */
 export class Lease {
-  private origin?: { window: number; cursor: Point };
+  private origin?: { window: number; cursor: Point; bar: number };
   private readonly mine = new Set<number>();
   private readonly unreliable = new Map<number, number>();
   private window = 0;
@@ -115,7 +117,8 @@ export class Lease {
         hand.own();
         throw new NeedsDesktop('Windows refused to activate the requested window.');
       }
-      this.origin ??= { window: this.isBar(front) ? this.host.user?.() ?? 0 : front, cursor };
+      const bar = this.isBar(front) ? front : 0;
+      this.origin ??= { window: bar ? this.host.user?.() ?? 0 : front, cursor, bar };
     } finally {
       this.asking = false;
       // Ready goes directly to holding unless acquisition actually failed.
@@ -203,6 +206,12 @@ export class Lease {
     this.hand.own();
   }
 
+  /** A correction typed during the hold moves the keyboard's home to the bar. */
+  wrote() {
+    const front = this.desk.foreground();
+    if (this.origin && this.isBar(front)) this.origin.bar = front;
+  }
+
   /** Explicit review approval allows the pending step. Corrections use resume() instead. */
   heard() {
     this.resume();
@@ -237,6 +246,7 @@ export class Lease {
     if (!this.paused && !this.isBar(front) && !this.lost) {
       hand.returnPointer(origin.cursor);
       if (origin.window && origin.window !== front && desk.pid(origin.window) && desk.visible(origin.window)) desk.raise(origin.window);
+      if (origin.bar && this.host.writing?.()) desk.raise(origin.bar);
     }
     this.origin = undefined;
     this.paused = this.stale = this.running = false;
