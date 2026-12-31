@@ -1,0 +1,51 @@
+name: Probe
+on:
+  push:
+    branches: ['ci/windows-tests']
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025]
+        part: [stroke, app, rest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+      - name: Desktop
+        shell: pwsh
+        run: |
+          "session=$((Get-Process -Id $PID).SessionId) interactive=$([Environment]::UserInteractive) user=$env:USERNAME"
+          Add-Type -AssemblyName System.Windows.Forms
+          "before $([System.Windows.Forms.Screen]::PrimaryScreen.Bounds)"
+          try { Set-DisplayResolution -Width 1920 -Height 1080 -Force } catch { "resolution: $_" }
+          Start-Sleep 2
+          pwsh -NoProfile -c "Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.Screen]::AllScreens | ForEach-Object { `"after `$(`$_.Bounds)`" }"
+          Get-Process | Where-Object MainWindowTitle | Select-Object Id, ProcessName, MainWindowTitle | Format-Table | Out-String
+      - name: Cua Driver
+        shell: pwsh
+        run: |
+          $zip = "$env:RUNNER_TEMP\cua-driver.zip"
+          Invoke-WebRequest 'https://github.com/trycua/cua/releases/download/cua-driver-rs-v0.90.0/cua-driver-rs-0.90.0-windows-x86_64.zip' -OutFile $zip
+          if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne 'b0b3d74f2e2f9fb78c66342394f84eff0ae35dd95bf5ac2df2e4574db2e13088') { throw 'Cua Driver checksum mismatch' }
+          Expand-Archive $zip "$env:RUNNER_TEMP\cua-driver"
+          $exe = (Get-ChildItem "$env:RUNNER_TEMP\cua-driver" -Recurse -Filter cua-driver.exe | Select-Object -First 1).FullName
+          & $exe --version
+          "SKYPILOT_DRIVER=$exe" >> $env:GITHUB_ENV
+      - run: npm ci
+      - run: node -e "import('electron').then(()=>console.log('electron ready'))"
+      - run: npm run build
+      - if: matrix.part == 'stroke'
+        run: node test/probe-stroke.mjs 60
+      - if: matrix.part == 'app'
+        run: node --test --test-concurrency=1 test/app.test.mjs
+      - if: matrix.part == 'rest'
+        shell: pwsh
+        run: node --test --test-concurrency=1 (Get-ChildItem test/*.test.mjs | Where-Object Name -ne 'app.test.mjs').FullName
