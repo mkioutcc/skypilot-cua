@@ -957,9 +957,10 @@ test('agent notes stay side by side after standby, copy, close one by one, and g
     await until(async () => (await cards()).length === 3 && await bar('document.getElementById("card").dataset.busy') === 'false', 'three notes');
     const boxes = (await evaluate('overlay', `(async () => {
       await Promise.all(document.getAnimations().map(a => a.finished));
-      return [...document.querySelectorAll('.label')].map(e => { const r = e.getBoundingClientRect(); return { left: r.left / innerWidth, x: r.x, y: r.y, right: r.right, bottom: r.bottom }; });
+      return [...document.querySelectorAll('.label')].map(e => { const r = e.getBoundingClientRect(); return { x: r.x, y: r.y, right: r.right, bottom: r.bottom }; });
     })()`)).flat();
-    assert.ok(boxes[0].left < .3 && boxes[1].left > .5, JSON.stringify(boxes));
+    // The view is the foreground window, which need not fill the display.
+    assert.ok(boxes[0].right < boxes[1].x, JSON.stringify(boxes));
     assert.ok(boxes[2].y >= boxes[1].bottom || boxes[2].bottom <= boxes[1].y, 'Notes at one place must not cover each other.');
     assert.equal((await cards()).includes('已說明三個重點。'), false);
     await until(async () => !ownWindow(env.pid)?.visible, 'idle standby', 15000);
