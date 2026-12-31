@@ -12,7 +12,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [windows-2025]
-        part: [batch1, batch2, batch-old, speech, rest1, rest2, rest3]
+        part: [batch1, batch2, batch3, batch-old1, batch-old2, batch-old3]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -47,15 +47,16 @@ jobs:
       - if: startsWith(matrix.part, 'batch')
         shell: pwsh
         run: |
-          if ('${{ matrix.part }}' -eq 'batch-old') { git fetch -q --depth 1 origin main; git show FETCH_HEAD:test/Panel.cs > test/Panel.cs }
-          node test/probe-batch.mjs
-          node --check test/adaptive.test.mjs
+          if ('${{ matrix.part }}' -like 'batch-old*') { git fetch -q --depth 1 origin main; git show FETCH_HEAD:test/Panel.cs > test/Panel.cs }
+          node test/probe-trace.mjs
+          $env:SKY_WHY = "$env:RUNNER_TEMP\why.log"
           $failed = 0
-          foreach ($i in 1..30) {
+          foreach ($i in 1..80) {
+            Remove-Item $env:SKY_WHY -ErrorAction Ignore
             $out = node --test --test-name-pattern='two WinForms fields' test/adaptive.test.mjs 2>&1
-            if ($LASTEXITCODE) { $failed++; "FAILED round $i"; if ($failed -le 3) { $out } }
+            if ($LASTEXITCODE) { $failed++; "FAILED round $i"; $out | Select-String "Error|at file" | Select-Object -First 3; Get-Content $env:SKY_WHY -ErrorAction Ignore }
           }
-          "RESULT $failed / 30 failed"
+          "RESULT $failed / 80 failed"
       - if: matrix.part == 'speech'
         shell: pwsh
         run: |

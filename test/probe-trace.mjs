@@ -10,7 +10,7 @@ async function patch(file, edits) {
 }
 const log = `import { appendFileSync as _append } from 'node:fs';
 const WHY = (...a) => { if (process.env.SKY_WHY) _append(process.env.SKY_WHY, Math.round(performance.now()) + ' ' + a.map(x => typeof x === 'string' ? x : JSON.stringify(x)).join(' ') + '\\n'); };
-const DIFF = (a, b) => { const out = []; for (let i = 0; i < a.light.length; i++) if (Math.abs(a.light[i] - b.light[i]) > 3) out.push((i % a.columns) + ',' + Math.floor(i / a.columns) + ':' + a.light[i] + '>' + b.light[i]); return a.columns + 'x' + a.rows + '/' + b.columns + 'x' + b.rows + ' n=' + out.length + ' ' + out.slice(0, 12).join(' '); };
+const DIFF = (a, b) => { const out = []; for (let i = 0; i < a.light.length; i++) if (Math.abs(a.light[i] - b.light[i]) > 3) out.push((i % a.columns) + ',' + Math.floor(i / a.columns) + ':' + a.light[i] + '>' + b.light[i]); return a.columns + 'x' + a.rows + '/' + b.columns + 'x' + b.rows + ' n=' + out.length + ' ' + out.slice(0, 60).join(' '); };
 `;
 await patch('dist/cua.js', [
   [`const repaint = binding && checkRoute && !identical(seen.grid, now.grid);`,
@@ -18,6 +18,7 @@ await patch('dist/cua.js', [
                     if (checkRoute && (repaint || lostTree || !binding)) WHY('preflight', { repaint: !!repaint, lostTree: !!lostTree, binding: !!binding }, DIFF(seen.grid, now.grid));`],
   [`throw new Changed('The learned view changed before input.');`,
     `{ WHY('learned view changed', DIFF(seen.grid, now.grid)); throw new Changed('The learned view changed before input.'); }`],
+  [`throw new Changed('The empty field changed. No text was sent.');`, `{ WHY('empty field', { fresh: !!fresh, current: !!current, empty: !!edit?.matches(''), view: sameView(seen, frame), title: map?.title === seen.controls.title, same: !!(current && sameControl(current, target)), center: current && center(current.rect), at, moved: targetMoved(seen.grid, frame.grid, at) }, DIFF(seen.grid, frame.grid), JSON.stringify(current), JSON.stringify(target)); throw new Changed('The empty field changed. No text was sent.'); }`],
   [`throw new Changed('The control changed before input. Inspect the new view.');`,
     `{ WHY('capture control changed', { fresh: !!fresh, match: !!match, same: !!(match && sameControl(match, bound)) }, fresh ? DIFF(seen.grid, fresh.frame.grid) : ''); throw new Changed('The control changed before input. Inspect the new view.'); }`],
 ]);
