@@ -19,6 +19,7 @@ await patch('dist/cua.js', [
   [`throw new Changed('The learned view changed before input.');`,
     `{ WHY('learned view changed', DIFF(seen.grid, now.grid)); throw new Changed('The learned view changed before input.'); }`],
   [`throw new Changed('The empty field changed. No text was sent.');`, `{ WHY('empty field', { fresh: !!fresh, current: !!current, empty: !!edit?.matches(''), view: sameView(seen, frame), title: map?.title === seen.controls.title, same: !!(current && sameControl(current, target)), center: current && center(current.rect), at, moved: targetMoved(seen.grid, frame.grid, at) }, DIFF(seen.grid, frame.grid), JSON.stringify(current), JSON.stringify(target)); throw new Changed('The empty field changed. No text was sent.'); }`],
+  [`throw new Changed('The control moved or changed. No input went to it.', 'control changed');`, `{ WHY('no binding', { label: bound.label, role: bound.role, selectable: bound.selectable, tree: tree == null ? 'none' : { complete: tree.elements_complete, n: tree.elements?.length }, identical: identical(seen.grid, now.grid) }); throw new Changed('The control moved or changed. No input went to it.', 'control changed'); }`],
   [`throw new Changed('The control changed before input. Inspect the new view.');`,
     `{ WHY('capture control changed', { fresh: !!fresh, match: !!match, same: !!(match && sameControl(match, bound)) }, fresh ? DIFF(seen.grid, fresh.frame.grid) : ''); throw new Changed('The control changed before input. Inspect the new view.'); }`],
 ]);
