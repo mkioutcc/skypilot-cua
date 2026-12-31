@@ -21,6 +21,7 @@ const GetCursorPos = user32.func('bool __stdcall GetCursorPos(_Out_ SkyPoint *po
 const GetSystemMetrics = user32.func('int __stdcall GetSystemMetrics(int index)');
 const GetLastInputInfo = user32.func('bool __stdcall GetLastInputInfo(_Inout_ SkyLastInput *info)');
 const GetTickCount = kernel32.func('uint32 __stdcall GetTickCount()');
+const Sleep = kernel32.func('void __stdcall Sleep(uint32 ms)');
 const GetAsyncKeyState = user32.func('int16 __stdcall GetAsyncKeyState(int key)');
 const GetKeyState = user32.func('int16 __stdcall GetKeyState(int key)');
 const VkKeyScanW = user32.func('int16 __stdcall VkKeyScanW(uint16 character)');
@@ -315,10 +316,19 @@ export function wake(window: number) {
 /** Restores and activates a window. Windows may refuse unless recent input came from this process. */
 export function raise(window: number) {
   if (IsIconic(window)) ShowWindow(window, 9);
+  const before = foreground();
   if (SetForegroundWindow(window) && foreground() === window) return true;
   // An unassigned key counts as input of this process and lifts the refusal.
   send(keyboard(0xfc, 0, 0), keyboard(0xfc, 0, 2));
-  SetForegroundWindow(window);
+  // Windows handles that key and the switch itself a little later, with no foreground window in between.
+  for (let waited = 0; waited < 150; waited += 5) {
+    SetForegroundWindow(window);
+    const now = foreground();
+    if (now === window) return true;
+    // Someone opened another window meanwhile. Leave them there.
+    if (now && before && now !== before) return false;
+    Sleep(5);
+  }
   return foreground() === window;
 }
 
