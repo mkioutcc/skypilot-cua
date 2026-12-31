@@ -889,9 +889,9 @@ export class LiveWindow implements Surface {
         let binding = this.matchLiveControl(seen, now, tree, bound);
         // During a repaint pixels and UIA may arrive separately. If one still
         // matches, renew both reads once. Never retry input or accept a moved control.
-        if (bound.selectable && sameView(seen, now)) {
-          const lostTree = !binding && interruptedWalk(tree) && identical(seen.grid, now.grid);
-          const repaint = binding && checkRoute && !identical(seen.grid, now.grid);
+        if (sameView(seen, now)) {
+          const lostTree = !binding && interruptedWalk(tree);
+          const repaint = bound.selectable && binding && checkRoute && !identical(seen.grid, now.grid);
           if (lostTree || repaint) {
             await this.admit(seen.window, signal, step);
             // Only a stalled accessibility read gets extra time on the second pass.
