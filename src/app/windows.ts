@@ -12,10 +12,16 @@ const quiet = { frame: false, transparent: true, resizable: false, maximizable: 
 /** Nothing SkyPilot shows may end up in the images it sends or block what it clicks. */
 function private_(window: BrowserWindow) {
   window.setContentProtection(true);
-  window.setAlwaysOnTop(true, 'screen-saver');
+  lift(window);
   window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   window.webContents.on('will-navigate', event => event.preventDefault());
   return window;
+}
+
+/** Windows can drop a topmost window behind ordinary ones. Setting it again brings it back in front of
+ * all of them without the focus. moveTop would leave it among them, and shows a hidden window. */
+function lift(window: BrowserWindow) {
+  window.setAlwaysOnTop(true, 'screen-saver');
 }
 
 export class Bar {
@@ -83,7 +89,7 @@ export class Bar {
       this.window.show();
       this.window.focus();
     } else this.window.showInactive();
-    this.window.moveTop();
+    lift(this.window);
     this.apply();
     this.tell(focus);
   }
@@ -120,7 +126,7 @@ export class Bar {
   }
 
   raiseAboveReplies() {
-    if (this.visible) this.window.moveTop();
+    if (this.visible) lift(this.window);
   }
 
   private apply() {
@@ -169,9 +175,10 @@ export class Overlay {
   private readonly marks = new Map<number, MarkRecord>();
   private shielded = 0;
   private next = 1;
+  private pointing?: number;
 
   constructor(private look: Look, private readonly locale: string, private readonly home: OverlayHome,
-    private readonly changed: (count: number) => void, private readonly opened: () => void) {
+    private readonly changed: (count: number) => void, private readonly raised: () => void) {
     screen.on('display-removed', () => this.reset());
     screen.on('display-metrics-changed', (_event, _display, metrics) => { if (metrics.includes('bounds') || metrics.includes('scaleFactor')) this.reset(); });
   }
@@ -189,7 +196,6 @@ export class Overlay {
     const ready = window.loadFile(page('overlay')).then(() => {
       window.setBounds(display.bounds);
       window.showInactive();
-      this.opened();
       window.webContents.send('sky', { type: 'look', look: this.look, locale: this.locale } satisfies ToOverlay);
     });
     const sheet = { window, ready, display, watched: false };
@@ -199,6 +205,15 @@ export class Overlay {
 
   private send({ window, ready }: Sheet, message: ToOverlay) {
     void ready.then(() => { if (!window.isDestroyed()) window.webContents.send('sky', message); }).catch(() => {});
+  }
+
+  /** Marks and replies are only worth drawing where the user can see them. The bar stays above them. */
+  private raise({ window, ready }: Sheet) {
+    void ready.then(() => {
+      if (window.isDestroyed()) return;
+      lift(window);
+      this.raised();
+    }).catch(() => {});
   }
 
   draw(mark: Mark, frame: Frame, area?: Rect) {
@@ -229,7 +244,9 @@ export class Overlay {
     const id = this.next++;
     this.marks.set(id, { displayId: display.id, isNote, standalone });
     const top = display.workArea.y - display.bounds.y + 20;
-    this.send(this.sheet(display), { type: 'draw', id, mark, anchor: { top, avoid: this.home().avoid(display) } });
+    const sheet = this.sheet(display);
+    this.raise(sheet);
+    this.send(sheet, { type: 'draw', id, mark, anchor: { top, avoid: this.home().avoid(display) } });
     this.watch();
   }
 
@@ -237,7 +254,8 @@ export class Overlay {
   agent(at?: Point) {
     const dip = at && screen.screenToDipPoint({ x: at[0], y: at[1] });
     const display = dip && screen.getDisplayNearestPoint(dip);
-    if (display) this.sheet(display);
+    if (display && display.id !== this.pointing) this.raise(this.sheet(display));
+    this.pointing = display?.id;
     for (const sheet of this.sheets.values()) {
       const here = dip && display?.id === sheet.display.id;
       this.send(sheet, { type: 'agent', at: here ? [dip.x - sheet.display.bounds.x, dip.y - sheet.display.bounds.y] : undefined });

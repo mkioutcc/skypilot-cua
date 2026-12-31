@@ -14,7 +14,7 @@ import { invoke, withMcp } from './client.mjs';
 import { stream, told, withRouter } from './router.mjs';
 
 const electron = process.platform === 'win32' ? installedApp() : undefined;
-const { find, hideBar, minimize, ownWindow, pointerOn } = electron ? await import('./screen.mjs') : {};
+const { above, find, hideBar, minimize, ownWindow, pointerOn, sink } = electron ? await import('./screen.mjs') : {};
 const options = { skip: !electron && 'Needs Windows and the downloaded app runtime.', timeout: 120000 };
 
 async function until(check, what, ms = 20000) {
@@ -1051,6 +1051,43 @@ test('screen reply cards render structured markdown without HTML injection', opt
     await delay(250);
     await capture('overlay', 'overlay-markdown.png');
   }, { settings: { welcomed: true } });
+});
+
+test('marks and replies come back in front after ordinary windows covered them, without taking focus', options, async () => {
+  await keepingFocus(async ({ foreground, raise }) => withPanel(async ({ pid }) => {
+    const marks = [{ circle: [60, 60, 160, 120], label: '圈在這裡' }, { note: '標註說明', at: [200, 200] }];
+    let steps = [{ done: '第一個回答', proof: 'MINT' }];
+    await withApp(res => stream(res, steps), async ({ env, bar, cards, answered }) => {
+      await invoke(['app'], env);
+      await bar(submit('在 SkyPilotFixture 看第一個問題'));
+      await answered('第一個回答');
+      const cover = find(pid), overlay = find(env.pid, 'SkyPilot marks'), capsule = find(env.pid, 'SkyPilot');
+      const covered = () => {
+        assert.ok(raise(cover) && sink(overlay, cover));
+        assert.ok(above(cover, overlay), 'The test must start with the replies covered.');
+      };
+      const inFront = async what => {
+        await until(async () => above(overlay, cover), what + ' in front of the window', 3000);
+        assert.ok(above(capsule, overlay), 'The bar stays above ' + what);
+        assert.ok(![capsule, overlay].includes(foreground()), 'Showing ' + what + ' must not take the focus.');
+        raise(cover);
+        assert.ok(above(overlay, cover), what + ' must stay in front when the window is activated.');
+      };
+      const idle = () => until(async () => await bar('document.getElementById("card").dataset.busy') === 'false', 'the end of the task');
+      await idle();
+      covered();
+      steps = [...marks, { done: '已標出位置。', proof: 'MINT' }];
+      await bar(submit('在 SkyPilotFixture 圈出按鈕'));
+      await until(async () => (await cards()).slice(0, 2).join() === '圈在這裡,標註說明', 'the marks');
+      await idle();
+      await inFront('the marks');
+      covered();
+      steps = [{ done: '最後的回答', proof: 'MINT' }];
+      await bar(submit('在 SkyPilotFixture 看第三個問題'));
+      await answered('最後的回答');
+      await inFront('the reply');
+    }, { settings: { autoHide: false, welcomed: true } });
+  }));
 });
 
 test('a mark card over a target does not block foreground clicks', options, async () => {
