@@ -12,7 +12,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [windows-2025]
-        part: [stroke, app, rest]
+        part: [stroke, mouse, app1, app2, app3, rest1, rest2, rest3]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -36,16 +36,22 @@ jobs:
           Invoke-WebRequest 'https://github.com/trycua/cua/releases/download/cua-driver-rs-v0.90.0/cua-driver-rs-0.90.0-windows-x86_64.zip' -OutFile $zip
           if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne 'b0b3d74f2e2f9fb78c66342394f84eff0ae35dd95bf5ac2df2e4574db2e13088') { throw 'Cua Driver checksum mismatch' }
           Expand-Archive $zip "$env:RUNNER_TEMP\cua-driver"
-          $exe = (Get-ChildItem "$env:RUNNER_TEMP\cua-driver" -Recurse -Filter cua-driver.exe | Select-Object -First 1).FullName
+          $bin = "$env:LOCALAPPDATA\Programs\Cua\cua-driver\bin"; New-Item -ItemType Directory -Force $bin | Out-Null
+          Get-ChildItem "$env:RUNNER_TEMP\cua-driver" -Recurse -File | ForEach-Object { $_.FullName }
+          Copy-Item "$((Get-ChildItem "$env:RUNNER_TEMP\cua-driver" -Recurse -Filter cua-driver.exe | Select-Object -First 1).DirectoryName)\*" $bin -Recurse; $exe = "$bin\cua-driver.exe"
           & $exe --version
-          "SKYPILOT_DRIVER=$exe" >> $env:GITHUB_ENV
       - run: npm ci
       - run: node -e "import('electron').then(()=>console.log('electron ready'))"
       - run: npm run build
+      - name: Speech model
+        if: startsWith(matrix.part, 'app')
+        run: node -e "import('./dist/app/speech-model.js').then(m=>console.log(Object.keys(m)))"
+      - if: matrix.part == 'mouse'
+        run: node test/probe-stroke.mjs 40 mouse
       - if: matrix.part == 'stroke'
         run: node test/probe-stroke.mjs 60
-      - if: matrix.part == 'app'
+      - if: startsWith(matrix.part, 'app')
         run: node --test --test-concurrency=1 test/app.test.mjs
-      - if: matrix.part == 'rest'
+      - if: startsWith(matrix.part, 'rest')
         shell: pwsh
         run: node --test --test-concurrency=1 (Get-ChildItem test/*.test.mjs | Where-Object Name -ne 'app.test.mjs').FullName
