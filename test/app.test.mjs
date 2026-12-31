@@ -164,7 +164,57 @@ const submit = words => `(() => {
   document.getElementById('form').requestSubmit();
 })()`;
 
-test('submission gives focus back and keeps the capsule; real bar clicks do not interrupt a foreground hold', options, async () => {
+test('the bar keeps the keyboard for the next sentence, a stray Enter does not stop the task, and hiding gives it back', options, async t => {
+  await keepingFocus(async ({ foreground, raise }) => withPanel(async ({ pid }) => {
+    const first = Promise.withResolvers();
+    await withApp(async (res, n) => {
+      if (n === 1) await first.promise;
+      await stream(res, [{ done: '看到了', proof: 'seen' }]);
+    }, async ({ env, bar, requests, answered }) => {
+      const panel = find(pid);
+      assert.ok(raise(panel));
+      await invoke(['app'], env);
+      const capsule = find(env.pid, 'SkyPilot');
+      raise(capsule);
+      // Only in the page: real keys could reach a window someone is using.
+      const enter = words => bar(`(() => {
+        const i = document.activeElement;
+        if (i.id !== 'input') return i.id;
+        i.value = ${JSON.stringify(words)};
+        i.dispatchEvent(new Event('input'));
+        i.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+        return i.id;
+      })()`);
+      const kept = when => {
+        const now = foreground();
+        assert.notEqual(now, panel, 'The bar must keep the keyboard ' + when);
+        if (now !== capsule) t.diagnostic('Focus check skipped ' + when + ': someone switched windows.');
+      };
+      const busy = () => bar(`document.getElementById('card').dataset.busy`);
+      assert.equal(await enter('看目前的視窗'), 'input');
+      await until(async () => requests.length === 1, 'the first request');
+      kept('during the task');
+      assert.equal(await enter(''), 'input');
+      await delay(400);
+      assert.equal(await busy(), 'true', 'Enter in an empty bar must not stop the task.');
+      first.resolve();
+      await answered('看到了');
+      await until(async () => await busy() === 'false', 'the end of the first task');
+      kept('after the task');
+      const before = requests.length;
+      assert.equal(await enter('再看一次'), 'input');
+      await until(async () => requests.length > before && await busy() === 'false', 'the second task');
+      assert.match(told(requests.at(-1)), /再看一次/);
+      kept('after the second task');
+      const typing = foreground() === capsule;
+      const next = await until(async () => { const now = foreground(); return (now !== capsule || !typing) && now; }, 'idle standby', 15000);
+      if (!typing || ownWindow(env.pid)?.visible) t.diagnostic('Standby focus check skipped: someone switched windows.');
+      else assert.equal(next, panel, 'Hiding gives the keyboard back to the window the user came from.');
+    });
+  }));
+});
+
+test('the bar has the keyboard before and after a foreground hold and keeps the capsule; real bar clicks do not interrupt it', options, async () => {
   const { device, windowAt, windowRect, belongsTo } = await import('../dist/win32.js');
   const { default: koffi } = await import('koffi');
   const find = koffi.load('user32.dll').func('intptr_t FindWindowExW(intptr_t, intptr_t, str16, str16)');
@@ -186,7 +236,7 @@ test('submission gives focus back and keeps the capsule; real bar clicks do not 
       await bar(watchBar);
       await bar(submit('在 SkyPilotFixture 使用快捷鍵'));
       await until(async () => requests.length && await bar(`document.querySelector('#card').dataset.busy === 'true'`), 'the working capsule');
-      assert.equal(foreground(), before);
+      assert.equal(foreground(), hwnd);
       assert.equal(await bar(capsuleSize), '368×44');
       assert.equal(await bar(`['orb','input','mode','mic','go'].every(id => document.getElementById(id).checkVisibility()) && document.querySelector('#go .halt').checkVisibility()`), true);
       assert.equal(await bar(`document.querySelector('#input').placeholder`), '等待模型回覆');
@@ -226,6 +276,7 @@ test('submission gives focus back and keeps the capsule; real bar clicks do not 
         await answered('操作完成', 4000);
         assert.equal(await bar(`window.holds.includes('taken')`), false);
         assert.equal(events.filter(e => e === 'shortcut').length, 1);
+        await until(async () => foreground() === hwnd, 'the keyboard back in the bar', 2000);
       } finally { device.move(cursor); }
     });
   }));

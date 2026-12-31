@@ -31,7 +31,7 @@ function desktop({ attended = true, keyboard } = {}) {
     foreground: () => d.front, pid: window => window === dialog ? remote * 10 : window * 10,
     raise: window => { d.raised.push(window); d.front = window; return true; },
     visible: window => !d.minimized.has(window),
-  }, { attended, own: window => window === bar, user: () => mail, show: state => d.shown.push(state) });
+  }, { attended, own: window => window === bar, user: () => mail, writing: () => d.writing, show: state => d.shown.push(state) });
   d.step = (work = async () => 'typed', abort = signal()) => d.lease.take(remote, remote * 10, 'keyboard', abort).then(() => d.lease.use(abort, work));
   return d;
 }
@@ -201,6 +201,29 @@ test('the first switch waits for a busy user, however long, and "start now" skip
   assert.equal(d.front, remote);
   d.lease.end();
   assert.equal(d.front, mail, 'The bar is not where the user came from.');
+});
+
+test('words typed in the bar bring the keyboard back there, unless the user moved on', async () => {
+  for (const during of [false, true]) for (const moved of [false, true]) {
+    const d = desktop();
+    d.writing = true;
+    if (!during) d.front = bar;
+    await d.step();
+    if (during) {
+      d.front = bar;
+      d.lease.wrote();
+      d.lease.acknowledgeOwnInteraction();
+      d.front = remote;
+    }
+    await delay(80);
+    if (moved) {
+      d.user.press(dialog + 1);
+      d.lease.watch();
+    }
+    d.lease.end();
+    assert.equal(d.front, moved ? dialog + 1 : bar, JSON.stringify({ during, moved }));
+    if (!moved) assert.deepEqual(d.raised, [remote, mail, bar], 'Their window goes back in front too.');
+  }
 });
 
 test('a bar click followed by a focus return is not a takeover, even at the next step', async () => {

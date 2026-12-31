@@ -1,6 +1,6 @@
 import { observedDocument, sanitizeLabel } from '../controls.js';
 import type { Driver, WindowInfo } from '../cua.js';
-import { belongsTo, desktopReachable, foreground, identify, watchForeground, windowVisible } from '../win32.js';
+import { belongsTo, desktopReachable, identify, watchForeground, windowVisible } from '../win32.js';
 import type { WindowTarget } from '../world.js';
 
 type Recent = WindowTarget & { at: number; source: 'foreground' | 'switch' | 'bar' };
@@ -41,6 +41,7 @@ type Start = {
   inView?: WindowTarget;
   recent: Recent[];
   overview: boolean;
+  front: () => number;
 };
 
 /** Prepare only what fits in the time already spent capturing the initial view. */
@@ -60,7 +61,7 @@ export function startingWindows(driver: Driver, lifetime: AbortSignal, start: St
   };
 }
 
-function windowHints(rows: WindowInfo[], { origin, inView, recent, overview }: Start, driver: Driver, signal: AbortSignal) {
+function windowHints(rows: WindowInfo[], { origin, inView, recent, overview, front }: Start, driver: Driver, signal: AbortSignal) {
   const visible = rows.filter(w => w.is_on_screen && !w.minimized);
   const current = visible.find(w => matches(w, origin));
   const started = visible.find(w => matches(w, inView));
@@ -81,7 +82,7 @@ function windowHints(rows: WindowInfo[], { origin, inView, recent, overview }: S
   // Overlap one narrow read with the overview screenshot. Never wait for a slow
   // provider, inspect a background document, or replace a tracked view's refs.
   let document: ReturnType<typeof observedDocument>;
-  const isCurrent = () => current && foreground() === current.window_id && belongsTo(current.window_id, current.pid) && desktopReachable();
+  const isCurrent = () => current && front() === current.window_id && belongsTo(current.window_id, current.pid) && desktopReachable();
   if (overview && current && isCurrent()) {
     const { pid, window_id } = current;
     void driver.call('get_window_state', { pid, window_id, query: 'Document', tree_format: 'elements',

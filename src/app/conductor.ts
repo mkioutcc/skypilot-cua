@@ -56,6 +56,7 @@ export class Conductor {
   private pendingWords?: NodeJS.Timeout;
   private stops = 0;
   private mood: Mood = 'idle';
+  private writing = false;
   private control?: 'waiting' | 'taken' | 'typing' | 'pointing';
   private userWindow?: WindowTarget;
   private readonly focus = new FocusHistory(() => this.busy);
@@ -154,7 +155,25 @@ export class Conductor {
     this.lease?.acknowledgeOwnInteraction();
   }
 
-  returnFocus() {
+  /** Words typed in the bar leave the keyboard there for the next ones, unless a task is using the foreground. */
+  submitted() {
+    this.writing = this.ours(foreground());
+    this.lease?.wrote();
+    this.acknowledgeBarClick();
+    if (this.lease?.held) this.returnFocus();
+  }
+
+  /** The user is done with the bar and goes back to the app they came from. */
+  leave() {
+    this.writing = false;
+    this.acknowledgeBarClick();
+    this.returnFocus();
+  }
+
+  /** The app the user works in, also while the bar has the keyboard. */
+  private front() { return this.ours(foreground()) ? this.lastUserWindow() : foreground(); }
+
+  private returnFocus() {
     if (!this.ours(foreground())) return;
     const target = this.lease?.target;
     const window = target && windowVisible(target) ? target : this.lastUserWindow();
@@ -164,7 +183,7 @@ export class Conductor {
   private shell(): Shell {
     return {
       reachable: desktopReachable, windowAt, refusesInput, identify, owned: ownedBy,
-      foreground: () => this.ours(foreground()) ? this.lastUserWindow() : foreground(),
+      foreground: () => this.front(),
       area: windowRect, raise,
       external: async target => {
         if (/^[a-z]:[\\/]|^\\\\/i.test(target)) {
@@ -233,7 +252,7 @@ export class Conductor {
   private stage(conversation: string): Stage {
     const { bar, overlay } = this.setup;
     return {
-      isForeground: target => foreground() === target.window_id && belongsTo(target.window_id, target.pid),
+      isForeground: target => this.front() === target.window_id && belongsTo(target.window_id, target.pid),
       activity: name => {
         const start = performance.now();
         bar.send({ type: 'activity', name });
@@ -324,7 +343,7 @@ export class Conductor {
       if (manual) {
         const bar = recent.find(w => w.source === 'bar');
         world.startContext = startingWindows(this.driver, signal, {
-          rows: lookup || requestedDisplay ? candidates : undefined, origin, inView: overview ? undefined : initial, recent, overview,
+          rows: lookup || requestedDisplay ? candidates : undefined, origin, inView: overview ? undefined : initial, recent, overview, front: () => this.front(),
         });
         this.trace?.('context', { reason, overview, hooks: this.focus.hooks, recent: recent.length,
           source: recent[0]?.source, origin: !!origin, listed: candidates.length, app: initial?.app_name,
@@ -380,7 +399,7 @@ export class Conductor {
     this.hand.pace = pace;
     this.task = request;
     const lease = this.lease = new Lease(this.hand, desk, { attended: true, show: hold => this.show(hold),
-      own: window => this.ours(window), user: () => this.lastUserWindow() });
+      own: window => this.ours(window), user: () => this.lastUserWindow(), writing: () => this.writing });
     const session = new Session(
       { trace, model: this.setup.model, execute: !request.plan, instructions, visualMarks, maxTurns: request.maxTurns, timeoutMs: request.timeoutMs,
         connection: ledger === this.ledger ? this.connection : undefined,

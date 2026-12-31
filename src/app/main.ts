@@ -121,10 +121,7 @@ async function begin(background: boolean) {
     if (bar.visible) for (const [words, tone] of pendingOnFirstShow.splice(0)) overlay.reply(words, tone);
   };
   /** Gives the keyboard back to the app the user came from. Work and microphone go on. */
-  const leave = () => {
-    conductor.acknowledgeBarClick();
-    conductor.returnFocus();
-  };
+  const leave = () => conductor.leave();
   const toggle = () => bar.visible && bar.window.isFocused() ? leave() : show(true);
   const remove = () => {
     update({ hidden: true });
@@ -299,7 +296,7 @@ async function begin(background: boolean) {
         case 'submit':
           if (!preferences.welcomed) update({ welcomed: true });
           bar.show(false);
-          leave();
+          conductor.submitted();
           void conductor.request(message.text).catch(log);
           break;
         case 'stop': conductor.stop('bar'); break;
@@ -315,6 +312,7 @@ async function begin(background: boolean) {
         case 'standby':
           if (bar.generation === message.generation && !conductor.busy && !voice.listening && preferences.autoHide) {
             conductor.nextForeground = undefined;
+            leave();
             bar.hide();
           }
           break;
