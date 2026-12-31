@@ -577,7 +577,10 @@ export class LiveWindow implements Surface {
     const { standaloneWindow } = await import('./win32.js');
     if (!standaloneWindow(window, pid)) return;
     // A mid-turn read must use the same crop and scale as the model's refs.
-    const map = controls(await this.tree(signal, !!seen && seen.view === undefined), pid, window, ++snapshotSerial, seen);
+    const cropped = !!seen && seen.view === undefined;
+    let tree = await this.tree(signal, cropped);
+    if (interruptedWalk(tree)) tree = await this.tree(signal, cropped, recoveryWalk);
+    const map = controls(tree, pid, window, ++snapshotSerial, seen);
     const expected = launched ? seen?.controls?.title : title;
     if (!map || (expected && map.title !== expected) || !standaloneWindow(window,pid)) return;
     // Keep fill's membership guard bound to this read, not the invalidated tokens.
@@ -797,7 +800,12 @@ export class LiveWindow implements Surface {
     await this.admit(window, signal);
     const fresh = this.previewOnly ? await this.snapshot(signal) : undefined;
     if (this.previewOnly && !fresh) throw new Changed('The field preview is no longer available. No text was sent.');
-    const [frame, tree] = fresh ? [fresh.frame, undefined] : await Promise.all([this.capture({}, signal), this.tree(signal, seen.view === undefined)]);
+    let [frame, tree] = fresh ? [fresh.frame, undefined] : await Promise.all([this.capture({}, signal), this.tree(signal, seen.view === undefined)]);
+    if (!fresh && interruptedWalk(tree)) {
+      // A stalled read says nothing about the field. Nothing has been written, so read once more.
+      await this.admit(window, signal);
+      [frame, tree] = await Promise.all([this.capture({}, signal), this.tree(signal, seen.view === undefined, recoveryWalk)]);
+    }
     const map = fresh ? frame.controls : this.project(frame, tree);
     const current = unique(map, target.label, 'Edit');
     const edit = editOf(current);
@@ -884,9 +892,9 @@ export class LiveWindow implements Surface {
         let binding = this.matchLiveControl(seen, now, tree, bound);
         // During a repaint pixels and UIA may arrive separately. If one still
         // matches, renew both reads once. Never retry input or accept a moved control.
-        if (bound.selectable && sameView(seen, now)) {
-          const lostTree = !binding && interruptedWalk(tree) && identical(seen.grid, now.grid);
-          const repaint = binding && checkRoute && !identical(seen.grid, now.grid);
+        if (sameView(seen, now)) {
+          const lostTree = !binding && interruptedWalk(tree);
+          const repaint = bound.selectable && binding && checkRoute && !identical(seen.grid, now.grid);
           if (lostTree || repaint) {
             await this.admit(seen.window, signal, step);
             // Only a stalled accessibility read gets extra time on the second pass.

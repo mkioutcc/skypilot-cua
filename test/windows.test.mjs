@@ -3,11 +3,11 @@ import { mkdtemp, rm, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import assert from 'node:assert/strict';
-import { nextStep, withPanel } from './fixture.mjs';
+import { nextStep, skipDesktop, withPanel } from './fixture.mjs';
 import { invoke, withMcp } from './client.mjs';
 import { complete, told, withRouter } from './router.mjs';
 
-const windows = { skip: process.platform !== 'win32', timeout: 60000 };
+const windows = { skip: skipDesktop, timeout: 60000 };
 const click = mint => [{ click: [mint + 130, 250] }];
 const done = [{ done: 'clicked', proof: 'Verified' }];
 const json = (res, steps) => res.end(JSON.stringify(complete(steps)));

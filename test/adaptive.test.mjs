@@ -6,11 +6,11 @@ import { once } from 'node:events';
 import { createInterface } from 'node:readline';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { withPanel } from './fixture.mjs';
+import { skipDesktop, withPanel } from './fixture.mjs';
 import { invoke } from './client.mjs';
 import { stream, told, withRouter } from './router.mjs';
 
-const windows = {skip:process.platform !== 'win32',timeout:60000};
+const windows = {skip:skipDesktop,timeout:60000};
 const ask = { ask:'Inspect the control' };
 async function isolated(t) {
   const home = await mkdtemp(join(tmpdir(),'skypilot-methods-'));

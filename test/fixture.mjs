@@ -6,6 +6,10 @@ import { once } from 'node:events';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 
+/** These tests open windows, move the pointer and press keys, so they stay off a computer in use. */
+export const desktop = process.platform === 'win32' && !!(process.env.CI || process.env.SKYPILOT_TEST_DESKTOP);
+export const skipDesktop = !desktop && 'Opens windows. Runs on GitHub, or on Windows with SKYPILOT_TEST_DESKTOP=1.';
+
 /**
  * What a model that looks at the panel does next. SkyPilot asks again whenever the view changed, so counting requests is not enough.
  */

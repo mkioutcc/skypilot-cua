@@ -16,6 +16,7 @@ sealed class Trial : Form {
     [DllImport("user32.dll")] static extern bool IsIconic(IntPtr window);
     [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr window, out uint pid);
     volatile bool clicked;
+    bool tabbed;
     static readonly System.Diagnostics.Stopwatch clock = System.Diagnostics.Stopwatch.StartNew();
 
     static string ProgramOf(IntPtr window) {
@@ -202,6 +203,7 @@ sealed class Trial : Form {
             };
         } else if (args.Length == 2) {
             string mode = args[1];
+            tabbed = true;
             Controls.Clear();
             var tabs = new TabControl { Dock = DockStyle.Fill, SizeMode = TabSizeMode.Fixed, ItemSize = new Size(130, 44) };
             tabs.TabPages.Add("Start");
@@ -268,6 +270,15 @@ sealed class Trial : Form {
         var deadline = new Timer { Interval = 120000 };
         deadline.Tick += delegate { Close(); };
         deadline.Start();
+    }
+
+    // A screenshot can catch a tab page between erasing and drawing. Show only finished frames.
+    protected override CreateParams CreateParams {
+        get {
+            var settings = base.CreateParams;
+            if (tabbed) settings.ExStyle |= 0x02000000; // WS_EX_COMPOSITED
+            return settings;
+        }
     }
 
     void AddChoice(Button button, string text, int x, Color color) {

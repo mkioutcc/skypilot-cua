@@ -12,8 +12,9 @@ Windows-first desktop voice and visual agent (`skypilot-cua` on npm) with CLI an
 ## Build and test
 
 - Edit sources under `src/` and compile to `dist/` with `npm run build`. `dist/` is gitignored and regenerated on `npm test`, `prepare`, and `prepublishOnly`.
+- Never run desktop tests on the maintainer's computer: they open windows, move the pointer and press keys while they work. `npm test` skips them unless `CI` or `SKYPILOT_TEST_DESKTOP` is set. Verify Windows changes by pushing a branch and reading the `Test` workflow (`.github/workflows/test.yml`), which runs them on `windows-2025` for every pull request and on `workflow_dispatch`.
 - Run `npm test` with its built-in `--test-concurrency=1` setting. `test/som.test.mjs` enforces a warm median latency under 25 ms and flakes when competing with parallel builds or heavy CPU load.
-- Windows GUI and Cua Driver tests skip automatically on non-Windows hosts; `ubuntu-latest` CI runs only the cross-platform suite.
+- Desktop tests skip on non-Windows hosts. The publish workflow runs on `ubuntu-latest` and covers only the cross-platform suite, so wait for the `Test` workflow on `main` before tagging a release.
 
 ## Packaging and release
 
