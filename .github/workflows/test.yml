@@ -4,7 +4,7 @@ name: Test
 on:
   pull_request:
   push:
-    branches: [main, ci/windows-tests]
+    branches: [main]
   workflow_dispatch:
 
 concurrency:
