@@ -12,7 +12,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [windows-2025]
-        part: [tabs1, tabs2, tabs3, bar1, bar2, app1, app2, rest1, rest2]
+        part: [batch1, batch2, batch-old, speech, rest1, rest2, rest3]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -44,20 +44,38 @@ jobs:
       - run: npm ci
       - run: node -e "import('electron').then(()=>console.log('electron ready'))"
       - run: npm run build
-      - if: startsWith(matrix.part, 'tabs') || startsWith(matrix.part, 'bar')
+      - if: startsWith(matrix.part, 'batch')
         shell: pwsh
         run: |
-          node test/probe-trace.mjs
-          $file, $pattern, $rounds = if ('${{ matrix.part }}'.StartsWith('tabs')) { 'test/interaction.test.mjs', 'explicit destination|learned route', 15 } else { 'test/app.test.mjs', 'typed in the bar learns', 20 }
-          $env:SKY_WHY = "$env:RUNNER_TEMP\why.log"
+          if ('${{ matrix.part }}' -eq 'batch-old') { git fetch -q --depth 1 origin main; git show FETCH_HEAD:test/Panel.cs > test/Panel.cs }
+          node test/probe-batch.mjs
+          node --check test/adaptive.test.mjs
           $failed = 0
-          foreach ($i in 1..$rounds) {
-            Remove-Item $env:SKY_WHY -ErrorAction Ignore
-            $out = node --test --test-name-pattern=$pattern $file 2>&1
-            if ($LASTEXITCODE) { $failed++; "FAILED round $i"; $out | Select-String '✖|Expected|actual|expected|^\s+[+-] ' | Select-Object -First 14; Get-Content $env:SKY_WHY -ErrorAction Ignore }
+          foreach ($i in 1..30) {
+            $out = node --test --test-name-pattern='two WinForms fields' test/adaptive.test.mjs 2>&1
+            if ($LASTEXITCODE) { $failed++; "FAILED round $i"; if ($failed -le 3) { $out } }
           }
-          "RESULT $failed / $rounds failed"
-          exit [int]($failed -gt 0)
+          "RESULT $failed / 30 failed"
+      - if: matrix.part == 'speech'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $sw = [Diagnostics.Stopwatch]::StartNew()
+          Add-WindowsCapability -Online -Name 'Language.TextToSpeech~~~zh-TW~0.0.1.0' | Out-String
+          "voice capability: $($sw.Elapsed.TotalSeconds)s"; $sw.Restart()
+          @"
+          Add-Type -AssemblyName System.Speech
+          `$v = New-Object System.Speech.Synthesis.SpeechSynthesizer
+          `$v.GetInstalledVoices() | ForEach-Object { `$_.VoiceInfo.Name + ' ' + `$_.VoiceInfo.Culture.Name }
+          Get-ChildItem 'HKLM:\SOFTWARE\Microsoft\Speech_OneCore\Voices\Tokens' | ForEach-Object { `$_.PSChildName }
+          `$zh = `$v.GetInstalledVoices() | Where-Object { `$_.VoiceInfo.Culture.Name -eq 'zh-TW' } | Select-Object -First 1
+          if (`$zh) { `$v.SelectVoice(`$zh.VoiceInfo.Name); `$f = New-Object System.Speech.AudioFormat.SpeechAudioFormatInfo 16000,([System.Speech.AudioFormat.AudioBitsPerSample]::Sixteen),([System.Speech.AudioFormat.AudioChannel]::Mono)
+            New-Item -ItemType Directory -Force .audit | Out-Null; `$v.SetOutputToWaveFile("`$PWD\.audit\say0.wav",`$f); `$v.Speak('SAYTEXT'); `$v.Dispose(); 'wav written' }
+          "@.Replace('SAYTEXT', (Get-Content test/say-probe.txt -Raw -Encoding utf8).Trim()) | Set-Content "$env:RUNNER_TEMP\say.ps1" -Encoding utf8BOM
+          powershell -NoProfile -File "$env:RUNNER_TEMP\say.ps1"
+          node -e "import('./dist/app/speech-model.js').then(m=>m.fetchSpeech('light',()=>{},AbortSignal.timeout(600000))).then(()=>console.log('model ready'))"
+          "model: $($sw.Elapsed.TotalSeconds)s"
+          foreach ($i in 1..5) { node --test --test-name-pattern='PTT leaves Settings|global PTT wakes|muting drops|speech becomes' test/app.test.mjs }
       - if: startsWith(matrix.part, 'app')
         run: node --test --test-concurrency=1 test/app.test.mjs
       - if: startsWith(matrix.part, 'rest')
