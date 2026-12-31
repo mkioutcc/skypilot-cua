@@ -12,7 +12,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [windows-2025]
-        part: [stroke1, stroke2, mouse1, mouse2, mouse3, routes1, routes2, app1, app2]
+        part: [routes1, routes2, routes-min, routes-small]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -25,9 +25,10 @@ jobs:
           "session=$((Get-Process -Id $PID).SessionId) interactive=$([Environment]::UserInteractive) user=$env:USERNAME"
           Add-Type -AssemblyName System.Windows.Forms
           "before $([System.Windows.Forms.Screen]::PrimaryScreen.Bounds)"
-          try { Set-DisplayResolution -Width 1920 -Height 1080 -Force } catch { "resolution: $_" }
+          if ("${{ matrix.part }}" -ne "routes-small") { try { Set-DisplayResolution -Width 1920 -Height 1080 -Force } catch { "resolution: $_" } }
           Start-Sleep 2
           pwsh -NoProfile -c "Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.Screen]::AllScreens | ForEach-Object { `"after `$(`$_.Bounds)`" }"
+          if ("${{ matrix.part }}" -eq 'routes-min') { (New-Object -ComObject Shell.Application).MinimizeAll(); Start-Sleep 1 }
           Get-Process | Where-Object MainWindowTitle | Select-Object Id, ProcessName, MainWindowTitle | Format-Table | Out-String
       - name: Cua Driver
         shell: pwsh
@@ -56,4 +57,4 @@ jobs:
         shell: pwsh
         run: node --test --test-concurrency=1 (Get-ChildItem test/*.test.mjs | Where-Object Name -ne 'app.test.mjs').FullName
       - if: startsWith(matrix.part, 'routes')
-        run: node --test test/probe-routes.mjs
+        run: node test/probe-trace.mjs && node --test test/probe-routes.mjs

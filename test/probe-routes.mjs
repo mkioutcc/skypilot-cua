@@ -1,4 +1,4 @@
-import { readdir, writeFile } from 'node:fs/promises';
+import { appendFile, readdir, writeFile } from 'node:fs/promises';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtemp, rm, readFile } from 'node:fs/promises';
@@ -10,6 +10,9 @@ import { WebSocketServer } from 'ws';
 import { invoke, withMcp } from './client.mjs';
 import { complete, stream, told, withRouter } from './router.mjs';
 
+const why = join(tmpdir(), 'sky-why-' + process.pid + '.log');
+process.env.SKY_WHY = why;
+const dump = async (t, label) => { console.log('WHY== ' + label); for (const l of (await readFile(why,'utf8').catch(()=>'')).trim().split('\n')) console.log('WHY ' + l); };
 const windows = { skip: process.platform !== 'win32', timeout: 60000 };
 const done = { done: 'checked', proof: 'visible result' };
 const ref = (req, name) => {
@@ -30,6 +33,7 @@ async function run(t, layout, goal, answer, check) {
 
 for (let round = 0; round < 15; round++) {
 test('an explicit destination from a different request can use the learned graph, not after it is cleared', windows, async t => {
+  await rm(why,{force:true}); t.after(() => dump(t, t.name.slice(0,30)));
   const home = await mkdtemp(join(tmpdir(),'sky-graph-'));
   t.after(()=>rm(home,{recursive:true,force:true}));
   const env = { SKYPILOT_HOME:home };
@@ -54,6 +58,7 @@ test('an explicit destination from a different request can use the learned graph
 });
 
 test('a learned route survives a missing control read and reports an unconfirmed destination to the agent', windows, async t => {
+  await rm(why,{force:true}); t.after(() => dump(t, t.name.slice(0,30)));
   const home = await mkdtemp(join(tmpdir(),'sky-route-'));
   const previous = process.env.SKYPILOT_HOME;
   process.env.SKYPILOT_HOME = home;
@@ -109,6 +114,7 @@ test('a learned route survives a missing control read and reports an unconfirmed
         const steps=[]; const job = new Session({trace:(event,detail)=>{ if (event !== 'stream') steps.push(event+' '+JSON.stringify(detail)); },model,execute:true,instructions:'',maxTurns:5,timeoutMs:15000},goal);
         const result = await job.run(AbortSignal.timeout(20000),signal => WindowWorld.forApps(new Apps(driver),goal,
           [{app:'SkyPilotFixture'}],{launch:false,auto:false},signal));
+        await appendFile(why, 'END mode='+mode+' missed='+missed+' kind='+result.kind+' '+JSON.stringify(events)+'\n');
         if (!learn && !missed) { console.log('WHY2 mode='+mode+' observed='+observed+' events='+JSON.stringify(events)); for (const s of steps) console.log('WHY2 '+s); }
         if (!learn) assert.ok(missed, 'The test must interrupt a real control read');
         if (mode === 'clear') assert.equal(cleared?.code,0);
