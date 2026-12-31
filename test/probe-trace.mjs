@@ -13,8 +13,8 @@ const WHY = (...a) => { if (process.env.SKY_WHY) _append(process.env.SKY_WHY, Ma
 const DIFF = (a, b) => { const out = []; for (let i = 0; i < a.light.length; i++) if (Math.abs(a.light[i] - b.light[i]) > 3) out.push((i % a.columns) + ',' + Math.floor(i / a.columns) + ':' + a.light[i] + '>' + b.light[i]); return a.columns + 'x' + a.rows + '/' + b.columns + 'x' + b.rows + ' n=' + out.length + ' ' + out.slice(0, 60).join(' '); };
 `;
 await patch('dist/cua.js', [
-  [`const repaint = binding && checkRoute && !identical(seen.grid, now.grid);`,
-    `const repaint = binding && checkRoute && !identical(seen.grid, now.grid);
+  [`const repaint = bound.selectable && binding && checkRoute && !identical(seen.grid, now.grid);`,
+    `const repaint = bound.selectable && binding && checkRoute && !identical(seen.grid, now.grid);
                     if (checkRoute && (repaint || lostTree || !binding)) WHY('preflight', { repaint: !!repaint, lostTree: !!lostTree, binding: !!binding }, DIFF(seen.grid, now.grid));`],
   [`throw new Changed('The learned view changed before input.');`,
     `{ WHY('learned view changed', DIFF(seen.grid, now.grid)); throw new Changed('The learned view changed before input.'); }`],
