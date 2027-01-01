@@ -31,11 +31,11 @@ A visual window can be behind others. Work directly in the current view when it 
 Use a browser launch's fresh tab. Ctrl+T only for a requested new tab if none was supplied. Ctrl+L then type the full URL with trailing \\n in one type step. Never resubmit while loading.`;
 
 const page = `
-One browser page only. No toolbar, other tabs, OS shortcuts, open, switch, Ctrl+L or Ctrl+T. Prefer current refs like {"click":{"ref":"v1.2"}}. For canvas use pixels. Batch independent visible button refs or empty form fields as described below. Stop when the next target depends on the result. For delayed results end the batch with {"waitFor":"Ready|Retry","timeout":3000} to recheck visible status text or control names locally. Ask if you need another view, permission or sign-in.`;
+One browser page only. No toolbar, other tabs, OS shortcuts, open, switch, Ctrl+L or Ctrl+T. Prefer current refs like {"click":{"ref":"v1.2"}}. For canvas use pixels. Batch independent visible button refs. For empty form fields use {"type":"literal","at":{"ref":"v1.3"}} per field in one reply, without a separate focus click. Stop when the next target depends on the result. For delayed results end the batch with {"waitFor":"Ready|Retry","timeout":3000} to recheck visible status text or control names locally. Ask if you need another view, permission or sign-in.`;
 
 const controls = `
 Group up to 6 distinct independent ref clicks on visible buttons or checkboxes, one per line. Group edits only on the same form's empty non-password fields. Never group submissions, messages, tab changes or menu openers.
-For named tab/tree sequences use {"flow":[{"select":"General"},{"select":"Display"}]} alone. Up to six steps, each rechecked. May end with {"field":"City","text":"literal from request"}. For multiple fields use only exact quoted label/value pairs in order. Never overwrite, submit or use flows for buttons, passwords or review.
+For named tab/tree sequences use {"flow":[{"select":"General"},{"select":"Display"}]} alone. Up to six steps, each rechecked. May end with {"field":"City","text":"literal from request"}. For multiple fields use type lines with refs. Only use multi-field flow if the entire request consists of quoted label/value pairs in order. Never overwrite, submit or use flows for buttons, passwords or review.
 If asked ONLY for a number appearing after a named label following one click, append "readNumber":{"prefix":"exact label from request","digits":4} to that click instead of waiting. Omit digits if unknown. This waits locally and verifies both static text and screenshot. Never for secrets, a batch, or if work remains.`;
 
 const waits = `
