@@ -38,7 +38,7 @@ class Fake {
   async close() { this.closed = true; }
 }
 
-async function play(replies, world, { goal = 'task', during, options = {}, stage, talk, ledger, speaking } = {}) {
+async function play(replies, world, { goal = 'task', during, options = {}, stage, talk, ledger, speaking, effort } = {}) {
   let session, result;
   const requests = [];
   await withRouter((res, n, data) => {
@@ -47,7 +47,7 @@ async function play(replies, world, { goal = 'task', during, options = {}, stage
     if (typeof reply === 'function') return reply(res, session);
     return stream(res, reply);
   }, async env => {
-    session = new Session({ model: async () => ({ url: env.SKYPILOT_BASE_URL + '/responses', model: 'fixture', apiKey: env.SKYPILOT_API_KEY }),
+    session = new Session({ model: async () => ({ url: env.SKYPILOT_BASE_URL + '/responses', model: 'fixture', apiKey: env.SKYPILOT_API_KEY, effort }),
       execute: true, instructions: '', maxTurns: 12, timeoutMs: 15000, ...options }, goal, { stage, talk, ledger, speaking });
     const pending = session.run(new AbortController().signal, async () => world);
     await during?.(session, requests);
@@ -56,6 +56,40 @@ async function play(replies, world, { goal = 'task', during, options = {}, stage
   return { result, requests, session };
 }
 const sent = world => world.sent.map(s => s.kind);
+
+test('adaptive effort carries a single next check on the action without an extra request or a durable plan', async () => {
+  const world = new Fake('window');
+  const next = {effort:'low',goal:'check selection',check:'green indicator'};
+  const {requests,session,result} = await play([
+    [{click:[12,34],next}],[{click:[13,35]}],[{done:'checked',proof:'visible indicator'}],
+  ],world,{effort:'adaptive'});
+  assert.equal(result.kind,'done');
+  assert.deepEqual(sent(world),['click','click']);
+  assert.deepEqual(requests.map(r=>r.reasoning.effort),['high','low','high']);
+  assert.deepEqual(result.metrics.samples.map(s=>s.effort),['high','low','high']);
+  assert.match(told(requests[1]),/green indicator/);
+  assert.doesNotMatch(JSON.stringify([requests[2],session.talk,result.metrics]), /green indicator/);
+});
+
+test('corrections, stale refs in a plan and uncertain delivery keep recovery at high with no automatic replay', async () => {
+  for(const mode of ['correct','ref','uncertain']) {
+    let session;
+    const world=new Fake('window',async()=>{
+      if(mode==='correct')session.steer('stop after the first selection');
+      if(mode==='uncertain')throw new NeedsDesktop('Receipt lost.');
+    });
+    world.views.get('notepad').assist = async () => { throw new NeedsDesktop('Receipt lost.'); };
+    const next={effort:'low',goal:mode==='ref'?'press v1.2':'next part',check:'tentative-only'};
+    const {requests,result}=await play([[{click:[12,34],next}],[{ask:'Check current state'}]],world,
+      {effort:'adaptive',during:s=>{session=s;}});
+    assert.equal(result.kind,'blocked');
+    assert.deepEqual(requests.map(r=>r.reasoning.effort),['high','high']);
+    assert.doesNotMatch(told(requests[1]),/tentative-only/);
+    if(mode==='correct') assert.match(told(requests[1]),/stop after the first selection/);
+    if(mode==='uncertain') assert.equal(result.metrics.uncertainInputs,1);
+    assert.deepEqual(sent(world),mode==='uncertain'?[]:['click']);
+  }
+});
 
 test('unchanged text and an uncertain Enter are inspected rather than blindly repeated',async()=>{
   for(const step of [{type:'cmd'},{key:'enter'}]){

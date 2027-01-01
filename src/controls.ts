@@ -37,7 +37,8 @@ function subtreeEnds(elements: { depth?: number }[]) {
 
 export type CropSource = 'frame' | 'native';
 export type Control = { addressBar?: boolean; ref: string; role: string; label: string; selected?: boolean; toggle?: boolean; selectable: boolean; rect: Rect };
-export type Controls = { blankTab?: boolean; readonly pageUrl?: string; app: string; title: string; width: number; height: number; items: Control[]; texts: string[] };
+export type Controls = { blankTab?: boolean; readonly pageUrl?: string; readonly pageStatus?: boolean;
+  app: string; title: string; width: number; height: number; items: Control[]; texts: string[] };
 export const center = (r: Rect): Point => [Math.floor(r.x + r.width / 2), Math.floor(r.y + r.height / 2)];
 export const contains = (r: Rect, [x, y]: Point) => x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height;
 
@@ -48,6 +49,9 @@ type ElementHandle = { token: string; revision: number };
 const clickable = new WeakMap<Control, ElementHandle>();
 const toggleFrames = new WeakMap<Control, z.infer<typeof bounds>>();
 export const clickHandle = (control: Control) => clickable.get(control);
+const pageButtons = new WeakMap<Control, string>();
+export function bindPageButton(item: Control, selector: string) { pageButtons.set(item, selector); }
+export const pageButton = (item: Control) => pageButtons.get(item);
 // Local evidence only. A document body or a site URL must not become an instruction,
 // a log entry or a persistent identifier in cleartext.
 const documents = new WeakMap<Controls, (text: string) => boolean>();

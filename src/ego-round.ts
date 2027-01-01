@@ -2,15 +2,15 @@ import type { Control } from './controls.js';
 import type { Chord, Input } from './contract.js';
 
 export type EgoTarget = { space: string; label: string };
-type PageElement = Omit<Control, 'ref'> & { selector: string; value?: string };
+type PageElement = Omit<Control, 'ref'> & { selector: string; value?: string; plainButton?: boolean };
 export type PageState = {
   url: string; title: string; document: number; width: number; height: number;
-  x: number; y: number; max: number; focus: string; elements: PageElement[];
+  x: number; y: number; max: number; focus: string; elements: PageElement[]; status?: string[];
 };
 export type Request = EgoTarget & {
   path?: string; spaceId?: number;
   action?: { step: Input; fill: boolean; element?: PageElement; method?: string;
-    expected: Omit<PageState, 'elements'>; pixels?: string };
+    expected: Omit<PageState, 'elements' | 'status'>; pixels?: string };
 };
 type PointerOptions = { label: string; button?: string; clickCount?: number };
 type Page = {
@@ -88,13 +88,30 @@ export async function browserRound(request: Request) {
       if (x < 0 || y < 0 || x+width > innerWidth || y+height > innerHeight || width < 5 || height < 5 ||
           !node.checkVisibility({opacityProperty:true,visibilityProperty:true}) ||
           !node.contains(document.elementFromPoint(x+width/2,y+height/2))) continue;
+      const plainButton = node instanceof HTMLButtonElement && (!role || role === 'button') && !node.form &&
+        (!node.hasAttribute('type') || node.type === 'button') && !node.matches(
+          '[form],[formaction],[aria-haspopup],[aria-expanded],[popovertarget],[commandfor],[aria-pressed]');
       elements.push({role: isTab ? 'TabItem' : box ? 'CheckBox' : edit ? 'Edit' : node.tagName === 'A' ? 'Hyperlink' : 'Button',
+        plainButton:plainButton || undefined,
         label:name, rect:{x,y,width,height}, selected, toggle:!isTab && !edit && selected !== undefined || undefined,
         selectable:isTab && selected !== undefined, selector:selector(node), value:edit ? node.value : undefined});
     }
+    // Only visible, static status labels. Never inspect field values or infer
+    // disappearance from this bounded subset of the page.
+    const status: string[] = [];
+    const labels = document.querySelectorAll<HTMLElement>('output,[role=status],[role=alert],[aria-live=polite],[aria-live=assertive]');
+    if (labels.length <= 32) for (const node of labels) {
+      if (node.childElementCount || node.isContentEditable || node.closest('input,textarea,select,button,[inert],[hidden],[aria-hidden=true]')) continue;
+      const {x,y,width,height} = node.getBoundingClientRect();
+      if (x < 0 || y < 0 || x+width > innerWidth || y+height > innerHeight || width < 5 || height < 5 ||
+          !node.checkVisibility({opacityProperty:true,visibilityProperty:true}) ||
+          document.elementFromPoint(x+width/2,y+height/2) !== node) continue;
+      const text = node.innerText.trim();
+      if (text && text.length < 256) status.push(text);
+    }
     return { url:location.href, title:document.title.slice(0,512), document:performance.timeOrigin, width:innerWidth, height:innerHeight,
       x:scrollX, y:scrollY, max:Math.max(0,(document.scrollingElement?.scrollHeight ?? 0)-innerHeight),
-      focus:selector(document.activeElement), elements };
+      focus:selector(document.activeElement), elements, status:labels.length <= 32 ? status : undefined };
   });
   if (!action) {
     const state = await inspect();
@@ -112,7 +129,7 @@ export async function browserRound(request: Request) {
     if (createHash('sha256').update(await readFile(path)).digest('hex') !== action.pixels) return {error:'changed'};
   }
   const { step, element, expected } = action;
-  const { elements, ...current } = await inspect();
+  const { elements, status:_, ...current } = await inspect();
   if (url !== current.url || Object.keys(expected).some(k => {
     const key = k as keyof typeof current;
     return expected[key] !== current[key];

@@ -4,6 +4,7 @@ import { z } from 'zod';
 import type { ResponsesSocket, StreamEvent } from './socket.js';
 import type { RequestEvent } from './timing.js';
 import { chatEndpoint, type ModelConfig } from './config.js';
+import { wireEffort } from './effort.js';
 import type { CacheRetention, Preferences } from './preferences.js';
 import { AgentError, groupKeys, StepError } from './contract.js';
 
@@ -215,6 +216,7 @@ function reportUsage(value: unknown, chat: boolean, report: Request['onUsage']) 
 
 function payloadFor(config: ModelConfig, request: Request, cacheKey?: string, cacheRetention?: CacheRetention) {
   const { talk, image } = request;
+  const effort = wireEffort(config.effort);
   const common = { model:config.model, ...(config.priority ? { service_tier:'priority' } : {}) };
   if (chatEndpoint(config.url)) {
     const messages = talk.map(({role,text}, i) => ({
@@ -224,7 +226,7 @@ function payloadFor(config: ModelConfig, request: Request, cacheKey?: string, ca
       ] : text,
     }));
     return { ...common, messages:[{role:'system',content:request.instructions}, ...messages],
-      ...(config.effort ? { reasoning_effort: config.effort } : {}) };
+      ...(effort ? { reasoning_effort: effort } : {}) };
   }
   const input = talk.map(({ role, text }, i) => ({
     role, content: [
@@ -234,7 +236,7 @@ function payloadFor(config: ModelConfig, request: Request, cacheKey?: string, ca
   }));
   return {
     ...common, store: false, instructions: request.instructions, max_output_tokens: 6000, input,
-    ...(config.effort ? { reasoning: { effort: config.effort } } : {}),
+    ...(effort ? { reasoning: { effort } } : {}),
     ...(cacheKey ? { prompt_cache_key: cacheKey } : {}),
     ...(cacheRetention === '24h' ? { prompt_cache_retention: '24h' } : {}),
   };

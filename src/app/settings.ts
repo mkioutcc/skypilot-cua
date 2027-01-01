@@ -19,6 +19,7 @@ const zh = {
   chatHint: '這個網址使用 Chat Completions，透過 HTTP 串流回覆。',
   modelSpeed: '模型速度', default: '預設', fastest: '最快', fastestNote: '送出 service_tier = "priority"（優先處理，費用可能較高）。',
   effort: '思考層級', automatic: '自動', automaticNote: '不送出 reasoning.effort，由模型服務決定思考層級。',
+  adaptive: '動態調整', adaptiveNote: '規劃與更正用 high。模型可為下一步指定 low、medium 或 high，服務須支援這三種層級。',
   inheritedEffort: '沿用環境變數，送出 reasoning.effort = "{value}"。', effortNote: '送出 reasoning.effort = "{value}"。支援的層級依模型而異。',
   reload: '重新載入', loading: '正在讀取模型清單…', manual: '手動輸入…', customModel: '自訂模型 ID', useDefault: '沿用環境變數 · {name}',
   loadHint: '填好 API 網址和金鑰後，按「重新載入」取得清單。', chooseModel: '請選擇模型或輸入模型 ID。',
@@ -58,6 +59,7 @@ const en: typeof zh = {
   chatHint: 'This address uses Chat Completions with HTTP streaming.',
   modelSpeed: 'Model speed', default: 'Default', fastest: 'Fastest', fastestNote: 'Sends service_tier = "priority" for priority processing. This may cost more.',
   effort: 'Reasoning effort', automatic: 'Automatic', automaticNote: 'Omits reasoning.effort so the service decides how much to reason.',
+  adaptive: 'Adaptive', adaptiveNote: 'Planning and corrections use high. The model can choose low, medium or high for the next step. Your provider must support all three.',
   inheritedEffort: 'Sends reasoning.effort = "{value}" from the environment.', effortNote: 'Sends reasoning.effort = "{value}". Supported levels vary by model.',
   reload: 'Reload', loading: 'Loading models…', manual: 'Enter manually…', customModel: 'Custom model ID', useDefault: 'Environment · {name}',
   loadHint: 'Enter the API address and key, then select Reload.', chooseModel: 'Select a model or enter its ID.',
@@ -149,13 +151,13 @@ function selectPage(page: Page) {
 
 function speedSettings(isChat: () => boolean) {
   const select = el('select', { id: 'effort', name: 'effort', 'aria-describedby': 'effort-note' },
-    ...efforts.map(value => el('option', { value }, value || t.automatic)));
+    ...efforts.map(value => el('option', { value }, value === 'adaptive' ? t.adaptive : value || t.automatic)));
   const note = el('small', { id: 'effort-note', role: 'status' });
   select.value = state.effort;
   let speed = state.speed;
   const update = () => {
     const inherited = !state.model.hasKey && state.model.inherited?.effort;
-    const effort = select.value ? fill(t.effortNote, { value: select.value }) :
+    const effort = (select.value || inherited) === 'adaptive' ? t.adaptiveNote : select.value ? fill(t.effortNote, { value: select.value }) :
       inherited ? fill(t.inheritedEffort, { value: inherited }) : t.automaticNote;
     const detail = speed === 'fastest' ? effort + '\n' + t.fastestNote : effort;
     note.textContent = isChat() ? detail.replace('reasoning.effort', 'reasoning_effort') : detail;

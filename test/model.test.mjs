@@ -62,7 +62,10 @@ test('open-ended choices require comparing candidates, retaining details and exp
     assert.match(instructions, /open-ended.*compare.*before deciding/i);
     assert.match(instructions, /details.*say.*before leaving/i);
     assert.match(instructions, /explain.*choice.*done/i);
-    assert.match(instructions, /actively highlight them with \{"circle"/i);
+    if (world.pageOnly) {
+      assert.doesNotMatch(instructions, /\{"(?:circle|point|box|arrow|sketch)"/);
+      assert.match(instructions, /directly with done/);
+    } else assert.match(instructions, /actively highlight them with \{"circle"/i);
     assert.match(instructions, /add "show":true only when/i);
   }
 });

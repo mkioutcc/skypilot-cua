@@ -6,7 +6,7 @@ import { modelSocket, steerCapability, SteeredInterruptedError, think, type Conv
 import { matchingNumber, parseFlow, parseReadback, readNumber, resolveCondition, selected, type Condition, type Readback } from './flow.js';
 import { checkState, conditionCheck, waitForState, type ConditionCheck } from './condition.js';
 import { prepareReadback } from './ocr.js';
-import { center, clickHandle, contains, describe, diffControls, fieldPurpose, matchesValue, ground, partialSummary, pixelArea, sameControl, sanitizeLabel, toggleAt, toggleState, unique, type Control } from './controls.js';
+import { center, clickHandle, contains, describe, diffControls, fieldPurpose, matchesValue, ground, pageButton, partialSummary, pixelArea, sameControl, sanitizeLabel, toggleAt, toggleState, unique, type Control } from './controls.js';
 import { localIntent, pageHint, queryHint, toggleHint, type Intent } from './intent.js';
 import { windowRequest } from './targets.js';
 import { draftRequest, exactTask, fieldChanged, fieldMatches, sameWindow } from './workflow.js';
@@ -19,6 +19,8 @@ import { Timing, type RequestEvent } from './timing.js';
 import type { Trace } from './trace.js';
 import { Navigation } from './navigation.js';
 import { staticInstructions, turnDirectives } from './prompt.js';
+import { wireEffort } from './effort.js';
+import { handoffGuide, takeHandoff, type Handoff } from './handoff.js';
 import { cell, changedCells, dragEffect, identical, mostlySame, sameEvidence, sameView, type Frame, type Observation } from './view.js';
 import { AddressBlocked, opensTab } from './address.js';
 import { Progress } from './progress.js';
@@ -51,7 +53,7 @@ function missingView(text: string) {
 const submitLabel = /\b(?:send|submit|delete|remove|pay|buy|ok|confirm|save|close|cancel|publish|post|order|purchase|share|transfer|sign in|approve|allow|install|launch|menu)\b|送出|傳送|刪除|移除|付款|購買|確定|儲存|關閉|取消|發佈|發布|分享|轉帳|核准|允許|安裝|選單|下單|提交|發送|登入/iu;
 
 function ordinaryButton(item: Control) {
-  return item.role === 'Button' && !item.toggle && !!clickHandle(item);
+  return item.role === 'Button' && !item.toggle && !!(clickHandle(item) || pageButton(item));
 }
 
 function batchableControl(step: Input, item: Control): boolean {
@@ -71,7 +73,7 @@ function batchMatch(seen: Frame, state: Observation, step: Input, item: Control)
   const selectedTabs = (items: Control[]) => items.filter(c => c.role === 'TabItem' && c.selected).map(c => c.label);
   if (!isDeepStrictEqual(selectedTabs(before.items), selectedTabs(after.items))) return;
   const current = unique(after, item.label, item.role);
-  if (current && sameControl(current, item) && batchableControl(step, current) &&
+  if (current && sameControl(current, item) && pageButton(current) === pageButton(item) && batchableControl(step, current) &&
       isDeepStrictEqual(center(current.rect), center(item.rect))) return current;
 }
 
@@ -98,6 +100,7 @@ export class Session {
   private phaseSince = performance.now();
   private active = '';
   private model?: RelayConfig;
+  private handoff?: Handoff;
   private socket?: ResponsesSocket;
   private computer?: Computer;
   // Ephemeral data for one decision only. Never record tool output in the ledger.
@@ -115,7 +118,7 @@ export class Session {
   private readonly stats = {
     focusedFrames: 0, lensMs: 0, foregroundLoans: 0, recoveredViews: 0, grounded: 0, captures: 0, reusedFrames: 0, decodeMs: 0,
     firstActionMs: null as number | null, observeMs: 0, inputMs: 0, uiaMs: 0,
-    directSteps: 0, flowSteps: 0, verifiedNumbers: 0, readbackMs: 0, readsInView: 0,
+    directSteps: 0, flowSteps: 0, verifiedNumbers: 0, readbackMs: 0, readsInView: 0, handoffs: 0,
     terminalSubmissions: 0, terminalReady: 0, terminalWaitMs: 0, terminalReadback: '' as '' | 'uia' | 'ocr',
     localCompletions: 0, verifiedFields: 0, conditionWaits: 0, eventWakeups: 0, batchedKeys: 0,
     verifiedActions: 0, batchedRefs: 0, methodHits: 0, methods: {} as Record<string, number>,
@@ -150,6 +153,7 @@ export class Session {
     if (this.stopping.signal.aborted || this.phase === 'closing') throw new AgentError('This task has already ended.');
     this.navigation?.cancel(false);
     this.toolResult = undefined;
+    this.handoff = undefined;
     this.corrections.push(correction);
     this.ledger.recordCorrection(correction);
     this.pendingSteers.push(correction);
@@ -250,6 +254,7 @@ export class Session {
         if (catalogue.status === 'rejected') throw catalogue.reason;
       } else world = await arrive(signal);
       this.rules = staticInstructions(world, this.options.instructions, this.computer?.guide(false));
+      if (this.model.effort === 'adaptive') this.rules += handoffGuide;
       outcome = await this.loop(world, signal);
       signal.throwIfAborted();
     } catch (error) {
@@ -518,6 +523,12 @@ export class Session {
       target.window_id === extra.window && (frame.window === undefined || frame.window === extra.window)
       ? '\n' + extra.text : '\n[The selected window changed. Previous tool data was not attached.]';
     if (!this.model) throw new AgentError('No model is set up.');
+    const hint = this.handoff;
+    this.handoff = undefined;
+    const model = hint ? { ...this.model, effort: hint.effort } : this.model;
+    const plan = hint ? '\n[Tentative previous plan only. Check current evidence and instructions.] ' +
+      JSON.stringify({goal:hint.goal, check:hint.check}) : '';
+    if (hint) this.stats.handoffs++;
     const items = crop?.items ?? frame.controls?.items ?? [];
     const relevant = items.some(i => (i.selectable || i.role === 'Edit' || i.role === 'Button') && this.words.text.includes(i.label));
     const surface = this.surface(world);
@@ -532,18 +543,18 @@ export class Session {
     const context = this.turns === 1 && world.startContext?.();
     const start = context ? `\n[${context}]` : '';
     const view = (uiDiff ? uiDiff + '\n' : '') + now + displays + destination + pinned + start + (this.turns === 1 && world.note ? `\n[${world.note}]` : '') +
-      (this.computer?.context ?? '') + attachment + '\n' + directives;
+      (this.computer?.context ?? '') + attachment + plan + '\n' + directives;
     const talk = this.ledger.buildMessages(this.words.final ? this.words.text : '', this.corrections, [], view);
     const turn = this.turns;
     const onStream = (reason: StreamEvent) => this.trace('stream', { turn, reason });
     const request = { instructions: this.rules, cacheKey: this.ledger.id, talk, image: image.data ? image : undefined, onStream,
       onUsage: (usage: TokenUsage) => this.countTokens(usage) };
-    const record = this.timing.record(this.turns, Buffer.byteLength(image.data, 'base64'));
+    const record = this.timing.record(this.turns, Buffer.byteLength(image.data, 'base64'), wireEffort(model.effort));
     const report = (event: RequestEvent) => {
       if (event === 'request' || event === 'connected' || event === 'headers') this.steerPhase = 'thinking';
       record(event);
     };
-    yield* think(this.model, request, signal, report, this.socket, this.options.execute && world.kind === 'window' && !frame.screen);
+    yield* think(model, request, signal, report, this.socket, this.options.execute && world.kind === 'window' && !frame.screen);
   }
 
   /** Repaints are wakeups, never proof. Bound both the number of reads and the
@@ -874,6 +885,8 @@ export class Session {
         for (const [name, surface] of world.views) if (surface.primaryDisplay) inspected.add(name);
       }
       const initialView = this.active;
+      const initialCorrections = this.corrections.length;
+      let nextPlan: Handoff | undefined;
       const drags: Extract<Input, { kind: 'drag' }>[] = [];
       let interrupted = false;
       let uncertainDelivery = false;
@@ -961,6 +974,11 @@ export class Session {
             turn.throwIfAborted();
             if (!local) this.toolResult = undefined;
           }
+          if (!local && this.model?.effort === 'adaptive' && raw && typeof raw === 'object' && 'next' in raw) {
+            const { action, hint } = takeHandoff(raw);
+            raw = action;
+            nextPlan = hint;
+          }
           if (batch.size && !buttonsOnly && !(raw && typeof raw === 'object' && ('click' in raw || 'type' in raw || 'done' in raw || 'ask' in raw ||
               'waitFor' in raw || 'waitGone' in raw || 'watchRef' in raw))) {
             ended = 'look first';
@@ -993,6 +1011,7 @@ export class Session {
             const lease = this.options.computer?.lease;
             const held = lease?.held;
             const receipt = await this.computer.execute(command, signal, turn);
+            if (receipt.uncertain || !this.computer.observed) nextPlan = undefined;
             if (!held && lease?.held) this.stats.foregroundLoans++;
             const ms = Math.round(performance.now() - started);
             this.stats[reading ? 'observeMs' : 'inputMs'] += ms;
@@ -1238,7 +1257,16 @@ export class Session {
           if (!reuse) this.enter('thinking');
         }
         confused = steeredRetries = 0;
+        // Never downgrade recovery or infer completion from a hint. Corrections
+        // invalidate even a hint produced later in the same streamed batch.
+        if (nextPlan && written.length && final && !finish && !submitted && !turn.aborted &&
+            !interrupted && !assisted && !steps.some(s => s.kind === 'review' ||
+              (s.kind === 'key' && s.chord.key === 'enter') || (s.kind === 'type' && /[\r\n]/.test(s.text))) &&
+            initialCorrections === this.corrections.length && ended !== 'layout changed' && ended !== 'look first') {
+          this.handoff = nextPlan;
+        }
       } catch (error) {
+        this.handoff = undefined;
         remaining = [];
         task = undefined;
         fromMemory = false;
@@ -1355,6 +1383,7 @@ export class Session {
       if (watch && !revision.aborted) {
         const { name, check, deadline } = watch;
         const outcome = await followAction(this.stage, name, () => this.watch(world, seen, frame, check, deadline, signal));
+        if (outcome.result !== 'observed') this.handoff = undefined;
         frame = outcome.frame;
         this.tell('user', '[Window condition: ' + outcome.result + '. Inspect the current view. No input was repeated.]');
       }
@@ -1381,6 +1410,7 @@ export class Session {
         frame = await this.until(world, frame, settled, revision, signal, [50, 110, 220, 420]);
         for (const [index, item] of batchedToggles.entries()) {
           const current = item.selected === undefined ? undefined : state(frame, item);
+          if (current === undefined || current === item.selected) this.handoff = undefined;
           if (current !== undefined && !assisted && !revision.aborted) {
             // Readback-only rounding must not teach a different input route.
             if (!readback || toggleState(frame.controls, item) === current) {
@@ -1411,7 +1441,10 @@ export class Session {
           return field && sameWindow(seen, frame) && sameControl(field, item) && matchesValue(field, text);
         }).length;
         this.stats.verifiedFields += confirmed;
-        if (confirmed !== edits.length) fact += ' Field write unconfirmed. Inspect the current values before acting.';
+        if (confirmed !== edits.length) {
+          this.handoff = undefined;
+          fact += ' Field write unconfirmed. Inspect the current values before acting.';
+        }
       }
       // One observation per batch. Local pixel differences are hints for the
       // model, never a reason to interrupt, replay, or reject a stroke.
@@ -1498,7 +1531,7 @@ export class Session {
         // A label can arrive well after the click receipt. Poll only while missing,
         // then require the usual independent OCR and stable visual confirmation.
         const spec = readback;
-        if ((reader || late) && seen.controls && frame.controls && !matchingNumber(frame.controls.texts, spec) &&
+        if ((reader || late || seen.controls?.pageStatus) && seen.controls && frame.controls && !matchingNumber(frame.controls.texts, spec) &&
             !matchingNumber(seen.controls.texts, spec) && !expected && !batchedToggles.length) {
           frame = (await this.watch(world, seen, frame, map => !!matchingNumber(map.texts, spec), start + 2000, signal)).frame;
           if (await this.hasPendingSteers()) { this.tell('user', '[' + revisedReadback + ']'); continue; }
@@ -1569,9 +1602,11 @@ export class Session {
         frame = confirmed;
         task = undefined;
       }
+      if (requestedNumber || (remaining.length === 0 && condition && fact) || ended === 'tab exists') this.handoff = undefined;
       if (fact) this.tell('user', `[${fact}]`);
       if (revision.aborted || !final || await this.hasPendingSteers()) { remaining = []; continue; }
       if (progress.observe(this.active, frame, steps)) {
+        this.handoff = undefined;
         this.stats.strategyChanges++;
         this.tell('user', '[Repeated actions returned to the same visible state. Check what is already selected or open. Consider another target or shortcut. Do not replay an uncertain action.]');
       }
@@ -1616,6 +1651,7 @@ export class Session {
         // Without this, a dialog that closed after Save looks to the model as if nothing had happened yet.
         if (!fact) this.tell('user', `[Sent: ${acted} ${acted === 1 ? 'step' : 'steps'}, and the view changed. The result is not verified yet; do not send them again. Check the new image for errors and the requested result.]`);
       }
+      if (unconfirmed.length) this.handoff = undefined;
       const click = steps.length === 1 && steps[0];
       if (click && click.kind === 'click' && !click.hold.length && acted && !assisted && !interrupted && !batchedToggles.length && !requestedNumber &&
           !expected && !reuse && initialView === this.active && sameView(seen, frame) && sameWindow(seen, frame) &&

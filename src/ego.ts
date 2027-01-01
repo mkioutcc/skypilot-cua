@@ -5,7 +5,7 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { delimiter, isAbsolute, join } from 'node:path';
 import { AgentError, StepError, type App, type Input } from './contract.js';
-import { bindPageField, center, type Control } from './controls.js';
+import { bindPageButton, bindPageField, center, type Control } from './controls.js';
 import { browserRound, type EgoTarget, type PageState, type Request } from './ego-round.js';
 import { Methods } from './methods.js';
 import { isEgo } from './targets.js';
@@ -89,14 +89,15 @@ class EgoPage implements Surface {
     const {width,height} = state;
     const version = ++this.serial;
     const items = state.elements.map((e,i) => {
-      const {selector:_,value,...meta} = e;
+      const {selector,plainButton,value,...meta} = e;
       const item = {...meta,ref:'v'+version+'.'+(i+1)};
       this.elements.set(item,e);
+      if (plainButton) bindPageButton(item,selector);
       if (value !== undefined) bindPageField(item,text => value === text);
       return item;
     });
     return {width,height,scroll:{y:state.y,max:state.max},document:state.document,
-      controls:{app:'ego',title:hash(state.url),width,height,texts:[],items}};
+      controls:{app:'ego',title:hash(state.url),width,height,texts:state.status ?? [],pageStatus:!!state.status,items}};
   }
 
   async readState(signal: AbortSignal) {
@@ -150,7 +151,7 @@ class EgoPage implements Surface {
         (step.kind === 'key' && step.chord.key === 'r' && step.chord.hold.join() === 'ctrl' && !step.following?.length))) {
       throw new Changed('請重新觀察分頁後再操作。');
     }
-    const {elements,...expected} = seen.state;
+    const {elements,status:_,...expected} = seen.state;
     const method = target?.toggle && step.kind === 'click' && !step.hold.length ?
       this.methods.choose(seen.frame.controls!,target,['element','point'],new URL(seen.state.url).origin) : undefined;
     const pixels = !element && step.kind !== 'scroll' && step.kind !== 'key' ? seen.pixels : undefined;
