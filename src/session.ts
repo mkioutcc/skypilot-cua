@@ -126,7 +126,7 @@ export class Session {
     verifiedActions: 0, batchedRefs: 0, methodHits: 0, methods: {} as Record<string, number>,
     learnedRoutes: 0, reusedSteps: 0, verifiedSelections: 0, unexpectedSelections: 0,
     dragsWithLocalChange: 0, unconfirmedDrags: 0, uncertainInputs: 0, interruptedInputs: 0, strategyChanges: 0,
-    inputTokens: 0, cachedTokens: 0, outputTokens: 0,
+    inputTokens: 0, cachedTokens: 0, outputTokens: 0, usageReports: 0, cacheReports: 0,
   };
 
   constructor(
@@ -217,15 +217,32 @@ export class Session {
     this.stage.phase(phase);
   }
 
-  /** Some relays repeat a running total in every chunk, so a later report replaces an earlier one. */
-  private countTokens(usage: TokenUsage) {
-    for (const key of ['inputTokens', 'cachedTokens', 'outputTokens'] as const) {
-      const count = usage[key];
-      if (count === undefined) continue;
-      this.reportedUsage.add(key);
-      this.stats[key] += count - (this.turnUsage[key] ?? 0);
-      this.turnUsage[key] = count;
-    }
+  /** A detached stream can finish during a later turn, even after the end
+   * snapshot. Keep its counters and numeric request ID bound to its sender.
+   * Repeated cumulative chunks replace prior counts on that request only. */
+  private usageReporter(turn: number) {
+    const base = this.timing.status().requests, totals = this.turnUsage;
+    const reports = new Map<number, TokenUsage>();
+    return (usage: TokenUsage, ordinal = 1) => {
+      const request = base + ordinal;
+      const last = reports.get(request) ?? {};
+      let changed = false;
+      for (const key of ['inputTokens', 'cachedTokens', 'outputTokens'] as const) {
+        const count = usage[key];
+        if (count === undefined || count === last[key]) continue;
+        if (key === 'cachedTokens' && last[key] === undefined) this.stats.cacheReports++;
+        const delta = count - (last[key] ?? 0);
+        this.reportedUsage.add(key);
+        this.stats[key] += delta;
+        totals[key] = (totals[key] ?? 0) + delta;
+        last[key] = count;
+        changed = true;
+      }
+      if (!changed) return;
+      if (!reports.has(request)) this.stats.usageReports++;
+      reports.set(request,last);
+      this.trace('usage', { turn, request, ...last });
+    };
   }
 
   private tell(role: Message['role'], text: string) {
@@ -294,6 +311,8 @@ export class Session {
       terminalWaitMs: this.stats.terminalWaitMs, uncertainInputs: this.stats.uncertainInputs, captures: this.stats.captures,
       dragsWithLocalChange: this.stats.dragsWithLocalChange, unconfirmedDrags: this.stats.unconfirmedDrags,
       interruptedInputs: this.stats.interruptedInputs,
+      readsInView:this.stats.readsInView, handoffs:this.stats.handoffs, referenceViews:this.stats.referenceViews,
+      usageReports:this.stats.usageReports, cacheReports:this.stats.cacheReports,
       inputTokens: this.reportedUsage.has('inputTokens') ? this.stats.inputTokens : undefined,
       cachedTokens: this.reportedUsage.has('cachedTokens') ? this.stats.cachedTokens : undefined,
       outputTokens: this.reportedUsage.has('outputTokens') ? this.stats.outputTokens : undefined });
@@ -552,7 +571,7 @@ export class Session {
     const turn = this.turns;
     const onStream = (reason: StreamEvent) => this.trace('stream', { turn, reason });
     const request = { instructions: this.rules, cacheKey: this.ledger.id, talk, image: image.data ? image : undefined, reference, onStream,
-      onUsage: (usage: TokenUsage) => this.countTokens(usage) };
+      onUsage: this.usageReporter(turn) };
     const extraBytes = reference ? Buffer.byteLength(reference.data, 'base64') : 0;
     if (reference) {
       this.stats.referenceViews++;
@@ -1340,7 +1359,8 @@ export class Session {
         if (this.liveSteerReset) resetCompletion(preTurnSaid);
         const timing = local ? undefined : this.timing.samples.at(-1);
         this.trace('turn', { turn: this.turns, view: initialView, local, steps: steps.length, inputs: acted, ended,
-          transport: timing?.transport, firstTextMs: timing?.firstTextMs, validStepMs: timing?.validStepMs, ms: Math.round(performance.now() - began),
+          request:timing?.request, effort:timing?.effort, transport: timing?.transport, firstTextMs: timing?.firstTextMs,
+          validStepMs: timing?.validStepMs, ms: Math.round(performance.now() - began),
           ...this.turnUsage });
         if (written.length) this.tell('assistant', written.join('\n'));
       }

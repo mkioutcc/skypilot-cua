@@ -11,7 +11,7 @@ import { AgentError, groupKeys, StepError } from './contract.js';
 
 export type Message = { role: 'user' | 'assistant'; text: string };
 export type Request = { instructions: string; talk: Message[]; image?: { data: string; mimeType: string }; reference?: ReferenceImage; cacheKey?: string;
-  onStream?: (event: StreamEvent) => void; onUsage?: (usage: TokenUsage) => void };
+  onStream?: (event: StreamEvent) => void; onUsage?: (usage: TokenUsage, request?: number) => void };
 export type TokenUsage = { inputTokens?: number; cachedTokens?: number; outputTokens?: number };
 export type RelayConfig = ModelConfig & { transport?: Preferences['transport']; cacheRetention?: CacheRetention };
 
@@ -257,11 +257,13 @@ async function open(config: RelayConfig, request: Request, signal: AbortSignal, 
   const payload = payloadFor(config, request, cacheKey, retention);
   let response: Response;
   try {
-    const persistent = await socket?.request(payload, signal, request.onStream);
+    const persistent = await socket?.request(payload, signal, {
+      stream:request.onStream, sent:onRequest, completed:data => reportUsage(data,false,request.onUsage),
+    });
     // A cancelled upgrade wait hasn't sent a request. Count the actual create or HTTP fallback.
     signal.throwIfAborted();
-    onRequest?.();
     if (persistent) return persistent;
+    onRequest?.();
     response = await fetch(config.url, {
       method: 'POST', redirect: 'error', signal,
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${config.apiKey}` },
@@ -348,6 +350,7 @@ async function* texts(response: Response, chat: boolean, { onStream, onUsage }: 
       return;
     } else if (item.type === 'response.incomplete') {
       if (incompleteReason(item) !== 'steered') {
+        reportUsage(item.response, false, onUsage);
         onStream?.('incomplete');
         return;
       }
@@ -377,6 +380,7 @@ export async function* think(config: RelayConfig, request: Request, signal: Abor
 
 async function* streamSteps(config: RelayConfig, request: Request, signal: AbortSignal,
   report: ((event: RequestEvent) => void) | undefined, socket: ResponsesSocket | undefined, batchCursor: boolean): AsyncGenerator<unknown> {
+  let sent = 0;
   for (let attempt = 1; ; attempt++) {
     let scanner = new ObjectScanner();
     const deadline = AbortSignal.timeout(90000);
@@ -386,13 +390,18 @@ async function* streamSteps(config: RelayConfig, request: Request, signal: Abort
     let steered = false;
     try {
       signal.throwIfAborted();
-      response = await open(config, request, AbortSignal.any([signal, deadline]), socket, () => {
+      let ordinal = 0;
+      const tracked = { ...request, onUsage:(usage: TokenUsage) => request.onUsage?.(usage,ordinal) };
+      response = await open(config, tracked, AbortSignal.any([signal, deadline]), socket, () => {
+        ordinal = ++sent;
         requested = true;
         report?.('request');
       });
-      report?.(socket?.owns(response) ? 'connected' : 'headers');
+      const websocket = socket?.owns(response);
+      report?.(websocket ? 'connected' : 'headers');
       let started = false;
-      for await (const part of texts(response, chatEndpoint(config.url), request)) {
+      // A websocket's terminal frame is counted at the wire, including during drain.
+      for await (const part of texts(response, chatEndpoint(config.url), websocket ? { ...tracked, onUsage:undefined } : tracked)) {
         if (part.kind === 'steered') {
           steered = true;
           scanner = new ObjectScanner();

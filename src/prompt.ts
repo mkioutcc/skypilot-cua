@@ -64,7 +64,9 @@ const coreTools = new Map([
 ]);
 
 export function toolGuide(names: Iterable<string>) {
-  return Array.from(names, name => coreTools.has(name) ? `${name}(${coreTools.get(name)})` : name).join(', ');
+  // A driver may return tools in a different order after reconnecting. Keep
+  // equivalent catalogues byte-identical throughout a conversation.
+  return Array.from(names).sort().map(name => coreTools.has(name) ? `${name}(${coreTools.get(name)})` : name).join(', ');
 }
 
 const native = `

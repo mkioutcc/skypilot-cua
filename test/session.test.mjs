@@ -212,6 +212,8 @@ test('token counts add up over a task and appear per turn in the log', async () 
   assert.equal(result.kind, 'done', result.reason);
   const counts = ({ inputTokens, cachedTokens, outputTokens }) => [inputTokens, cachedTokens, outputTokens];
   assert.deepEqual(counts(result.metrics), [2500, 1000, 20]);
+  assert.equal(result.metrics.usageReports,2);
+  assert.equal(result.metrics.cacheReports,2);
   assert.deepEqual(traced.filter(([event]) => event === 'turn').map(([, detail]) => counts(detail)),
     [[1000, 0, 10], [1500, 1000, 10], [undefined, undefined, undefined]]);
   assert.deepEqual(counts(traced.find(([event]) => event === 'end')[1]), [2500, 1000, 20]);
@@ -1126,20 +1128,28 @@ async function socketRelay(t) {
 test('a fresh view proceeds before the old array finishes, discards late actions and drains after task completion', async t => {
   const {run} = await socketRelay(t);
   let tail, first;
-  const {world, requests, log} = await run('slow', (message, n, session, send, socket) => {
+  const {world, requests, log, result} = await run('slow', (message, n, session, send, socket) => {
     if (n === 1) {
       first = socket;
       tail = send;
       return send({type:'response.output_text.delta', delta:'{"steps":[{"click":[30,30]},{"zoom":[10,10,50,50]}'});
     }
-    send({type:'response.completed', response:complete([verified])});
+    send({type:'response.completed', response:{...complete([verified]),usage:{input_tokens:7,output_tokens:3}}});
   }, {connections:2});
   assert.equal(requests.length, 2);
+  assert.equal(result.metrics.inputTokens,7);
+  assert.equal(result.metrics.usageReports,1);
+  assert.equal(result.metrics.cacheReports,0);
   assert.equal(first.readyState, first.OPEN);
   const closed = once(first, 'close');
   tail({type:'response.output_text.delta', delta:',{"click":[45,45]}]}'});
-  tail({type:'response.completed', response:complete([])});
+  tail({type:'response.completed', response:{...complete([]),usage:{
+    input_tokens:2100,input_tokens_details:{cached_tokens:1024},output_tokens:16,
+  }}});
   await closed;
+  assert.deepEqual(log.filter(e=>e.event==='usage').map(({request,turn,inputTokens,cachedTokens})=>
+    [request,turn,inputTokens,cachedTokens]),[[2,2,7,undefined],[1,1,2100,1024]]);
+  assert.equal(result.metrics.inputTokens,7,'end snapshot is stable even when more accounting arrives');
   assert.deepEqual(world.sent.map(step => step.at), [[30,30]]);
   assert.deepEqual(log.filter(e => e.event === 'stream').map(e => [e.turn,e.reason]), [[1,'draining'],[1,'drained']]);
 });
