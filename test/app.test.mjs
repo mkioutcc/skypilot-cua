@@ -1,7 +1,7 @@
 // Starts the real desktop app with its own settings and channel, a local model server and a simulated microphone.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync, spawn } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { mkdtemp, readdir, readFile, rm, symlink, mkdir, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
@@ -91,6 +91,34 @@ test('starting an already running app in the background leaves it asleep', optio
     assert.equal(ownWindow(env.pid)?.visible, false);
     assert.equal((await invoke(['app'], env)).code, 0);
     assert.equal(ownWindow(env.pid)?.visible, true);
+  });
+});
+
+test('Windows login launches the app with a usable entry path and the background flag', {
+  ...options, skip: options.skip || (process.env.GITHUB_ACTIONS !== 'true' && 'Uses the Windows runner’s login settings.'),
+}, async () => {
+  const loginCommand = () => {
+    const key = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run';
+    const result = spawnSync('reg.exe', ['query', key, '/v', 'cc.mkiout.skypilot'], { encoding: 'utf8' });
+    return result.stdout.match(/REG_SZ\s+(.+)/)?.[1].trim();
+  };
+  assert.equal(loginCommand(), undefined, 'Never overwrite an existing login item.');
+  await withApp(() => assert.fail('No task was requested.'), async ({ env, bar, evaluate }) => {
+    await invoke(['app'], env);
+    await bar("document.getElementById('settings').click()");
+    const toggle = `[...document.querySelectorAll('#general label')].find(label => label.textContent.includes('登入 Windows'))?.querySelector('input')`;
+    await until(async () => (await evaluate('settings', `Boolean(${toggle})`))[0], 'the login switch');
+    await evaluate('settings', `${toggle}.click()`);
+    try {
+      const command = await until(async () => loginCommand(), 'the login command');
+      // Let Windows parse the exact registry string without starting a second desktop app.
+      const argv = execFileSync(process.execPath, ['-p', 'JSON.stringify(process.argv.slice(1))', '--', command],
+        { argv0: 'node', windowsVerbatimArguments: true, encoding: 'utf8' });
+      assert.deepEqual(JSON.parse(argv), [electron, resolve('dist/app/main.js'), '--background']);
+    } finally {
+      await evaluate('settings', `${toggle}.click()`);
+      await until(async () => loginCommand() === undefined, 'removal of the login command');
+    }
   });
 });
 

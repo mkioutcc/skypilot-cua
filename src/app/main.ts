@@ -25,6 +25,12 @@ import { Bar, Overlay } from './windows.js';
 
 const asset = (name: string) => fileURLToPath(new URL(`../../app/${name}`, import.meta.url));
 const main = fileURLToPath(import.meta.url);
+const appId = 'cc.mkiout.skypilot';
+
+function setStartWithWindows(openAtLogin: boolean) {
+  // Electron quotes each login argument itself, unlike the shortcut's raw command line.
+  app.setLoginItemSettings({ openAtLogin, path: process.execPath, args: [main, '--background'] });
+}
 
 /** Problems are written down without the user's requests or screen content. */
 function log(problem: unknown) {
@@ -64,11 +70,18 @@ const fromOverlay = z.discriminatedUnion('type', [
 async function begin(background: boolean) {
   const release = await hold((request, gone) => handle(request, gone));
   await app.whenReady();
-  app.setAppUserModelId('cc.mkiout.skypilot');
+  app.setAppUserModelId(appId);
   Menu.setApplicationMenu(null);
   const locale = process.env.SKYPILOT_LOCALE ?? app.getLocale();
   const text = texts(locale);
   let preferences = loadPreferences();
+  if (process.platform === 'win32' && preferences.startWithWindows && !process.env.SKYPILOT_HOME) {
+    // Match only this installation's old double-quoted command, respecting Windows startup settings.
+    const legacy = app.getLoginItemSettings({ path: process.execPath, args: [`"${main}"`, '--background'] });
+    if (legacy.openAtLogin && legacy.launchItems.some(item => item.name === appId && item.scope === 'user' && item.enabled)) {
+      setStartWithWindows(true);
+    }
+  }
   let settings: BrowserWindow | undefined;
   let quitting = false;
 
@@ -227,9 +240,7 @@ async function begin(background: boolean) {
           }
         }
         update(message.values);
-        if (before.startWithWindows !== preferences.startWithWindows) {
-          app.setLoginItemSettings({ openAtLogin: preferences.startWithWindows, path: process.execPath, args: [`"${main}"`, '--background'] });
-        }
+        if (before.startWithWindows !== preferences.startWithWindows) setStartWithWindows(preferences.startWithWindows);
         overlay.style(preferences.note);
         hello();
         return { ok: true, state: await state() };
@@ -387,7 +398,7 @@ async function begin(background: boolean) {
   for (const shortcut of bindShortcuts(preferences)) pendingOnFirstShow.push([fill(text.shortcutTaken, { shortcut }), 'problem']);
   // Lets people start the app like any other, without a terminal.
   const link = join(app.getPath('appData'), 'Microsoft/Windows/Start Menu/Programs/SkyPilot.lnk');
-  if (!process.env.SKYPILOT_HOME) shell.writeShortcutLink(link, 'create', { target: process.execPath, args: `"${main}"`, icon: asset('icon.ico'), iconIndex: 0, appUserModelId: 'cc.mkiout.skypilot', description: 'SkyPilot' });
+  if (!process.env.SKYPILOT_HOME) shell.writeShortcutLink(link, 'create', { target: process.execPath, args: `"${main}"`, icon: asset('icon.ico'), iconIndex: 0, appUserModelId: appId, description: 'SkyPilot' });
   if (!background) show();
   else if (!preferences.hidden && !preferences.autoHide) bar.show(false);
 }
