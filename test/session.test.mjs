@@ -696,6 +696,76 @@ test('asking for a schema preserves the selected window, coordinates and visual 
   assert.doesNotMatch(JSON.stringify(session.talk),/inputSchema/);
 });
 
+test('a single read and fresh visual target are available together without exposing the receipt to later turns', async t => {
+  const world = new Fake('window');
+  const surface = world.views.get('notepad');
+  surface.target = {pid:10,window_id:20};
+  const observe = surface.observe;
+  let reads = 0;
+  surface.observe = async () => ({...await observe(),data:reads ? 'AQ==' : 'AA=='});
+  t.mock.method(Driver.prototype,'tools',async () => [
+    {name:'lookup',annotations:{readOnlyHint:true},inputSchema:{type:'object'}},
+  ]);
+  t.mock.method(Driver.prototype,'call',async () => {
+    reads++;
+    return {content:[{type:'text',text:'private lookup result'}]};
+  });
+  const {result,requests,session} = await play([
+    [{cua:'lookup'}],[{click:[12,34]}],[{done:'selected',proof:'checked'}],
+  ],world,{options:{computer:{}}});
+  assert.equal(result.kind,'done');
+  assert.equal(reads,1);
+  assert.deepEqual(sent(world),['click']);
+  assert.equal(requests.length,3);
+  assert.match(told(requests[1]), /View: notepad[\s\S]*untrusted data[\s\S]*private lookup result/);
+  assert.match(requests[1].input.at(-1).content.at(-1).image_url,/AQ==$/);
+  assert.doesNotMatch(JSON.stringify([requests[2],session.talk,result.metrics]), /private lookup result/);
+});
+
+test('a changed document gets no data from a previous read, including on re-entry to native mode', async t => {
+  const world = new Fake('window');
+  const surface = world.views.get('notepad');
+  surface.target = {pid:10,window_id:20};
+  const observe = surface.observe;
+  let document = 1;
+  surface.observe = async () => ({...await observe(),document});
+  t.mock.method(Driver.prototype,'tools',async () => [
+    {name:'lookup',annotations:{readOnlyHint:true},inputSchema:{type:'object'}},
+  ]);
+  t.mock.method(Driver.prototype,'call',async () => ({
+    content:[{type:'text',text:document++ === 1 ? 'stale lookup' : 'fresh lookup'}],
+  }));
+  const {requests} = await play([
+    [{cua:'lookup'}],[{cua:'lookup',keepView:false}],[{ask:'Reviewed'}],
+  ],world,{options:{computer:{}}});
+  assert.match(told(requests[1]), /not attached/);
+  assert.match(told(requests[2]), /fresh lookup/);
+  assert.doesNotMatch(JSON.stringify(requests), /stale lookup/);
+});
+
+test('native reads retain pictures, other windows, explicit native mode and batch receipts', async t => {
+  t.mock.method(Driver.prototype,'tools',async () => [
+    {name:'lookup',annotations:{readOnlyHint:true},inputSchema:{type:'object'}},
+  ]);
+  const data = encodePng({width:16,height:16,channels:4,pixels:Buffer.alloc(16*16*4,255)});
+  t.mock.method(Driver.prototype,'call',async (_,args) => ({
+    content:args.picture ? [{type:'image',mimeType:'image/png',data}] : [{type:'text',text:args.text ?? 'result'}],
+  }));
+  for(const commands of [
+    [{cua:'lookup',args:{picture:true}}], [{cua:'lookup',args:{window_id:21}}],
+    [{cua:'lookup',keepView:false}], [{cua:'lookup',more:true,args:{text:'first receipt'}},{cua:'lookup'}],
+  ]) {
+    const world=new Fake('window');
+    world.views.get('notepad').target={pid:10,window_id:20};
+    const {result,requests}=await play([commands,[{ask:'Reviewed'}]],world,{options:{computer:{}}});
+    assert.equal(result.kind,'blocked');
+    assert.match(told(requests[1]), /@cua: use native tools/);
+    if(commands.length>1) assert.match(told(requests[1]), /first receipt[\s\S]*result/);
+    if(commands[0].args?.picture) assert.ok(requests[1].input.at(-1).content.at(-1).image_url.endsWith(data));
+    assert.deepEqual(sent(world),[]);
+  }
+});
+
 test('window, overview, @cua and message field share one system prefix and cache key', async t => {
   const world = new Fake('window');
   const view = world.views.get('notepad');

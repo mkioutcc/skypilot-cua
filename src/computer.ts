@@ -22,7 +22,8 @@ export type ComputerHints = {
 };
 const action = z.union([
   z.strictObject({ describe: z.string().min(1) }),
-  z.strictObject({ cua: z.string().min(1), args: z.record(z.string(), z.unknown()).default({}), more: z.boolean().optional() }),
+  z.strictObject({ cua: z.string().min(1), args: z.record(z.string(), z.unknown()).default({}),
+    more: z.boolean().optional(), keepView: z.boolean().optional() }),
   z.strictObject({ locate: pageUrl, ...appSchema.partial().shape, searchTabs: z.boolean().default(true) }),
 ]);
 export function computerAction(raw: unknown) {
@@ -34,7 +35,7 @@ export function computerAction(raw: unknown) {
 
 type Action = z.infer<typeof action>;
 type PendingInput = { call: Extract<Action,{cua:string}>; pid?: number; window?: number; uncertain:boolean };
-type Receipt = { dispatched: boolean; more?: boolean; uncertain?: boolean };
+type Receipt = { dispatched: boolean; more?: boolean; uncertain?: boolean; textRead?: boolean };
 const noInput: Receipt = { dispatched:false };
 type Tool = Awaited<ReturnType<Driver['tools']>>[number];
 const effect = z.object({ status:z.unknown(), ok:z.unknown(), effect:z.unknown(), missing_receipt:z.unknown() }).partial();
@@ -102,10 +103,12 @@ export class Computer implements Surface {
     if (tracked) return `The supplied window is already selected. Use the visual actions below directly. SkyPilot handles focus, input delivery and fresh images. Do not list windows, describe tools or request the same screenshot to click or type. Group independent actions in one response, one JSON line per action. Stop at a result you need to see. For nonvisual content only, use {"cua":"get_window_state","args":{"query":"specific text","tree_format":"elements"}} on this tracked window. ${safety}`;
     return `Use the supplied image first. For repeated visual work prefer open or switch and individual action lines. ${this.hints.foreground ? 'Use the visible desktop.' : 'SkyPilot handles input delivery.'}
 You control a persistent Cua Driver session. Available tools: ${toolGuide(this.tools.keys())}.
+A single read-only text result comes back with a fresh view of the tracked window. Use "keepView":false to stay in @cua instead. Picture results and native batches use @cua.
 Use {"cua":"tool_name","args":{...}} for native operations. Use list_windows to find a different target. Include the exact pid and window_id for input. Never mix visual coordinates with native tokens. Only request {"describe":"tool_name"} for unknown parameters. Use "more":true to stream another independent call. For known native actions in one window, run_steps with observe executes once the whole batch is written. Keep foreground_fallback false. Never group submissions, destructive actions or window switches. Inspect receipts before dependent actions, and never replay uncertain input. ${safety}`;
   }
 
-  get latest() { return this.receipts.at(-1); }
+  /** Move one result to the visual turn so a later native call cannot reattach it. */
+  takeLatest() { return this.receipts.pop(); }
 
   get context() {
     return this.hints.apps?.length ? `\n[User's app hints: ${JSON.stringify(this.hints.apps.map(({app}) => app))}]` : '';
@@ -299,6 +302,7 @@ Use {"cua":"tool_name","args":{...}} for native operations. Use list_windows to 
         use = access(step.cua, step.args);
       }
     }
+    const pending = !!this.pending;
     const checking = !!this.pending?.uncertain;
     if (input && this.pending?.uncertain && (!use?.window || !this.pending.window || use.window === this.pending.window)) {
       throw new StepError('Input still unconfirmed. Inspect the affected window with get_window_state or the corresponding desktop/page view first. Do not replay input.');
@@ -373,7 +377,15 @@ Use {"cua":"tool_name","args":{...}} for native operations. Use list_windows to 
       }
       if (this.pending) this.observed = false;
       returned = !failed && !uncertainInput;
-      return {dispatched:!readOnly && !refused, uncertain:uncertainInput, more:step.more && returned && !checking && (readOnly || confirmed)};
+      // Never project a different window's observation, a picture or a pending
+      // input check onto the active visual surface. Native batches keep their own context.
+      const here = this.target;
+      const textRead = readOnly && this.observed && returned && !pending && !uncertain(state) && !picture && !this.desktop &&
+        tool.name !== 'run_steps' && !step.more && step.keepView !== false && here &&
+        (step.args.pid == null || step.args.pid === here.pid) && (step.args.window_id == null || step.args.window_id === here.window_id) &&
+        (!target || (target.pid === here.pid && target.window_id === here.window_id));
+      return {dispatched:!readOnly && !refused, uncertain:uncertainInput, ...(textRead ? {textRead} : {}),
+        more:step.more && returned && !checking && (readOnly || confirmed)};
     } catch (error) {
       signal.throwIfAborted();
       if (!readOnly) throw new AgentError('Cua lost the action receipt. Check the target before continuing. No retry was made.');
