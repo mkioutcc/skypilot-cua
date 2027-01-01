@@ -19,7 +19,7 @@ const zh = {
   chatHint: '這個網址使用 Chat Completions，透過 HTTP 串流回覆。',
   modelSpeed: '模型速度', default: '預設', fastest: '最快', fastestNote: '送出 service_tier = "priority"（優先處理，費用可能較高）。',
   effort: '思考層級', automatic: '自動', automaticNote: '不送出 reasoning.effort，由模型服務決定思考層級。',
-  adaptive: '動態調整', adaptiveNote: '規劃與更正用 high。模型可為下一步指定 low、medium 或 high，服務須支援這三種層級。',
+  adaptive: '動態調整', adaptiveNote: '規劃與更正用 high，後續由模型調整。需支援 low、medium 和 high。',
   inheritedEffort: '沿用環境變數，送出 reasoning.effort = "{value}"。', effortNote: '送出 reasoning.effort = "{value}"。支援的層級依模型而異。',
   reload: '重新載入', loading: '正在讀取模型清單…', manual: '手動輸入…', customModel: '自訂模型 ID', useDefault: '沿用環境變數 · {name}',
   loadHint: '填好 API 網址和金鑰後，按「重新載入」取得清單。', chooseModel: '請選擇模型或輸入模型 ID。',

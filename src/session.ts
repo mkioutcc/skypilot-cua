@@ -866,6 +866,9 @@ export class Session {
       signal.throwIfAborted();
       if (this.liveSteerReset || this.pendingSteers.length) resetCompletion(said.length);
       if (this.pendingSteers.length) {
+        // A read already in flight can return after steer() cleared the old data.
+        this.toolResult = undefined;
+        this.handoff = undefined;
         uiDiff = '';
         inspected.clear();
         recovered = false;

@@ -15,19 +15,19 @@ export function canCompare(world: World, active: string, frame: Frame, name: str
   const main = world.views.get(active), other = world.views.get(name);
   return world.kind === 'window' && !world.pageOnly && !frame.screen && !!frame.data &&
     active !== '@cua' && active !== name && main?.primaryDisplay === undefined && other?.primaryDisplay === undefined &&
-    !!main?.target && frame.window === main.target.window_id && !!other?.target && !!other.reference &&
-    main.target.window_id !== other.target.window_id;
+    !!main?.target && frame.window === main.target.window_id && !!other?.reference &&
+    (other.target ? main.target.window_id !== other.target.window_id : !!other.resolveReference);
 }
 
 export function comparison(world: World, active: string, frame: Frame, name: string) {
   const main = world.views.get(active), other = world.views.get(name);
   const primary = main?.target, secondary = other?.target;
-  if (!primary || !secondary || !other.reference || !canCompare(world,active,frame,name)) {
+  if (!primary || !other?.reference || !canCompare(world,active,frame,name)) {
     throw new StepError('Peek needs another listed read-only window. Inspect the current view or switch to an available view.');
   }
-  const a = { ...primary }, b = { ...secondary };
+  const a = { ...primary }, b = secondary && { ...secondary };
   const matches = () => world.views.get(active) === main && world.views.get(name) === other &&
-    bound(main,a) && bound(other,b);
+    bound(main,a) && (b ? bound(other,b) : !other.target && other.primaryDisplay === undefined);
   return {
     valid(alias: string, now: Frame) {
       return alias === active && now.document === frame.document && matches() && canCompare(world,active,now,name);
@@ -35,9 +35,16 @@ export function comparison(world: World, active: string, frame: Frame, name: str
     async read(signal: AbortSignal): Promise<ReferenceImage | undefined> {
       signal.throwIfAborted();
       if (!matches()) return;
-      const image = await other.reference?.(signal);
+      const target = b ?? await other.resolveReference?.(signal);
       signal.throwIfAborted();
-      if (!image || image.screen || image.window !== b.window_id || !matches() || !image.data ||
+      if (!target || target.window_id === a.window_id || !matches()) return;
+      const image = await other.reference?.(signal,target);
+      if (!b && image) {
+        const after = await other.resolveReference?.(signal);
+        if (after?.pid !== target.pid || after.window_id !== target.window_id) return;
+      }
+      signal.throwIfAborted();
+      if (!image || image.screen || image.window !== target.window_id || !matches() || !image.data ||
           image.width <= 0 || image.height <= 0 || !['image/png','image/jpeg','image/webp'].includes(image.mimeType)) return;
       const { width, height, data, mimeType } = image;
       return { name, width, height, data, mimeType };

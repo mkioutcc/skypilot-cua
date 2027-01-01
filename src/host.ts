@@ -99,7 +99,7 @@ async function here(local: Awaited<ReturnType<typeof loadLocal>>, settings: Sett
       if (page) return new EgoWorld(page.target);
       const options = { foreground: !settings.backgroundOnly && !task.backgroundOnly && (settings.foreground || task.foreground), launch: settings.execute,
         auto: controls ?? automatic };
-      if (settings.targets) return await WindowWorld.forTargets(settings.targets, options, inner);
+      if (settings.targets) return await WindowWorld.forTargets(settings.targets, options, inner, driver);
       const apps = new Apps(driver);
       if (computer) return WindowWorld.start(apps, task.goal, task.apps ?? [], options, inner);
       const named = task.apps ?? (await apps.named(task.goal, inner)).slice(0,4);

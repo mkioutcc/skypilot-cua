@@ -4,6 +4,7 @@ import { once } from 'node:events';
 import { WebSocketServer } from 'ws';
 import { setTimeout as delay } from 'node:timers/promises';
 import { Session } from '../dist/session.js';
+import { WindowWorld } from '../dist/targets.js';
 import { ConversationConnection, steerCapability } from '../dist/model.js';
 import { encodePng } from '../dist/som.js';
 import { pngGrid } from '../dist/view.js';
@@ -779,6 +780,24 @@ test('a changed document gets no data from a previous read, including on re-entr
   assert.doesNotMatch(JSON.stringify(requests), /stale lookup/);
 });
 
+test('a correction during a read drops its late text and plan without repeating the lookup',async t=>{
+  const world=new Fake('window');
+  world.views.get('notepad').target={pid:10,window_id:20};
+  let active,reads=0;
+  t.mock.method(Driver.prototype,'tools',async()=>[{name:'lookup',annotations:{readOnlyHint:true},inputSchema:{type:'object'}}]);
+  t.mock.method(Driver.prototype,'call',async()=>{
+    reads++;
+    active.steer('Ignore the lookup');
+    return {content:[{type:'text',text:'superseded-private-result'}]};
+  });
+  const {requests}=await play([[{cua:'lookup',next:{goal:'continue',check:'obsolete-plan',effort:'low'}}],[{ask:'Reviewed'}]],world,
+    {effort:'adaptive',during:s=>{active=s;},options:{computer:{}}});
+  assert.equal(reads,1);
+  assert.equal(requests[1].reasoning.effort,'high');
+  assert.match(told(requests[1]),/Ignore the lookup/);
+  assert.doesNotMatch(JSON.stringify(requests),/superseded-private-result|obsolete-plan/);
+});
+
 test('native reads retain pictures, other windows, explicit native mode and batch receipts', async t => {
   t.mock.method(Driver.prototype,'tools',async () => [
     {name:'lookup',annotations:{readOnlyHint:true},inputSchema:{type:'object'}},
@@ -863,6 +882,40 @@ test('a comparison cannot expand page scope, substitute a popup, or attach a sta
     assert.equal(result.metrics.referenceViews,0,issue);
     assert.doesNotMatch(JSON.stringify(requests),/Ag==/);
     assert.deepEqual(sent(world),[]);
+  }
+});
+
+test('a PID-only comparison resolves just the requested process and rejects a change or ambiguity',async t=>{
+  t.mock.method(LiveWindow.prototype,'connect',async()=>{});
+  for(const issue of ['unique','multiple','hidden','minimized','replaced','missing','unavailable','unused']){
+    const listing=[],captures=[];
+    const row={pid:3,window_id:4,is_on_screen:true,minimized:false};
+    const driver={windows:async(_signal,filter)=>{
+      listing.push(filter);
+      if(issue==='unavailable')throw new Error('driver unavailable');
+      if(issue==='missing')return [{...row,pid:7}];
+      if(issue==='multiple')return [row,{...row,window_id:5}];
+      if(issue==='hidden')return [{...row,is_on_screen:false}];
+      if(issue==='minimized')return [{...row,minimized:true}];
+      if(issue==='replaced'&&listing.length>1)return [{...row,window_id:5}];
+      return [row];
+    }};
+    const {world:fake,other}=comparisonWorld();
+    const world=await WindowWorld.forTargets([{alias:'first',pid:1},{alias:'second',pid:3}],
+      {launch:false},new AbortController().signal,driver);
+    world.views.set('first',fake.views.get('notepad'));
+    const view=world.views.get('second');
+    assert.equal(typeof view.reference,'function');
+    view.reference=async(_signal,pin)=>{captures.push(pin);return other.reference();};
+    const finish=[{ask:'Review'}];
+    const {requests,result}=await play(issue==='unused'?[finish]:[[{peek:'second'}],finish],world);
+    assert.equal(result.kind,'blocked',issue);
+    assert.equal(result.metrics.referenceViews,Number(issue==='unique'),issue);
+    assert.equal(JSON.stringify(requests).includes('Ag=='),issue==='unique',issue);
+    const read=['unique','replaced'].includes(issue);
+    assert.deepEqual(captures,read?[{pid:3,window_id:4}]:[],issue);
+    assert.deepEqual(listing,issue==='unused'?[]:read?[{pid:3},{pid:3}]:[{pid:3}],issue);
+    assert.deepEqual(sent(fake),[]);
   }
 });
 

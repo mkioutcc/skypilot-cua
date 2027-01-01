@@ -2,6 +2,8 @@
 
 這是明確啟動才執行的付費實驗。一般 `npm test` 不會啟動它。每次呼叫完整的 SkyPilot Session，連到桌面版已設定的 HTTPS Responses 服務。執行端只接受專用的兩個本機測試頁，使用瀏覽器分頁內的點擊和文字輸入。請不要在一般個人工作區執行。
 
+2027-01-01 的主對照對應 `c243d1f`，後續的 `6629748` 加強了動態模式的提示。新版重新測量時，動態層級的比例可能不同。詳見[配對結果與限制](../../docs/api-round-trips.md)。
+
 ## 重現環境
 
 - 在 Windows 使用已安裝依賴的 worktree。先執行 `npm run build`。正式版與新版使用同一版本的 Node、Electron、ego-browser 及相依套件。

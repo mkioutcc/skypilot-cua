@@ -254,6 +254,23 @@ test('several windows: the model switches by name and unknown names are refused'
   }));
 });
 
+test('a named background comparison returns two images without moving the click to the reference window',windows,async()=>{
+  await withPanel(async a=>withPanel(async b=>{
+    await withRouter((res,n)=>json(res,[[{peek:'second'}],click(a.mint),done][n-1]??[{ask:'Stop'}]),async(env,requests)=>{
+      const proc=await invoke(['run','--target','first='+a.pid,'--target','second='+b.pid,'--execute','compare'],env);
+      const result=JSON.parse(proc.output);
+      assert.equal(result.kind,'done',proc.output);
+      assert.equal(result.metrics.referenceViews,1);
+      assert.equal(result.metrics.foregroundLoans,0);
+      assert.equal(requests.length,3);
+      assert.match(told(requests[1]),/View: first/);
+      assert.equal(requests[1].input.at(-1).content.filter(p=>p.type==='input_image').length,2);
+      assert.equal(clicks(a.events).length,1);
+      assert.deepEqual(clicks(b.events),[]);
+    });
+  }));
+});
+
 test('a window that changed while the model was thinking gets neither a stale click nor a stale result', windows, async () => {
   for (const kind of ['click', 'done']) {
     await withPanel(async ({ pid, mint, events, change }) => {
