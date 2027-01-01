@@ -12,4 +12,5 @@ export function takeHandoff(raw: object & { next: unknown }) {
 }
 
 export const handoffGuide = `
-Plan while acting. On a useful action line you may add "next":{"effort":"low","goal":"read result","check":"confirmation visible"} for the next model turn only. Never send a planning line alone. Use low for routine follow-up, medium for a simple decision, high for ambiguity, corrections, sensitive operations or uncertain input. Omit secrets, values, coordinates and refs. A hint is tentative. Recheck the new view and latest request before acting.`;
+Adaptive mode. When the batch needs another observation, include one short "next" on its first useful action, e.g. {"click":{"ref":"v1.2"},"next":{"effort":"low","goal":"verify result","check":"new confirmation"}}. Keep the rest of the batch together. Never emit a separate plan. Omit next on done, ask, review or readNumber.
+Choose low for a routine readback or simple continuation, medium for a new choice, high for planning, ambiguity, corrections, sensitive operations or uncertain delivery. Use only short descriptions, without secrets, copied values, coordinates or refs. The hint applies once. Check the latest user request and evidence before acting.`;
