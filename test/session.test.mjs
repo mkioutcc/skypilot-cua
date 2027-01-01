@@ -4,6 +4,7 @@ import { once } from 'node:events';
 import { WebSocketServer } from 'ws';
 import { setTimeout as delay } from 'node:timers/promises';
 import { Session } from '../dist/session.js';
+import { WindowWorld } from '../dist/targets.js';
 import { ConversationConnection, steerCapability } from '../dist/model.js';
 import { encodePng } from '../dist/som.js';
 import { pngGrid } from '../dist/view.js';
@@ -38,7 +39,7 @@ class Fake {
   async close() { this.closed = true; }
 }
 
-async function play(replies, world, { goal = 'task', during, options = {}, stage, talk, ledger, speaking } = {}) {
+async function play(replies, world, { goal = 'task', during, options = {}, stage, talk, ledger, speaking, effort } = {}) {
   let session, result;
   const requests = [];
   await withRouter((res, n, data) => {
@@ -47,7 +48,7 @@ async function play(replies, world, { goal = 'task', during, options = {}, stage
     if (typeof reply === 'function') return reply(res, session);
     return stream(res, reply);
   }, async env => {
-    session = new Session({ model: async () => ({ url: env.SKYPILOT_BASE_URL + '/responses', model: 'fixture', apiKey: env.SKYPILOT_API_KEY }),
+    session = new Session({ model: async () => ({ url: env.SKYPILOT_BASE_URL + '/responses', model: 'fixture', apiKey: env.SKYPILOT_API_KEY, effort }),
       execute: true, instructions: '', maxTurns: 12, timeoutMs: 15000, ...options }, goal, { stage, talk, ledger, speaking });
     const pending = session.run(new AbortController().signal, async () => world);
     await during?.(session, requests);
@@ -56,6 +57,40 @@ async function play(replies, world, { goal = 'task', during, options = {}, stage
   return { result, requests, session };
 }
 const sent = world => world.sent.map(s => s.kind);
+
+test('adaptive effort carries a single next check on the action without an extra request or a durable plan', async () => {
+  const world = new Fake('window');
+  const next = {effort:'low',goal:'check selection',check:'green indicator'};
+  const {requests,session,result} = await play([
+    [{click:[12,34],next}],[{click:[13,35]}],[{done:'checked',proof:'visible indicator'}],
+  ],world,{effort:'adaptive'});
+  assert.equal(result.kind,'done');
+  assert.deepEqual(sent(world),['click','click']);
+  assert.deepEqual(requests.map(r=>r.reasoning.effort),['high','low','high']);
+  assert.deepEqual(result.metrics.samples.map(s=>s.effort),['high','low','high']);
+  assert.match(told(requests[1]),/green indicator/);
+  assert.doesNotMatch(JSON.stringify([requests[2],session.talk,result.metrics]), /green indicator/);
+});
+
+test('corrections, stale refs in a plan and uncertain delivery keep recovery at high with no automatic replay', async () => {
+  for(const mode of ['correct','ref','uncertain']) {
+    let session;
+    const world=new Fake('window',async()=>{
+      if(mode==='correct')session.steer('stop after the first selection');
+      if(mode==='uncertain')throw new NeedsDesktop('Receipt lost.');
+    });
+    world.views.get('notepad').assist = async () => { throw new NeedsDesktop('Receipt lost.'); };
+    const next={effort:'low',goal:mode==='ref'?'press v1.2':'next part',check:'tentative-only'};
+    const {requests,result}=await play([[{click:[12,34],next}],[{ask:'Check current state'}]],world,
+      {effort:'adaptive',during:s=>{session=s;}});
+    assert.equal(result.kind,'blocked');
+    assert.deepEqual(requests.map(r=>r.reasoning.effort),['high','high']);
+    assert.doesNotMatch(told(requests[1]),/tentative-only/);
+    if(mode==='correct') assert.match(told(requests[1]),/stop after the first selection/);
+    if(mode==='uncertain') assert.equal(result.metrics.uncertainInputs,1);
+    assert.deepEqual(sent(world),mode==='uncertain'?[]:['click']);
+  }
+});
 
 test('unchanged text and an uncertain Enter are inspected rather than blindly repeated',async()=>{
   for(const step of [{type:'cmd'},{key:'enter'}]){
@@ -178,6 +213,8 @@ test('token counts add up over a task and appear per turn in the log', async () 
   assert.equal(result.kind, 'done', result.reason);
   const counts = ({ inputTokens, cachedTokens, outputTokens }) => [inputTokens, cachedTokens, outputTokens];
   assert.deepEqual(counts(result.metrics), [2500, 1000, 20]);
+  assert.equal(result.metrics.usageReports,2);
+  assert.equal(result.metrics.cacheReports,2);
   assert.deepEqual(traced.filter(([event]) => event === 'turn').map(([, detail]) => counts(detail)),
     [[1000, 0, 10], [1500, 1000, 10], [undefined, undefined, undefined]]);
   assert.deepEqual(counts(traced.find(([event]) => event === 'end')[1]), [2500, 1000, 20]);
@@ -696,6 +733,192 @@ test('asking for a schema preserves the selected window, coordinates and visual 
   assert.doesNotMatch(JSON.stringify(session.talk),/inputSchema/);
 });
 
+test('a single read and fresh visual target are available together without exposing the receipt to later turns', async t => {
+  const world = new Fake('window');
+  const surface = world.views.get('notepad');
+  surface.target = {pid:10,window_id:20};
+  const observe = surface.observe;
+  let reads = 0;
+  surface.observe = async () => ({...await observe(),data:reads ? 'AQ==' : 'AA=='});
+  t.mock.method(Driver.prototype,'tools',async () => [
+    {name:'lookup',annotations:{readOnlyHint:true},inputSchema:{type:'object'}},
+  ]);
+  t.mock.method(Driver.prototype,'call',async () => {
+    reads++;
+    return {content:[{type:'text',text:'private lookup result'}]};
+  });
+  const {result,requests,session} = await play([
+    [{cua:'lookup'}],[{click:[12,34]}],[{done:'selected',proof:'checked'}],
+  ],world,{options:{computer:{}}});
+  assert.equal(result.kind,'done');
+  assert.equal(reads,1);
+  assert.deepEqual(sent(world),['click']);
+  assert.equal(requests.length,3);
+  assert.match(told(requests[1]), /View: notepad[\s\S]*untrusted data[\s\S]*private lookup result/);
+  assert.match(requests[1].input.at(-1).content.at(-1).image_url,/AQ==$/);
+  assert.doesNotMatch(JSON.stringify([requests[2],session.talk,result.metrics]), /private lookup result/);
+});
+
+test('a changed document gets no data from a previous read, including on re-entry to native mode', async t => {
+  const world = new Fake('window');
+  const surface = world.views.get('notepad');
+  surface.target = {pid:10,window_id:20};
+  const observe = surface.observe;
+  let document = 1;
+  surface.observe = async () => ({...await observe(),document});
+  t.mock.method(Driver.prototype,'tools',async () => [
+    {name:'lookup',annotations:{readOnlyHint:true},inputSchema:{type:'object'}},
+  ]);
+  t.mock.method(Driver.prototype,'call',async () => ({
+    content:[{type:'text',text:document++ === 1 ? 'stale lookup' : 'fresh lookup'}],
+  }));
+  const {requests} = await play([
+    [{cua:'lookup'}],[{cua:'lookup',keepView:false}],[{ask:'Reviewed'}],
+  ],world,{options:{computer:{}}});
+  assert.match(told(requests[1]), /not attached/);
+  assert.match(told(requests[2]), /fresh lookup/);
+  assert.doesNotMatch(JSON.stringify(requests), /stale lookup/);
+});
+
+test('a correction during a read drops its late text and plan without repeating the lookup',async t=>{
+  const world=new Fake('window');
+  world.views.get('notepad').target={pid:10,window_id:20};
+  let active,reads=0;
+  t.mock.method(Driver.prototype,'tools',async()=>[{name:'lookup',annotations:{readOnlyHint:true},inputSchema:{type:'object'}}]);
+  t.mock.method(Driver.prototype,'call',async()=>{
+    reads++;
+    active.steer('Ignore the lookup');
+    return {content:[{type:'text',text:'superseded-private-result'}]};
+  });
+  const {requests}=await play([[{cua:'lookup',next:{goal:'continue',check:'obsolete-plan',effort:'low'}}],[{ask:'Reviewed'}]],world,
+    {effort:'adaptive',during:s=>{active=s;},options:{computer:{}}});
+  assert.equal(reads,1);
+  assert.equal(requests[1].reasoning.effort,'high');
+  assert.match(told(requests[1]),/Ignore the lookup/);
+  assert.doesNotMatch(JSON.stringify(requests),/superseded-private-result|obsolete-plan/);
+});
+
+test('native reads retain pictures, other windows, explicit native mode and batch receipts', async t => {
+  t.mock.method(Driver.prototype,'tools',async () => [
+    {name:'lookup',annotations:{readOnlyHint:true},inputSchema:{type:'object'}},
+  ]);
+  const data = encodePng({width:16,height:16,channels:4,pixels:Buffer.alloc(16*16*4,255)});
+  t.mock.method(Driver.prototype,'call',async (_,args) => ({
+    content:args.picture ? [{type:'image',mimeType:'image/png',data}] : [{type:'text',text:args.text ?? 'result'}],
+  }));
+  for(const commands of [
+    [{cua:'lookup',args:{picture:true}}], [{cua:'lookup',args:{window_id:21}}],
+    [{cua:'lookup',keepView:false}], [{cua:'lookup',more:true,args:{text:'first receipt'}},{cua:'lookup'}],
+  ]) {
+    const world=new Fake('window');
+    world.views.get('notepad').target={pid:10,window_id:20};
+    const {result,requests}=await play([commands,[{ask:'Reviewed'}]],world,{options:{computer:{}}});
+    assert.equal(result.kind,'blocked');
+    assert.match(told(requests[1]), /@cua: use native tools/);
+    if(commands.length>1) assert.match(told(requests[1]), /first receipt[\s\S]*result/);
+    if(commands[0].args?.picture) assert.ok(requests[1].input.at(-1).content.at(-1).image_url.endsWith(data));
+    assert.deepEqual(sent(world),[]);
+  }
+});
+
+function comparisonWorld() {
+  const world = new Fake('window'), main = world.views.get('notepad');
+  const observe = main.observe;
+  main.target = {pid:1,window_id:2};
+  let count = 0;
+  main.observe = async () => ({...await observe(),window:2,data:++count===1?'AA==':'AQ=='});
+  const other = {
+    target:{pid:3,window_id:4},
+    reference:async () => ({...await observe(),window:4,data:'Ag==',controls:toolbar([pane,toggle])}),
+    observe:async () => {throw new Error('must not select reference');},
+    perform:async () => {throw new Error('must not operate on reference');},
+  };
+  world.select = async () => {throw new Error('must not switch');};
+  world.views.set('other',other);
+  return {world,other};
+}
+
+test('a read-only comparison sends two fresh labeled images once and keeps input in the main window', async () => {
+  const {world} = comparisonWorld();
+  const {requests,session,result} = await play([
+    [{peek:'other'}],[{click:[24,19]}],[{done:'checked',proof:'confirmed'}],
+  ],world);
+  assert.equal(result.kind,'done');
+  assert.equal(result.metrics.referenceViews,1);
+  assert.equal(result.metrics.referenceBytes,1);
+  assert.equal(result.metrics.imageBytes,4);
+  assert.equal(result.metrics.target,'notepad');
+  assert.deepEqual(sent(world),['click']);
+  const parts=requests[1].input.at(-1).content;
+  assert.deepEqual(parts.map(p=>p.type),['input_text','input_image','input_text','input_image']);
+  assert.match(parts[1].image_url,/AQ==$/);
+  assert.match(parts[2].text,/other.*read-only reference/);
+  assert.match(parts[3].image_url,/Ag==$/);
+  assert.doesNotMatch(JSON.stringify([requests[0],requests[2],session.talk,result.metrics]), /Ag==/);
+});
+
+test('a comparison cannot expand page scope, substitute a popup, or attach a stale or interrupted image',async()=>{
+  for (const issue of ['page','screen','same','gone','popup','changed','steered','unavailable','mixed']) {
+    const {world,other}=comparisonWorld();
+    const read=other.reference;
+    let reads=0,session;
+    if (issue==='page') world.pageOnly=true;
+    if (issue==='screen') other.primaryDisplay=false;
+    if (issue==='same') other.target={pid:1,window_id:2};
+    other.reference=async()=>{
+      reads++;
+      const frame=await read();
+      if(issue==='gone')world.views.delete('other');
+      if(issue==='changed')other.target.pid++;
+      if(issue==='popup')frame.window++;
+      if(issue==='steered')session.steer('Use main only');
+      if(issue==='unavailable')throw new NeedsDesktop('Cannot capture');
+      return frame;
+    };
+    const step=issue==='mixed'?{peek:'other',click:[1,2]}:{peek:'other'};
+    const {requests,result}=await play([[step],[{ask:'Reviewed'}]],world,{during:s=>{session=s;}});
+    assert.equal(result.kind,'blocked',issue);
+    assert.equal(reads,['page','screen','same','mixed'].includes(issue)?0:1,issue);
+    assert.equal(result.metrics.referenceViews,0,issue);
+    assert.doesNotMatch(JSON.stringify(requests),/Ag==/);
+    assert.deepEqual(sent(world),[]);
+  }
+});
+
+test('a PID-only comparison resolves just the requested process and rejects a change or ambiguity',async t=>{
+  t.mock.method(LiveWindow.prototype,'connect',async()=>{});
+  for(const issue of ['unique','multiple','hidden','minimized','replaced','missing','unavailable','unused']){
+    const listing=[],captures=[];
+    const row={pid:3,window_id:4,is_on_screen:true,minimized:false};
+    const driver={windows:async(_signal,filter)=>{
+      listing.push(filter);
+      if(issue==='unavailable')throw new Error('driver unavailable');
+      if(issue==='missing')return [{...row,pid:7}];
+      if(issue==='multiple')return [row,{...row,window_id:5}];
+      if(issue==='hidden')return [{...row,is_on_screen:false}];
+      if(issue==='minimized')return [{...row,minimized:true}];
+      if(issue==='replaced'&&listing.length>1)return [{...row,window_id:5}];
+      return [row];
+    }};
+    const {world:fake,other}=comparisonWorld();
+    const world=await WindowWorld.forTargets([{alias:'first',pid:1},{alias:'second',pid:3}],
+      {launch:false},new AbortController().signal,driver);
+    world.views.set('first',fake.views.get('notepad'));
+    const view=world.views.get('second');
+    assert.equal(typeof view.reference,'function');
+    view.reference=async(_signal,pin)=>{captures.push(pin);return other.reference();};
+    const finish=[{ask:'Review'}];
+    const {requests,result}=await play(issue==='unused'?[finish]:[[{peek:'second'}],finish],world);
+    assert.equal(result.kind,'blocked',issue);
+    assert.equal(result.metrics.referenceViews,Number(issue==='unique'),issue);
+    assert.equal(JSON.stringify(requests).includes('Ag=='),issue==='unique',issue);
+    const read=['unique','replaced'].includes(issue);
+    assert.deepEqual(captures,read?[{pid:3,window_id:4}]:[],issue);
+    assert.deepEqual(listing,issue==='unused'?[]:read?[{pid:3},{pid:3}]:[{pid:3}],issue);
+    assert.deepEqual(sent(fake),[]);
+  }
+});
+
 test('window, overview, @cua and message field share one system prefix and cache key', async t => {
   const world = new Fake('window');
   const view = world.views.get('notepad');
@@ -958,20 +1181,28 @@ async function socketRelay(t) {
 test('a fresh view proceeds before the old array finishes, discards late actions and drains after task completion', async t => {
   const {run} = await socketRelay(t);
   let tail, first;
-  const {world, requests, log} = await run('slow', (message, n, session, send, socket) => {
+  const {world, requests, log, result} = await run('slow', (message, n, session, send, socket) => {
     if (n === 1) {
       first = socket;
       tail = send;
       return send({type:'response.output_text.delta', delta:'{"steps":[{"click":[30,30]},{"zoom":[10,10,50,50]}'});
     }
-    send({type:'response.completed', response:complete([verified])});
+    send({type:'response.completed', response:{...complete([verified]),usage:{input_tokens:7,output_tokens:3}}});
   }, {connections:2});
   assert.equal(requests.length, 2);
+  assert.equal(result.metrics.inputTokens,7);
+  assert.equal(result.metrics.usageReports,1);
+  assert.equal(result.metrics.cacheReports,0);
   assert.equal(first.readyState, first.OPEN);
   const closed = once(first, 'close');
   tail({type:'response.output_text.delta', delta:',{"click":[45,45]}]}'});
-  tail({type:'response.completed', response:complete([])});
+  tail({type:'response.completed', response:{...complete([]),usage:{
+    input_tokens:2100,input_tokens_details:{cached_tokens:1024},output_tokens:16,
+  }}});
   await closed;
+  assert.deepEqual(log.filter(e=>e.event==='usage').map(({request,turn,inputTokens,cachedTokens})=>
+    [request,turn,inputTokens,cachedTokens]),[[2,2,7,undefined],[1,1,2100,1024]]);
+  assert.equal(result.metrics.inputTokens,7,'end snapshot is stable even when more accounting arrives');
   assert.deepEqual(world.sent.map(step => step.at), [[30,30]]);
   assert.deepEqual(log.filter(e => e.event === 'stream').map(e => [e.turn,e.reason]), [[1,'draining'],[1,'drained']]);
 });

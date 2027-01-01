@@ -11,7 +11,9 @@ export type ConditionCheck = (map: Controls) => boolean | undefined;
 /** A condition is only a wakeup for the next visual turn. Never infer an action or a result from it. */
 export function conditionCheck(step: Wait, before: Frame): ConditionCheck {
   const initial = before.controls;
-  if (!initial || !completeControls(initial)) throw new StepError('No complete window controls. Inspect the image instead.');
+  if (!initial || !(completeControls(initial) || (initial.pageStatus && step.kind === 'waitFor'))) {
+    throw new StepError('No complete window controls. Inspect the image instead.');
+  }
   if (step.kind === 'watchRef') {
     const item = initial.items.find(c => c.ref === step.value);
     if (!item || unique(initial, item.label, item.role) !== item ||
@@ -37,7 +39,7 @@ export function conditionCheck(step: Wait, before: Frame): ConditionCheck {
 }
 
 export function checkState(seen: Frame, now: Observation | undefined, check: ConditionCheck) {
-  if (!now?.controls || !completeControls(now.controls) || !sameWindow(seen, now) ||
+  if (!now?.controls || !(completeControls(now.controls) || (seen.controls?.pageStatus && now.controls.pageStatus)) || !sameWindow(seen, now) ||
       seen.controls?.pageUrl !== now.controls.pageUrl) return;
   return check(now.controls);
 }

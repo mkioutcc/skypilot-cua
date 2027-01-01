@@ -267,6 +267,8 @@ export function isPassivePopupTree(tooltip: boolean, content: unknown, pid: numb
 }
 
 export class LiveWindow implements Surface {
+  readonly reference?: Surface['reference'];
+  readonly resolveReference?: Surface['resolveReference'];
   private client = this.createClient();
   private reconnected = false;
   private dirty = false;
@@ -368,8 +370,20 @@ export class LiveWindow implements Surface {
     if (window_id) return { pid: this.options.pid, window_id, app_name: this.seen?.controls?.app ?? this.options.app };
   }
 
-  constructor(private readonly options: { pid: number; window?: number; app?: string; title?: string; launched?: boolean; foreground?: boolean; driver?: Driver; auto?: boolean | Assistance; input?: 'native' | 'physical' }) {
+  constructor(private readonly options: { pid: number; window?: number; app?: string; title?: string; launched?: boolean; foreground?: boolean; driver?: Driver; auto?: boolean | Assistance; input?: 'native' | 'physical'; resolveReference?: Surface['resolveReference'] }) {
     const { pid, window, auto } = options;
+    this.resolveReference = options.resolveReference;
+    if ((window || this.resolveReference) && !options.foreground) this.reference = async (signal, expected) => {
+      // Use this window's own image-only connection. Do not request a UIA
+      // tree on the shared driver, invalidate primary refs, or acquire focus.
+      const id = expected.window_id;
+      if (expected.pid !== pid || !id || (window && window !== id)) return;
+      const win = process.platform === 'win32' ? await import('./win32.js') : undefined;
+      const bound = () => (!this.target || this.target.window_id === id) && (!win || win.standaloneWindow(id,pid));
+      if (!bound()) return;
+      const frame = await this.capture({window:id},signal);
+      if (frame.window === id && bound()) return frame;
+    };
     const { driver, title } = options;
     if (options.input === 'native' && driver && window && title && process.platform === 'win32') {
       this.promptVisible = async signal => {

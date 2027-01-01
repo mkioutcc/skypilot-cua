@@ -577,10 +577,20 @@ export class WindowWorld implements World {
     }
   }
 
-  static async forTargets(targets: Targets, options: WindowOptions, signal: AbortSignal) {
+  static async forTargets(targets: Targets, options: WindowOptions, signal: AbortSignal, driver?: Pick<Driver,'windows'>) {
     const world = new WindowWorld(undefined, '', options);
     try {
-      for (const { alias, pid, window } of targets) await world.connect(alias, { pid, window }, signal);
+      for (const { alias, pid, window } of targets) {
+        // No discovery at startup. A PID-only pin may name multiple documents.
+        // Only an explicit comparison can ask for this PID's unique visible HWND.
+        const resolveReference = !window && !options.foreground && targets.length > 1 && driver ?
+          async (signal: AbortSignal) => {
+            const rows = (await driver.windows(signal,{pid})).filter(row => row.pid === pid);
+            const [only] = rows;
+            if (rows.length === 1 && only?.is_on_screen && !only.minimized) return {pid,window_id:only.window_id};
+          } : undefined;
+        await world.connect(alias, { pid, window, resolveReference }, signal);
+      }
       return world;
     } catch (error) {
       await world.close();
@@ -604,7 +614,8 @@ export class WindowWorld implements World {
     await this.add(row, signal);
   }
 
-  private async connect(name: string, source: { pid: number; window?: number; title?: string; launched?: boolean }, signal: AbortSignal) {
+  private async connect(name: string, source: { pid: number; window?: number; title?: string; launched?: boolean;
+    resolveReference?: Surface['resolveReference'] }, signal: AbortSignal) {
     for (const [alias, known] of this.sources) if (known.pid === source.pid && known.window !== undefined && known.window === source.window) return alias;
     const safe = name.replace(/[^a-zA-Z0-9_-]+/g, '_').slice(0, 26);
     const base = /^[a-zA-Z]/.test(safe) ? safe : 'app';

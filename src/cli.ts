@@ -27,7 +27,8 @@ Setup and uninstall require --harness: pi, claude, codex, droid, cursor, opencod
 Targets: name an app in your task or use --app NAME [--title TEXT].
          --pid N or --target name=PID pins a process (plan only unless --execute).
 Model:   SKYPILOT_MODEL, SKYPILOT_BASE_URL and SKYPILOT_API_KEY
-         or --model ID [--config FILE [--provider ID] [--key-env NAME]] [--effort low]
+         or --model ID [--config FILE [--provider ID] [--key-env NAME]] [--effort LEVEL]
+         --effort adaptive lets the same model choose low, medium or high for the next turn
 Optional limits: --max-turns N (2-200), --timeout SECONDS (5-3600). No task limits by default.
 
 --plan shows the next steps without input. Windows uses the selected window and takes

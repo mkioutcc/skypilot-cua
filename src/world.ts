@@ -39,6 +39,10 @@ export interface Surface {
   readonly previewOnly?: boolean;
   /** What it returns is what the model plans on until the next call. */
   observe(signal: AbortSignal, settle?: boolean, preferSnapshot?: boolean, pixels?: WindowPixels): Promise<Frame>;
+  /** One explicitly bound background image. No selection, focus lease, controls or input. */
+  reference?(signal: AbortSignal, expected: WindowTarget): Promise<Frame | undefined>;
+  /** PID-only CLI aliases have no window handle until explicitly inspected. */
+  resolveReference?(signal: AbortSignal): Promise<WindowTarget | undefined>;
   /** A fresh read without pixels. Never used for a model turn or pointer input. */
   readState?(signal: AbortSignal): Promise<Observation | undefined>;
   /** Can re-resolve an element or viewport directly, without pixel coordinates from a model. */

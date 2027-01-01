@@ -112,7 +112,10 @@ export class ResponsesSocket {
 
   /** Fall back to HTTP only before sending. An interrupted reply must obey the
    * normal stream retry rules instead of silently resubmitting after a click. */
-  async request(body: { model?: string }, signal: AbortSignal, report?: (event: StreamEvent) => void) {
+  async request(body: { model?: string }, signal: AbortSignal, hooks: {
+    stream?: (event: StreamEvent) => void; sent?: () => void; completed?: (response: unknown) => void;
+  } = {}) {
+    const report = hooks.stream;
     // A session's eager handshake outlives individual turns. Let a correction
     // stop waiting without consuming the probe or cancelling the next turn's socket.
     if (this.connecting && this.socket && this.awaitingHandshake) {
@@ -184,6 +187,16 @@ export class ResponsesSocket {
             const steered = item.type === 'response.incomplete' && incompleteReason(item) === 'steered';
             const terminal = !steered && ['response.completed', 'response.incomplete', 'response.failed', 'error'].includes(item.type);
             if (terminal && this.activeTurn === turn) this.completed = item.type === 'response.completed';
+            // The JSON consumer can stop at the first actionable line. Account
+            // here, once per physical request, even if its tail is detached.
+            if (terminal && (item.type === 'response.completed' || item.type === 'response.incomplete')) {
+              const id = item.response?.id;
+              const matches = !id || ('responseId' in phase ? phase.responseId === id :
+                phase.kind !== 'switching' || phase.prevId !== id);
+              if (matches) {
+                try { hooks.completed?.(item.response); } catch { /* Telemetry must never interrupt delivery. */ }
+              }
+            }
             if (turn.draining) {
               if (terminal) {
                 report?.(item.type === 'response.completed' ? 'drained' : item.type === 'response.incomplete' ? 'incomplete' : 'response failed');
@@ -225,6 +238,7 @@ export class ResponsesSocket {
         connection.on('message', message);
         connection.once('close', closed);
         connection.send(JSON.stringify({ type: 'response.create', ...body }), err => { if (err) terminate('send failed'); });
+        hooks.sent?.();
       },
       cancel: () => {
         cancelled = true;

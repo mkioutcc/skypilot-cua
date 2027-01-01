@@ -3,7 +3,7 @@ import { StepError } from './contract.js';
 import { matchesValue, unique, type Control } from './controls.js';
 import { literalFields, sameWindow } from './workflow.js';
 import type { prepareReadback } from './ocr.js';
-import { identical, type Frame } from './view.js';
+import { identical, sameView, type Frame } from './view.js';
 
 const title = z.string().trim().min(1).max(100).regex(/^[^\p{Cc}]+$/u);
 const selection = z.strictObject({ select: title });
@@ -72,13 +72,15 @@ export function matchingNumber(lines: string[], spec: Readback) {
  * Never accept UIA alone, an edit value, a changed focus border, or a guessed answer. */
 export async function readNumber(spec: Readback, before: Frame, after: Frame, refresh: () => Promise<Frame>, reader: ReturnType<typeof prepareReadback>) {
   const a = before.controls, b = after.controls;
-  if (!reader || !a || !b || a.app !== b.app || a.title !== b.title || identical(before.grid, after.grid)) return;
+  if (!reader || !a || !b || !sameWindow(before, after) || !sameView(before, after) ||
+      a.pageUrl !== b.pageUrl || a.pageStatus !== b.pageStatus || identical(before.grid, after.grid)) return;
   const number = matchingNumber(b.texts, spec);
   if (!number || matchingNumber(a.texts, spec) === number) return;
   const lines = await reader.read(after);
   if (matchingNumber(lines, spec) !== number) return;
   const current = await refresh();
   if (spec.checkToggle && !spec.checkToggle(current)) return;
-  if (current.controls?.app === b.app && current.controls.title === b.title &&
+  if (current.controls && sameWindow(after, current) && sameView(after, current) &&
+      current.controls.pageUrl === b.pageUrl && current.controls.pageStatus === b.pageStatus &&
       matchingNumber(current.controls.texts, spec) === number && identical(current.grid, after.grid)) return number;
 }

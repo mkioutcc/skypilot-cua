@@ -51,6 +51,7 @@ export type WindowMatch = { title?: string; existing?: boolean; elevated?: boole
 export type Step = Input | Guidance
   | ({ kind: 'open'; app: string; fresh: boolean } & WindowMatch)
   | { kind: 'switch'; target: string }
+  | { kind: 'peek'; target: string }
   | { kind: 'wait'; ms: number }
   | { kind: 'waitFor'; value: string; ms: number }
   | { kind: 'waitGone'; value: string; ms: number }
@@ -192,6 +193,7 @@ const verbs = {
     title: appSchema.shape.title, existing: z.boolean().optional(), elevated: z.boolean().optional(),
   }).transform(({ open, new: fresh, ...match }) => ({ kind: 'open' as const, app: open, fresh, ...match })),
   switch: z.object({ switch: aliasSchema }).transform(v => ({ kind: 'switch' as const, target: v.switch })),
+  peek: z.strictObject({ peek: aliasSchema }).transform(v => ({ kind: 'peek' as const, target: v.peek })),
   zoom: z.object({ zoom: area }).transform(({ zoom }) => ({ kind: 'zoom' as const, area: zoom })),
   wait: z.object({ wait: z.number().min(0) }).transform(v => ({ kind: 'wait' as const, ms: Math.min(5000, v.wait) })),
   waitFor: z.strictObject({ waitFor: phrase, timeout }).transform(v => ({ kind: 'waitFor' as const, value: v.waitFor, ms: v.timeout })),

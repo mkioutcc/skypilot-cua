@@ -1,8 +1,8 @@
 /** A request can be retried, cancelled or yield several steps. Keep these separate
  * from turns (which can also be entirely local). No model text or images in traces. */
 export type RequestEvent = 'request' | 'headers' | 'connected' | 'text' | 'cancelled';
-type Sample = { turn: number; startMs: number; imageBytes: number; transport?: 'http' | 'websocket'; headersMs?: number; firstTextMs?: number;
-  validStepMs?: number; firstInputMs?: number; cancelled?: boolean };
+type Sample = { request: number; turn: number; startMs: number; imageBytes: number; transport?: 'http' | 'websocket'; headersMs?: number; firstTextMs?: number;
+  validStepMs?: number; firstInputMs?: number; cancelled?: boolean; effort?: string };
 
 export class Timing {
   readonly samples: Sample[] = [];
@@ -12,13 +12,14 @@ export class Timing {
 
   constructor(private origin: number) {}
 
-  record(turn: number, imageBytes: number) {
+  record(turn: number, imageBytes: number, effort?: string) {
     return (event: RequestEvent) => {
       if (event === 'request') {
         this.sent = performance.now();
         this.totals.requests++;
         this.totals.imageBytes += imageBytes;
-        this.last = { turn, startMs: Math.round(this.sent - this.origin), imageBytes };
+        this.last = { request: this.totals.requests, turn, startMs: Math.round(this.sent - this.origin), imageBytes };
+        if (effort && /^(none|minimal|low|medium|high|xhigh)$/.test(effort)) this.last.effort = effort;
         this.samples.push(this.last);
         if (this.samples.length > 32) this.samples.shift();
       } else if (this.last) {

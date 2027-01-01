@@ -1366,11 +1366,33 @@ test('a primary-only native screenshot never stands for the full dual-monitor de
   });
 });
 
+test('a read-only lookup keeps the named window and its image without a separate switch or recovery', options, async () => {
+  await withPanel(async ({pid,events})=>{
+    await withApp((res,n)=>stream(res,[
+      n===1 ? {cua:'list_windows',args:{pid}} : {done:'找到視窗',proof:'MINT'},
+    ]),async({env,requests})=>{
+      await withMcp([],env,async(_,call)=>{
+        const result=(await call('desktop_run',{goal:'查看 SkyPilotFixture 的 MINT 按鈕',apps:[{app:'SkyPilotFixture'}]})).structuredContent;
+        assert.equal(result.kind,'done');
+        assert.equal(requests.length,2);
+        assert.equal(result.metrics.readsInView,1);
+        assert.equal(result.metrics.recoveredViews,0);
+        assert.equal(result.metrics.foregroundLoans,0);
+        assert.equal(result.metrics.dispatched,0);
+        assert.equal(requests[1].input.at(-1).content.filter(c=>c.type==='input_image').length,1);
+        assert.match(told(requests[1]),new RegExp(`Tracked window: pid=${pid},`));
+        assert.match(told(requests[1]),/Read-only result[\s\S]*"tool":"list_windows"/);
+        assert.equal(events.length,1);
+      });
+    });
+  });
+});
+
 test('a text-only lookup recovers the named window before giving up without borrowing focus', options, async () => {
   await withPanel(async ({pid,events})=>{
     let release;
     await withApp((res,n)=>{
-      if (n===1) return stream(res,[{cua:'list_windows',args:{pid}}]);
+      if (n===1) return stream(res,[{cua:'list_windows',args:{pid},keepView:false}]);
       if (n===2) return stream(res,[{describe:'get_window_state'}]);
       if (n===3) return stream(res,[{ask:'我看不到視窗資料。'}]);
       release=()=>stream(res,[{done:'找到視窗',proof:'MINT'}]);
@@ -1385,6 +1407,7 @@ test('a text-only lookup recovers the named window before giving up without borr
         assert.deepEqual(steps,['list_windows','describe · get_window_state','get_window_state']);
         if (label) assert.match(label,/螢幕 \d+ · SkyPilotFixture/i);
         assert.equal(result.kind,'done');
+        assert.equal(result.metrics.readsInView,0);
         assert.equal(result.metrics.recoveredViews,1);
         assert.equal(result.metrics.foregroundLoans,0);
         assert.equal(result.metrics.dispatched,0);
