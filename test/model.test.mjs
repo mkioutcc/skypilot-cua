@@ -70,6 +70,24 @@ test('open-ended choices require comparing candidates, retaining details and exp
   }
 });
 
+test('chat keeps reference images separate and adaptive is resolved before reaching the provider', async () => {
+  await withRouter(res=>res.writeHead(200,{'Content-Type':'application/json'}).end(JSON.stringify({
+    choices:[{message:{content:'{"done":"ok"}'}}],
+  })), async (env, requests) => {
+    const model={url:env.SKYPILOT_BASE_URL+'/chat/completions',model:'fixture',apiKey:'fixture-only',effort:'adaptive'};
+    const image={data:'AA==',mimeType:'image/png'};
+    const reference={...image,data:'AQ==',width:1,height:1,name:'other'};
+    const request={instructions:'',talk:[{role:'user',text:'check'}],image,reference};
+    const steps=await Array.fromAsync(think(model,request,AbortSignal.timeout(4000)));
+    assert.deepEqual(steps,[{done:'ok'}]);
+    const parts=requests[0].messages.at(-1).content;
+    assert.equal(requests[0].reasoning_effort,'high');
+    assert.match(parts[1].image_url.url,/AA==$/);
+    assert.match(parts[2].text,/read-only reference/);
+    assert.match(parts[3].image_url.url,/AQ==$/);
+  });
+});
+
 test('the Responses relay gets the conversation cache key only when set', async () => {
   await withRouter(res => stream(res, [{ done: 'ok' }]), async (env, requests) => {
     await ask(env, { cacheKey: 'conversation' });

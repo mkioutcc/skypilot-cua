@@ -21,6 +21,7 @@ import { Navigation } from './navigation.js';
 import { staticInstructions, turnDirectives } from './prompt.js';
 import { wireEffort } from './effort.js';
 import { handoffGuide, takeHandoff, type Handoff } from './handoff.js';
+import { canCompare, comparison, type ReferenceImage } from './reference.js';
 import { cell, changedCells, dragEffect, identical, mostlySame, sameEvidence, sameView, type Frame, type Observation } from './view.js';
 import { AddressBlocked, opensTab } from './address.js';
 import { Progress } from './progress.js';
@@ -119,6 +120,7 @@ export class Session {
     focusedFrames: 0, lensMs: 0, foregroundLoans: 0, recoveredViews: 0, grounded: 0, captures: 0, reusedFrames: 0, decodeMs: 0,
     firstActionMs: null as number | null, observeMs: 0, inputMs: 0, uiaMs: 0,
     directSteps: 0, flowSteps: 0, verifiedNumbers: 0, readbackMs: 0, readsInView: 0, handoffs: 0,
+    referenceViews: 0, referenceMisses: 0, referenceMs: 0, referenceBytes: 0,
     terminalSubmissions: 0, terminalReady: 0, terminalWaitMs: 0, terminalReadback: '' as '' | 'uia' | 'ocr',
     localCompletions: 0, verifiedFields: 0, conditionWaits: 0, eventWakeups: 0, batchedKeys: 0,
     verifiedActions: 0, batchedRefs: 0, methodHits: 0, methods: {} as Record<string, number>,
@@ -493,8 +495,10 @@ export class Session {
     }
   }
 
-  private async *reply(world: World, frame: Frame, signal: AbortSignal, lifetime: AbortSignal, uiDiff: string, lens?: Lens) {
+  private async *reply(world: World, frame: Frame, signal: AbortSignal, lifetime: AbortSignal, uiDiff: string, lens?: Lens, reference?: ReferenceImage) {
     const others = Array.from(world.views.keys()).filter(name => name !== this.active);
+    const available = this.options.execute && !reference ? others.filter(name => canCompare(world,this.active,frame,name)) : [];
+    const compare = available.length ? `\n[For read-only comparisons use {"peek":"${available[0]}"} alone with a listed name (${available.join(', ')}). Both images return together without leaving this view. Use switch for input in another view.]` : '';
     const size = lens ?? frame;
     const native = this.active === '@cua' && this.computer;
     const marks = !lens && !native && this.options.visualMarks !== false ? annotateFrame(frame, { source: this.pixels }) : undefined;
@@ -543,13 +547,18 @@ export class Session {
     const context = this.turns === 1 && world.startContext?.();
     const start = context ? `\n[${context}]` : '';
     const view = (uiDiff ? uiDiff + '\n' : '') + now + displays + destination + pinned + start + (this.turns === 1 && world.note ? `\n[${world.note}]` : '') +
-      (this.computer?.context ?? '') + attachment + plan + '\n' + directives;
+      (this.computer?.context ?? '') + attachment + compare + plan + '\n' + directives;
     const talk = this.ledger.buildMessages(this.words.final ? this.words.text : '', this.corrections, [], view);
     const turn = this.turns;
     const onStream = (reason: StreamEvent) => this.trace('stream', { turn, reason });
-    const request = { instructions: this.rules, cacheKey: this.ledger.id, talk, image: image.data ? image : undefined, onStream,
+    const request = { instructions: this.rules, cacheKey: this.ledger.id, talk, image: image.data ? image : undefined, reference, onStream,
       onUsage: (usage: TokenUsage) => this.countTokens(usage) };
-    const record = this.timing.record(this.turns, Buffer.byteLength(image.data, 'base64'), wireEffort(model.effort));
+    const extraBytes = reference ? Buffer.byteLength(reference.data, 'base64') : 0;
+    if (reference) {
+      this.stats.referenceViews++;
+      this.stats.referenceBytes += extraBytes;
+    }
+    const record = this.timing.record(this.turns, Buffer.byteLength(image.data, 'base64') + extraBytes, wireEffort(model.effort));
     const report = (event: RequestEvent) => {
       if (event === 'request' || event === 'connected' || event === 'headers') this.steerPhase = 'thinking';
       record(event);
@@ -714,6 +723,7 @@ export class Session {
     let unconfirmed: Input[] = [];
     let editCandidate: { frame: Frame; at: Point } | undefined;
     let pendingZoom: { alias: string; frame: Frame; area: Extract<Step, { kind: 'zoom' }>['area'] } | undefined;
+    let pendingImage: { image: ReferenceImage; valid: ReturnType<typeof comparison>['valid'] } | undefined;
     let previousLensView: string | undefined;
     let remaining: Condition[] = [];
     let task: ReturnType<typeof exactTask>;
@@ -845,6 +855,7 @@ export class Session {
         unconfirmed = [];
         editCandidate = undefined;
         pendingZoom = undefined;
+        pendingImage = undefined;
         previousLensView = undefined;
         draftOnly = false;
         fromMemory = false;
@@ -887,6 +898,7 @@ export class Session {
       const initialView = this.active;
       const initialCorrections = this.corrections.length;
       let nextPlan: Handoff | undefined;
+      let peek: ReturnType<typeof comparison> | undefined;
       const drags: Extract<Input, { kind: 'drag' }>[] = [];
       let interrupted = false;
       let uncertainDelivery = false;
@@ -929,8 +941,10 @@ export class Session {
       const began = encoding;
       const zoom = pendingZoom;
       pendingZoom = undefined;
+      const reference = pendingImage?.valid(this.active, seen) ? pendingImage.image : undefined;
+      pendingImage = undefined;
       let lens: Lens | undefined;
-      if (!local && final && this.active !== '@cua') {
+      if (!local && !reference && final && this.active !== '@cua') {
         const surface = this.surface(world);
         if (zoom) {
           if (zoom.alias === this.active && sameView(zoom.frame, seen) && zoom.frame.document === seen.document &&
@@ -964,7 +978,7 @@ export class Session {
         ? this.outdated(world, seen, AbortSignal.any([turn, begun.signal]), signal).then(late => { if (late) stale.abort(); })
         : undefined;
       try {
-        const source = reuse ? [reuse] : continuation ? [{}] : this.reply(world, seen, turn, signal, uiDiff, lens);
+        const source = reuse ? [reuse] : continuation ? [{}] : this.reply(world, seen, turn, signal, uiDiff, lens, reference);
         uiDiff = '';
         for await (let raw of source) {
           this.steerPhase = 'acting';
@@ -1227,6 +1241,13 @@ export class Session {
             fact = `Now showing ${step.target}.`;
             ended = 'switched view';
             break;
+          } else if (step.kind === 'peek') {
+            if (!final || !this.options.execute || written.length !== 1 || acted) throw new StepError('Use peek alone on a fresh visual view.');
+            peek = comparison(world,this.active,seen,step.target);
+            this.navigation?.cancel(false);
+            progress.clear();
+            ended = 'peek';
+            break;
           } else if (step.kind === 'zoom') {
             if (seen.screen || !seen.data || seen.mimeType !== 'image/png' || this.active === '@cua') {
               throw new StepError('Zoom requires a visual window image.');
@@ -1326,6 +1347,27 @@ export class Session {
       if (stale.signal.aborted) {
         renewed = true;
         frame = await see();
+        continue;
+      }
+      if (peek) {
+        // Only the chosen background surface may supply a second image. The
+        // primary still uses its normal fresh observation and delivery guards.
+        const start = performance.now();
+        const [other, primary] = await Promise.allSettled([
+          peek.read(AbortSignal.any([turn, AbortSignal.timeout(3000)])), see(),
+        ]);
+        this.stats.referenceMs += Math.round(performance.now()-start);
+        signal.throwIfAborted();
+        if (primary.status === 'rejected') throw primary.reason;
+        frame = primary.value;
+        if (other.status === 'fulfilled' && other.value && !revision.aborted && !this.pendingSteers.length &&
+            this.corrections.length === initialCorrections && peek.valid(this.active,frame)) {
+          pendingImage = {image:other.value,valid:peek.valid};
+        } else {
+          this.handoff = undefined;
+          this.stats.referenceMisses++;
+          uiDiff = '[Read-only comparison unavailable or view changed. Only the current image is attached.]';
+        }
         continue;
       }
       if (acted || waited || revision.aborted || initialView !== this.active) renewed = false;

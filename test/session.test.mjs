@@ -800,6 +800,70 @@ test('native reads retain pictures, other windows, explicit native mode and batc
   }
 });
 
+function comparisonWorld() {
+  const world = new Fake('window'), main = world.views.get('notepad');
+  const observe = main.observe;
+  main.target = {pid:1,window_id:2};
+  let count = 0;
+  main.observe = async () => ({...await observe(),window:2,data:++count===1?'AA==':'AQ=='});
+  const other = {
+    target:{pid:3,window_id:4},
+    reference:async () => ({...await observe(),window:4,data:'Ag==',controls:toolbar([pane,toggle])}),
+    observe:async () => {throw new Error('must not select reference');},
+    perform:async () => {throw new Error('must not operate on reference');},
+  };
+  world.select = async () => {throw new Error('must not switch');};
+  world.views.set('other',other);
+  return {world,other};
+}
+
+test('a read-only comparison sends two fresh labeled images once and keeps input in the main window', async () => {
+  const {world} = comparisonWorld();
+  const {requests,session,result} = await play([
+    [{peek:'other'}],[{click:[24,19]}],[{done:'checked',proof:'confirmed'}],
+  ],world);
+  assert.equal(result.kind,'done');
+  assert.equal(result.metrics.referenceViews,1);
+  assert.equal(result.metrics.referenceBytes,1);
+  assert.equal(result.metrics.imageBytes,4);
+  assert.equal(result.metrics.target,'notepad');
+  assert.deepEqual(sent(world),['click']);
+  const parts=requests[1].input.at(-1).content;
+  assert.deepEqual(parts.map(p=>p.type),['input_text','input_image','input_text','input_image']);
+  assert.match(parts[1].image_url,/AQ==$/);
+  assert.match(parts[2].text,/other.*read-only reference/);
+  assert.match(parts[3].image_url,/Ag==$/);
+  assert.doesNotMatch(JSON.stringify([requests[0],requests[2],session.talk,result.metrics]), /Ag==/);
+});
+
+test('a comparison cannot expand page scope, substitute a popup, or attach a stale or interrupted image',async()=>{
+  for (const issue of ['page','screen','same','gone','popup','changed','steered','unavailable','mixed']) {
+    const {world,other}=comparisonWorld();
+    const read=other.reference;
+    let reads=0,session;
+    if (issue==='page') world.pageOnly=true;
+    if (issue==='screen') other.primaryDisplay=false;
+    if (issue==='same') other.target={pid:1,window_id:2};
+    other.reference=async()=>{
+      reads++;
+      const frame=await read();
+      if(issue==='gone')world.views.delete('other');
+      if(issue==='changed')other.target.pid++;
+      if(issue==='popup')frame.window++;
+      if(issue==='steered')session.steer('Use main only');
+      if(issue==='unavailable')throw new NeedsDesktop('Cannot capture');
+      return frame;
+    };
+    const step=issue==='mixed'?{peek:'other',click:[1,2]}:{peek:'other'};
+    const {requests,result}=await play([[step],[{ask:'Reviewed'}]],world,{during:s=>{session=s;}});
+    assert.equal(result.kind,'blocked',issue);
+    assert.equal(reads,['page','screen','same','mixed'].includes(issue)?0:1,issue);
+    assert.equal(result.metrics.referenceViews,0,issue);
+    assert.doesNotMatch(JSON.stringify(requests),/Ag==/);
+    assert.deepEqual(sent(world),[]);
+  }
+});
+
 test('window, overview, @cua and message field share one system prefix and cache key', async t => {
   const world = new Fake('window');
   const view = world.views.get('notepad');
